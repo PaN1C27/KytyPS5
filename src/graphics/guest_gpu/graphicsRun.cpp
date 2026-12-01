@@ -262,7 +262,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	T value {};
+	LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(addr), &value, sizeof(value));
+	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		SuspendPm4();
 	}
 }
@@ -688,15 +690,19 @@ uint32_t CommandProcessor::NumInstances() {
 	if (m_indirect_num_instances.args_addr != 0) {
 		const auto state         = m_indirect_num_instances;
 		m_indirect_num_instances = {};
-		const uint32_t draw_count =
-		    state.count_addr == nullptr
-		        ? state.max_count
-		        : std::min(uint32_t {*state.count_addr}, state.max_count);
+		uint32_t draw_count = state.max_count;
+		if (state.count_addr != nullptr) {
+			uint32_t raw_count = 0;
+			LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(state.count_addr),
+			                                   &raw_count, sizeof(raw_count));
+			draw_count = std::min(raw_count, state.max_count);
+		}
 		if (draw_count != 0) {
 			const uint64_t instance_addr =
 			    state.args_addr + static_cast<uint64_t>(draw_count - 1) * state.stride +
 			    offsetof(vk::DrawIndirectCommand, instanceCount);
-			m_num_instances = *reinterpret_cast<const uint32_t*>(instance_addr);
+			LibKernel::Memory::ReadGuestMemory(instance_addr, &m_num_instances,
+			                                   sizeof(m_num_instances));
 		}
 	}
 	return m_num_instances;
@@ -714,8 +720,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
 			m_renderer.GetOcclusionQueries().Publish();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
-			constexpr uint64_t ready_bit = 1ull << 63u;
-			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
+			constexpr uint64_t       ready_bit = 1ull << 63u;
+			std::array<uint64_t, 32> results {};
+			LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(address), results.data(),
+			                                   sizeof(results));
 			for (uint32_t db = 0; db < 16u; db++) {
 				const auto begin = results[db * 2u];
 				const auto end   = results[db * 2u + 1u];
@@ -733,7 +741,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 		case 0x03:
 			// The wait selector applies only to Z-pass query readiness.
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			value = *reinterpret_cast<const volatile uint64_t*>(address);
+			LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(address), &value,
+			                                   sizeof(value));
 			break;
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
 	}
@@ -873,8 +882,13 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		}
 	}
 
-	const auto draw_count =
-	    count_addr == nullptr ? max_count : std::min(uint32_t {*count_addr}, max_count);
+	uint32_t draw_count = max_count;
+	if (count_addr != nullptr) {
+		uint32_t raw_count = 0;
+		LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(count_addr), &raw_count,
+		                                   sizeof(raw_count));
+		draw_count = std::min(raw_count, max_count);
+	}
 	if (draw_count == 0) {
 		return;
 	}
@@ -885,7 +899,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
 		if (!indexed) {
-			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
+			vk::DrawIndirectCommand args {};
+			LibKernel::Memory::ReadGuestMemory(addr, &args, sizeof(args));
 			PatchIndirectDrawOffsets(*this, registers, args.firstVertex, args.firstInstance, 0, i);
 			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertexCount,
 			                                    .instance_count = args.instanceCount,
@@ -895,7 +910,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			continue;
 		}
 
-		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
+		vk::DrawIndexedIndirectCommand args {};
+		LibKernel::Memory::ReadGuestMemory(addr, &args, sizeof(args));
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
 		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),

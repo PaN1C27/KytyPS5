@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
 #include "libs/agc.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <vector>
 
 #define KYTY_HW_SH_PARSER_ARGS                                                                     \
 	[[maybe_unused]] CommandProcessor &cp, uint32_t cmd_id, [[maybe_unused]] uint32_t cmd_offset,  \
@@ -571,7 +573,9 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
-	if (*reinterpret_cast<const volatile uint32_t*>(addr) == 0) {
+	uint32_t condition = 0;
+	LibKernel::Memory::ReadGuestMemory(addr, &condition, sizeof(condition));
+	if (condition == 0) {
 		return payload_dw + exec_count;
 	}
 
@@ -583,8 +587,8 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 
 	auto payload_dw = KYTY_PM4_LEN(cmd_id) - 1u;
 
-	auto* compare_addr = reinterpret_cast<const volatile uint64_t*>(
-	    (buffer[1] & 0xfffffff8u) | (static_cast<uint64_t>(buffer[2]) << 32u));
+	const uint64_t compare_vaddr =
+	    (buffer[1] & 0xfffffff8u) | (static_cast<uint64_t>(buffer[2]) << 32u);
 	uint64_t mask        = buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u);
 	uint64_t reference   = buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u);
 	uint32_t mode        = buffer[0] & 0x3u;
@@ -596,12 +600,14 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	    (buffer[10] & 0xfffffffcu) | (static_cast<uint64_t>(buffer[11]) << 32u));
 	uint32_t else_num_dw = buffer[12] & 0xfffffu;
 
-	EXIT_NOT_IMPLEMENTED(compare_addr == nullptr);
+	EXIT_NOT_IMPLEMENTED(compare_vaddr == 0);
 	EXIT_NOT_IMPLEMENTED(mode != 1 && mode != 2);
 	EXIT_NOT_IMPLEMENTED(function > 6);
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
-	if (TestWaitRegMemValue(*compare_addr, reference, mask, function)) {
+	uint64_t compare_value = 0;
+	LibKernel::Memory::ReadGuestMemory(compare_vaddr, &compare_value, sizeof(compare_value));
+	if (TestWaitRegMemValue(compare_value, reference, mask, function)) {
 		cp.ProcessIndirectBuffer({then_buffer, then_num_dw}, true);
 	} else if (mode == 2 && else_num_dw != 0) {
 		EXIT_NOT_IMPLEMENTED(else_buffer == nullptr);
@@ -979,23 +985,25 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
 
-	auto* indirect_buffer =
-	    reinterpret_cast<uint32_t*>((static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) |
-	                                (static_cast<uint64_t>(buffer[1]) << 32u));
+	const uint64_t indirect_address =
+	    (static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) | (static_cast<uint64_t>(buffer[1]) << 32u);
 	uint32_t indirect_num_dw = buffer[3] & 0x3fffu;
 
 	if (indirect_num_dw == 0) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
-	if (indirect_buffer == nullptr) {
+	if (indirect_address == 0) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
+	std::vector<uint32_t> pairs(static_cast<size_t>(indirect_num_dw) * 2u);
+	LibKernel::Memory::ReadGuestMemory(indirect_address, pairs.data(),
+	                                   pairs.size() * sizeof(uint32_t));
+	for (uint32_t i = 0; i < indirect_num_dw; i++) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
-		auto raw_cmd_offset = indirect_buffer[0];
+		auto raw_cmd_offset = pairs[i * 2u];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
-		auto value          = indirect_buffer[1];
+		auto value          = pairs[i * 2u + 1u];
 
 		if (cmd_offset == Pm4::CX_NOP) {
 			continue;
@@ -1048,23 +1056,24 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
 
-	auto* indirect_buffer =
-	    reinterpret_cast<uint32_t*>((static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) |
-	                                (static_cast<uint64_t>(buffer[1]) << 32u));
+	const uint64_t indirect_address =
+	    (static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) | (static_cast<uint64_t>(buffer[1]) << 32u);
 	uint32_t indirect_num_dw = buffer[3] & 0x3fffu;
 
 	if (indirect_num_dw == 0) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
-	if (indirect_buffer == nullptr) {
+	if (indirect_address == 0) {
 		EXIT("indirect SH registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
+	std::vector<uint32_t> pairs(static_cast<size_t>(indirect_num_dw) * 2u);
+	LibKernel::Memory::ReadGuestMemory(indirect_address, pairs.data(),
+	                                   pairs.size() * sizeof(uint32_t));
 
-	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
-		auto raw_cmd_offset = indirect_buffer[0];
+	for (uint32_t i = 0; i < indirect_num_dw; i++) {
+		auto raw_cmd_offset = pairs[i * 2u];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
-		auto value          = indirect_buffer[1];
+		auto value          = pairs[i * 2u + 1u];
 
 		if (cmd_offset == Pm4::SH_NOP || raw_cmd_offset == 0xffffffffu) {
 			continue;
@@ -1082,10 +1091,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 			LOGF("unknown indirect SH register: index=%" PRIu32 "/%" PRIu32 ", regs=0x%016" PRIx64
 			     ", offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
 			     i, indirect_num_dw, indirect_address, cmd_offset, value);
-			auto* dump_regs = indirect_buffer - i * 2;
 			for (uint32_t j = 0; j < indirect_num_dw && j < 16; j++) {
 				LOGF("\t sh_indirect[%" PRIu32 "] offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-				     j, dump_regs[j * 2], dump_regs[j * 2 + 1]);
+				     j, pairs[j * 2u], pairs[j * 2u + 1u]);
 			}
 			EXIT("unknown sh reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 		}
@@ -1101,21 +1109,23 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
 
-	auto* indirect_buffer =
-	    reinterpret_cast<uint32_t*>((static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) |
-	                                (static_cast<uint64_t>(buffer[1]) << 32u));
+	const uint64_t indirect_address =
+	    (static_cast<uint64_t>(buffer[0]) & 0xfffffffcu) | (static_cast<uint64_t>(buffer[1]) << 32u);
 	uint32_t indirect_num_dw = buffer[3] & 0x3fffu;
 
 	if (indirect_num_dw == 0) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
-	if (indirect_buffer == nullptr) {
+	if (indirect_address == 0) {
 		EXIT("indirect UC registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
-		auto raw_cmd_offset = indirect_buffer[0];
+	std::vector<uint32_t> pairs(static_cast<size_t>(indirect_num_dw) * 2u);
+	LibKernel::Memory::ReadGuestMemory(indirect_address, pairs.data(),
+	                                   pairs.size() * sizeof(uint32_t));
+	for (uint32_t i = 0; i < indirect_num_dw; i++) {
+		auto raw_cmd_offset = pairs[i * 2u];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
-		auto value          = indirect_buffer[1];
+		auto value          = pairs[i * 2u + 1u];
 
 		if (cmd_offset == Pm4::UC_NOP) {
 			continue;
@@ -1129,10 +1139,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 		auto pfunc = g_hw_uc_indirect_func[cmd_offset & (Pm4::UC_NUM - 1)];
 
 		if (pfunc == nullptr) {
-			auto* dump_regs = indirect_buffer - i * 2;
 			for (uint32_t j = 0; j < indirect_num_dw && j < 16; j++) {
 				LOGF("\t uc_indirect[%" PRIu32 "] offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-				     j, dump_regs[j * 2], dump_regs[j * 2 + 1]);
+				     j, pairs[j * 2u], pairs[j * 2u + 1u]);
 			}
 			EXIT("unknown uc reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 		}

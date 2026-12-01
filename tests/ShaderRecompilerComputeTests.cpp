@@ -13987,6 +13987,111 @@ public:
                     cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)) == dirty_neighbor,
                 "empty dispatch submitted work or read back neighboring GPU data");
       }
+      {
+        // GPU-thread control packets reading clean words on the same 4 KiB page as GPU-dirty
+        // bytes must read backing directly without stalling or downloading the neighbor, while
+        // reads of the GPU-dirty bytes themselves must still synchronize and observe GPU data.
+        constexpr auto clean_wait_addr    = empty_args + 0x40u;
+        constexpr auto clean_pred_addr    = empty_args + 0x80u;
+        constexpr auto clean_branch_addr  = empty_args + 0xc0u;
+        constexpr auto clean_sh_regs_addr = empty_args + 0x180u;
+        constexpr u32      wait_value     = 0x12345678u;
+        constexpr uint64_t pred_zero      = 0u;
+        constexpr uint64_t branch_value   = 0x55aa55aa11223344ull;
+        constexpr std::array<u32, 2> sh_reg_pair{Pm4::SH_NOP, 0xdeadbeefu};
+        const std::array<u32, 1>     then_ib{0x80000000u};
+        const auto                   then_ib_addr = reinterpret_cast<uint64_t>(then_ib.data());
+        Require(name, "same-page CP backing setup",
+                LibKernel::Memory::TryWriteBacking(clean_wait_addr, &wait_value, sizeof(wait_value)) &&
+                    LibKernel::Memory::TryWriteBacking(clean_pred_addr, &pred_zero, sizeof(pred_zero)) &&
+                    LibKernel::Memory::TryWriteBacking(clean_branch_addr, &branch_value,
+                                                       sizeof(branch_value)) &&
+                    LibKernel::Memory::TryWriteBacking(clean_sh_regs_addr, sh_reg_pair.data(),
+                                                       sizeof(sh_reg_pair)) &&
+                    cache.IsRegionGpuModified(clean_wait_addr, 0x200u) &&
+                    !cache.HasGpuDirtyBytes(clean_wait_addr, 0x80u) &&
+                    !cache.HasGpuDirtyBytes(clean_sh_regs_addr, 0x100u) &&
+                    cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)),
+                "same-page CP read test setup did not preserve disjoint byte ownership");
+
+        const auto cp_tick = scheduler.CurrentTick();
+        processor.WaitRegMem<u32>(3u, reinterpret_cast<const u32 *>(clean_wait_addr), wait_value,
+                                  UINT32_MAX, 0u);
+        processor.SetPredication(1u, 3u, 0u, reinterpret_cast<const void *>(clean_pred_addr));
+        Require(name, "same-page SetPredication value", processor.ShouldSkipPredicatedPackets(),
+                "SetPredication did not observe clean zero word on GPU-dirty page");
+        processor.SetPredication(0u, 0u, 0u, nullptr);
+        Require(name, "same-page SetPredication reset", !processor.ShouldSkipPredicatedPackets(),
+                "SetPredication reset failed");
+
+        const std::array<u32, 6> cond_exec_cmds{
+            KYTY_PM4(5u, Pm4::IT_COND_EXEC, 0u),
+            static_cast<u32>(clean_pred_addr),
+            static_cast<u32>(clean_pred_addr >> 32u),
+            0u,
+            1u,
+            0xdeadbeefu, // skipped because clean_pred_addr == 0
+        };
+        Pm4Execution cond_exec{};
+        Require(name, "same-page CpOpCondExec",
+                processor.Process(cond_exec, cond_exec_cmds) == Pm4ProcessResult::Complete,
+                "CpOpCondExec failed to skip using clean same-page condition");
+
+        const std::array<u32, 14> branch_cmds{
+            KYTY_PM4(14u, Pm4::IT_INDIRECT_BUFFER, 0u),
+            1u | (3u << 8u), // mode=1 (then only), function=3 (==)
+            static_cast<u32>(clean_branch_addr),
+            static_cast<u32>(clean_branch_addr >> 32u),
+            UINT32_MAX,
+            UINT32_MAX,
+            static_cast<u32>(branch_value),
+            static_cast<u32>(branch_value >> 32u),
+            static_cast<u32>(then_ib_addr),
+            static_cast<u32>(then_ib_addr >> 32u),
+            1u,
+            0u,
+            0u,
+            0u,
+        };
+        Pm4Execution branch_exec{};
+        Require(name, "same-page CpOpBranch",
+                processor.Process(branch_exec, branch_cmds) == Pm4ProcessResult::Complete,
+                "CpOpBranch failed on clean same-page compare word");
+
+        const std::array<u32, 5> sh_indirect_cmds{
+            KYTY_PM4(5u, Pm4::IT_SET_SH_REG_INDIRECT, 0u),
+            static_cast<u32>(clean_sh_regs_addr),
+            static_cast<u32>(clean_sh_regs_addr >> 32u),
+            0u,
+            1u,
+        };
+        Pm4Execution sh_exec{};
+        Require(name, "same-page CpOpIndirectShRegs",
+                processor.Process(sh_exec, sh_indirect_cmds) == Pm4ProcessResult::Complete,
+                "CpOpIndirectShRegs failed on clean same-page register buffer");
+
+        Require(name, "same-page CP reads avoid readback",
+                scheduler.CurrentTick() == cp_tick &&
+                    cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)),
+                "same-page clean CP reads caused a GPU submission or downloaded dirty neighbor");
+
+        // Now read the actual GPU-dirty neighbor via IT_WAIT_REG_MEM; it must observe sentinel+1.
+        const std::array<u32, 7> dirty_wait_cmds{
+            KYTY_PM4(7u, Pm4::IT_WAIT_REG_MEM, 0u),
+            3u | (1u << 4u), // func=3 (==), memory space=1
+            static_cast<u32>(neighbor),
+            static_cast<u32>(neighbor >> 32u),
+            sentinel + 1u,
+            UINT32_MAX,
+            0u,
+        };
+        Pm4Execution dirty_wait_exec{};
+        Require(name, "GPU-dirty WaitRegMem observes GPU value",
+                processor.Process(dirty_wait_exec, dirty_wait_cmds) == Pm4ProcessResult::Complete &&
+                    scheduler.CurrentTick() > cp_tick &&
+                    !cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)),
+                "GPU-dirty WaitRegMem did not synchronize or read GPU-written value");
+      }
       const auto set_buffer = [&](u32 sgpr, uint64_t address, u32 records, u32 stride = 0) {
         ShaderBufferResource descriptor{};
         descriptor.UpdateAddress48(address);
