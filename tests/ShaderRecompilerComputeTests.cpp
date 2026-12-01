@@ -17441,7 +17441,8 @@ public:
         ShaderRecompiler::IR::ResourceSnapshot snapshot;
         auto &value = snapshot.buffers.emplace_back();
         value.dword_count = 4;
-        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), 2u * page};
+        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), 2u * page,
+                        3u << 28u};
         ShaderStageRuntime runtime{&program, &snapshot};
         PreparedBindings bindings;
         executor.PrepareBindings(runtime, bindings);
@@ -17477,6 +17478,7 @@ public:
         ShaderBufferResource buffer_descriptor{};
         buffer_descriptor.UpdateAddress48(buffer_address);
         buffer_descriptor.fields[2] = 0x40000000; // Only oversized descriptors are clamped.
+        buffer_descriptor.fields[3] = 3u << 28u;
         ShaderRecompiler::IR::ResourceSnapshot buffer_snapshot;
         ShaderStageRuntime buffer_runtime{&buffer_program, &buffer_snapshot};
         auto &value = buffer_snapshot.buffers.emplace_back();
@@ -17525,7 +17527,8 @@ public:
         ShaderRecompiler::IR::ResourceSnapshot snapshot;
         auto &value = snapshot.buffers.emplace_back();
         value.dword_count = 4;
-        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), 0x40000000u};
+        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), 0x40000000u,
+                        3u << 28u};
         ShaderStageRuntime runtime{&program, &snapshot};
         PreparedBindings bindings;
         executor.PrepareBindings(runtime, bindings);
@@ -17594,6 +17597,7 @@ public:
         ShaderBufferResource descriptor{};
         descriptor.UpdateAddress48(address);
         descriptor.fields[2] = UINT32_MAX;
+        descriptor.fields[3] = 3u << 28u;
         auto &value = writer_snapshot.buffers.emplace_back();
         std::copy_n(descriptor.fields, 4, value.dwords.begin());
         value.dword_count = 4;
@@ -17637,6 +17641,7 @@ public:
         const auto original_limit = storage_limit;
         storage_limit = 0x2000;
         value.dwords[1] |= 16u << 16u;
+        value.dwords[3] = 0u;
         check_range(storage_limit - (graphics.StorageMinAlignment() - 1),
                     "read-only structured sentinel reserves native alignment prefix");
         Require(name, "read-only native range fits device", writer_bindings.buffers[0].range <= storage_limit,
