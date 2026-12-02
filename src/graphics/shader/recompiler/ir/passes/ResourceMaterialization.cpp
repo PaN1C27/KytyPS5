@@ -30,9 +30,13 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+thread_local bool t_suppress_specialization_log = false;
+
 bool SpecializationFail(std::string_view message) {
-	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
-	             static_cast<int>(message.size()), message.data());
+	if (!t_suppress_specialization_log) {
+		std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
+		             static_cast<int>(message.size()), message.data());
+	}
 	return false;
 }
 
@@ -1762,8 +1766,11 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+namespace {
+
+bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& runtime,
+                              ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                              bool* deferred_control_read) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
@@ -1774,7 +1781,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr,
+	             deferred_control_read)) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
 	}
@@ -1989,6 +1997,30 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 	return BuildResourceSpecialization(program, snapshot, specialization);
+}
+
+} // namespace
+
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	if (runtime.validate_speculative != nullptr && !program.control_flow.empty()) {
+		bool deferred = false;
+		bool ok       = false;
+		{
+			const bool prev               = t_suppress_specialization_log;
+			t_suppress_specialization_log = true;
+			ok = MaterializeResourcesOnce(program, runtime, snapshot, specialization, &deferred);
+			t_suppress_specialization_log = prev;
+		}
+		if (ok &&
+		    (!deferred || ((program.uniform_fill.fill.kind == UniformFillKind::None ||
+		                    snapshot.uniform_fill.kind != UniformFillKind::None) &&
+		                   runtime.validate_speculative(runtime.userdata, program, snapshot,
+		                                                specialization)))) {
+			return true;
+		}
+	}
+	return MaterializeResourcesOnce(program, runtime, snapshot, specialization, nullptr);
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
@@ -2336,7 +2368,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_ret_offset, srt_scratch,
+	       material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

@@ -641,18 +641,26 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
-		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
-		        info->exception_address)) {
+		if (const auto fault = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerFault(
+		        info->exception_address);
+		    fault.load_length != 0) {
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
-			// needs no readback. Otherwise the load retries once its fault is handled, or
-			// reads zero.
+			// needs no readback. Control-flow predicates hitting GPU-dirty bytes defer to unknown
+			// first; otherwise the load retries once its fault is handled, or reads zero.
 			uint32_t value = 0;
+			if (fault.abort_rip != 0 &&
+			    Libs::LibKernel::Memory::HasGpuDirtyBufferBytes(info->r10, sizeof(value))) {
+				Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerDeferredControlRead();
+				Loader::X64InstructionEmulator::Jump(info->native_context, fault.abort_rip);
+				return true;
+			}
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;
 			}
-			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
+			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, fault.load_length,
+			                                             value);
 			return true;
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {

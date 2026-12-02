@@ -843,6 +843,15 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		      requested.extent.depth > cached.info.extent.depth))) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		if (requested.IsVolume() && cached.info.IsVolume() &&
+		    requested.data.size != cached.info.data.size &&
+		    (requested.extent.width != cached.info.extent.width ||
+		     requested.extent.height != cached.info.extent.height)) {
+			if (safe_to_delete) {
+				FreeImage(cached_id);
+			}
+			return {merged_id};
+		}
 		// PPSA08394
 		// A view cannot change the native image type or grow its extent.
 		const bool compatible_format =
@@ -2107,6 +2116,57 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 		return true;
 	});
 	return registered;
+}
+
+bool TextureCache::HasGpuModifiedImageInRegion(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (image.registered && image.IsGpuModified()) {
+			found = true;
+			return true;
+		}
+		return false;
+	});
+	return found;
+}
+
+bool TextureCache::HasDepthImageAtAddress(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+		if (image.registered && !image.depth_id && image.info.IsDepth()) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+bool TextureCache::HasConflictingImageInRegion(const ImageInfo& requested) {
+	std::scoped_lock lock {m_lock};
+	bool             conflict = false;
+	ForEachImageInRegion(requested.data.address, requested.data.size, [&](ImageId, Image& image) {
+		if (!image.registered) {
+			return false;
+		}
+		if (image.depth_id && image.info.data == requested.data &&
+		    m_slot_images[image.depth_id].info.samples == requested.samples &&
+		    image.info.extent == requested.extent && image.info.type == requested.type &&
+		    image.info.resources.levels >= requested.resources.levels &&
+		    image.info.resources.layers >= requested.resources.layers &&
+		    requested.bytes_per_block == 1 &&
+		    requested.guest_format == Prospero::BufferFormat::k8UInt) {
+			return false;
+		}
+		if ((image.info.resources.levels == requested.resources.levels &&
+		     SameBacking(image.info, requested, false)) ||
+		    requested.SubresourceOf(image.info).mip >= 0) {
+			return false;
+		}
+		conflict = true;
+		return true;
+	});
+	return conflict;
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {

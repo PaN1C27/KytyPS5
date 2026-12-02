@@ -1662,6 +1662,252 @@ void TestShaderCacheRecords() {
         "damaged resource plan was accepted");
 }
 
+void TestSpeculativeControlFlowDefersGpuDirtyPredicate() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.user_data_count = 4;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &entry = AddValueBlock(program);
+  auto &true_block = AddValueBlock(program);
+  auto &false_block = AddValueBlock(program);
+
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+  auto &counter_addr = entry.AppendNewInst(ValueOpcode::GetAddressResource,
+                                           {Value(0x2000u), Value(0u)});
+  auto &counter_val = entry.AppendNewInst(
+      ValueOpcode::LoadAddressU32,
+      {Value(&counter_addr), Value(0u), Value(0u), Value(true)});
+  counter_val.SetFlags(MemoryFlags{.index = 0});
+  auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
+                                   {Value(&counter_val), Value(0u)});
+  entry.condition = Value(&cond);
+  entry.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
+  entry.terminator.true_block = &true_block;
+  entry.terminator.false_block = &false_block;
+  true_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+  false_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+  auto &ud0 = entry.AppendNewInst(ValueOpcode::GetUserData,
+                                  {Value(static_cast<ScalarReg>(0))});
+  auto &ud1 = entry.AppendNewInst(ValueOpcode::GetUserData,
+                                  {Value(static_cast<ScalarReg>(1))});
+  DescriptorSource src0, src1;
+  src0.dwords = {Value(&ud0), Value(0u), Value(16u), Value(0u)};
+  src0.dword_count = 4;
+  src1.dwords = {Value(&ud1), Value(0u), Value(16u), Value(0u)};
+  src1.dword_count = 4;
+  program.descriptor_sources.push_back(src0);
+  program.descriptor_sources.push_back(src1);
+  program.info.buffers.push_back({.source = 0, .read = true});
+  program.info.buffers.push_back({.source = 1, .read = true});
+
+  program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+  program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 1});
+  auto &b0 = true_block.AppendNewInst(ValueOpcode::GetBufferResource,
+                                      {src0.dwords[0], src0.dwords[1], src0.dwords[2], src0.dwords[3]});
+  true_block.AppendNewInst(ValueOpcode::LoadBufferU32,
+                           {Value(&b0), Value(0u), Value(0u), Value(0u), Value(true)})
+      .SetFlags(MemoryFlags{.index = 1});
+  auto &b1 = false_block.AppendNewInst(ValueOpcode::GetBufferResource,
+                                       {src1.dwords[0], src1.dwords[1], src1.dwords[2], src1.dwords[3]});
+  false_block.AppendNewInst(ValueOpcode::LoadBufferU32,
+                            {Value(&b1), Value(0u), Value(0u), Value(0u), Value(true)})
+      .SetFlags(MemoryFlags{.index = 2});
+
+  auto plan = Extract(program);
+  struct State {
+    uint32_t gpu_reads = 0;
+    uint32_t counter_value = 0;
+    bool allow_speculative = true;
+  } state;
+  FakeGuestMemory fake(
+      +[](void *data, uint64_t address, std::span<uint32_t> words) {
+        auto &st = *static_cast<State *>(data);
+        if (address == 0x2000u) {
+          ++st.gpu_reads;
+          words[0] = st.counter_value;
+          return true;
+        }
+        return false;
+      },
+      &state,
+      +[](void *, uint64_t address) { return address == 0x2000u; });
+
+  const std::array<uint32_t, 4> user_data{0x5000u, 0x6000u, 0u, 0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .validate_speculative =
+          +[](void *data, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) {
+            return static_cast<State *>(data)->allow_speculative;
+          },
+  };
+
+  // Case 1: Speculative control flow accepted -> ZERO GPU readbacks, both branches active.
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "speculative control flow failed when validator accepted");
+  Check(state.gpu_reads == 0,
+        "speculative control flow still performed a blocking GPU read");
+  Check(snapshot.buffers[0].dwords[0] == 0x5000u &&
+            snapshot.buffers[1].dwords[0] == 0x6000u,
+        "speculative control flow did not activate both branches");
+
+  // Case 2: Validator rejects speculative snapshot -> exact fallback runs and skips dead branch.
+  state.allow_speculative = false;
+  state.counter_value = 0u; // false_block only
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "exact fallback failed after speculative rejection");
+  Check(state.gpu_reads == 1,
+        "exact fallback did not read the GPU predicate");
+  Check(snapshot.buffers[0].dwords[0] == 0u &&
+            snapshot.buffers[1].dwords[0] == 0x6000u,
+        "exact fallback did not prune the untaken branch");
+}
+
+void TestSpeculativeControlFlowFallsBackWhenPredicateAlsoFeedsDescriptor() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.user_data_count = 1;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &entry = AddValueBlock(program);
+  auto &use_block = AddValueBlock(program);
+  auto &skip_block = AddValueBlock(program);
+
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+  auto &addr = entry.AppendNewInst(ValueOpcode::GetAddressResource,
+                                   {Value(0x3000u), Value(0u)});
+  auto &shared = entry.AppendNewInst(
+      ValueOpcode::LoadAddressU32,
+      {Value(&addr), Value(0u), Value(0u), Value(true)});
+  shared.SetFlags(MemoryFlags{.index = 0});
+  auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
+                                   {Value(&shared), Value(0u)});
+  entry.condition = Value(&cond);
+  entry.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
+  entry.terminator.true_block = &use_block;
+  entry.terminator.false_block = &skip_block;
+  use_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+  skip_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+  DescriptorSource src;
+  src.dwords = {Value(&shared), Value(0u), Value(16u), Value(0u)};
+  src.dword_count = 4;
+  program.descriptor_sources.push_back(src);
+  program.info.buffers.push_back({.source = 0, .read = true});
+  program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+  auto &buf = use_block.AppendNewInst(ValueOpcode::GetBufferResource,
+                                      {src.dwords[0], src.dwords[1], src.dwords[2], src.dwords[3]});
+  use_block.AppendNewInst(ValueOpcode::LoadBufferU32,
+                          {Value(&buf), Value(0u), Value(0u), Value(0u), Value(true)})
+      .SetFlags(MemoryFlags{.index = 1});
+
+  auto plan = Extract(program);
+  uint32_t gpu_reads = 0;
+  FakeGuestMemory fake(
+      +[](void *data, uint64_t address, std::span<uint32_t> words) {
+        if (address == 0x3000u) {
+          ++*static_cast<uint32_t *>(data);
+          words[0] = 0x9000u;
+          return true;
+        }
+        return false;
+      },
+      &gpu_reads,
+      +[](void *, uint64_t address) { return address == 0x3000u; });
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .validate_speculative =
+          +[](void *, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) { return true; },
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "shared GPU predicate/descriptor did not fall back to exact walk");
+  Check(gpu_reads == 1 && snapshot.buffers[0].dwords[0] == 0x9000u,
+        "shared GPU predicate/descriptor produced wrong value on fallback");
+}
+
+void TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.user_data_count = 1;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &entry = AddValueBlock(program);
+  auto &use_block = AddValueBlock(program);
+  auto &skip_block = AddValueBlock(program);
+
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+  auto &addr = entry.AppendNewInst(ValueOpcode::GetAddressResource,
+                                   {Value(0x3000u), Value(0u)});
+  auto &shared = entry.AppendNewInst(
+      ValueOpcode::LoadAddressU32,
+      {Value(&addr), Value(0u), Value(0u), Value(true)});
+  shared.SetFlags(MemoryFlags{.index = 0});
+  auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
+                                   {Value(&shared), Value(0u)});
+  entry.condition = Value(&cond);
+  entry.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
+  entry.terminator.true_block = &use_block;
+  entry.terminator.false_block = &skip_block;
+  use_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+  skip_block.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+  program.srt_reads.push_back(
+      SrtRead{.value = Value(&shared), .flat_offset = 0u});
+  auto &srt = use_block.AppendNewInst(ValueOpcode::GetSrtResource, {});
+  use_block.AppendNewInst(ValueOpcode::ReadConst, {Value(&srt), Value(0u)});
+
+  auto plan = Extract(program);
+  uint32_t gpu_reads = 0;
+  FakeGuestMemory fake(
+      +[](void *data, uint64_t address, std::span<uint32_t> words) {
+        if (address == 0x3000u) {
+          ++*static_cast<uint32_t *>(data);
+          words[0] = 0x12345678u;
+          return true;
+        }
+        return false;
+      },
+      &gpu_reads,
+      +[](void *, uint64_t address) { return address == 0x3000u; });
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .validate_speculative =
+          +[](void *, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) { return true; },
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "shared GPU predicate/srt_read did not fall back to exact walk");
+  Check(gpu_reads == 1 && snapshot.flattened_srt.size() == 1u &&
+            snapshot.flattened_srt[0] == 0x12345678u,
+        "shared GPU predicate/srt_read produced wrong flattened_srt on fallback");
+}
+
 } // namespace
 
 namespace Common {
@@ -1701,6 +1947,9 @@ int main() {
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
   TestShaderCacheRecords();
+  TestSpeculativeControlFlowDefersGpuDirtyPredicate();
+  TestSpeculativeControlFlowFallsBackWhenPredicateAlsoFeedsDescriptor();
+  TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

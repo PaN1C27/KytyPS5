@@ -8,7 +8,13 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
+struct ResourceSnapshot;
+struct ResourceSpecialization;
+
 using SrtMemoryReader = bool (*)(void* userdata, uint64_t address, std::span<uint32_t> values);
+using SrtSpeculativeValidator = bool (*)(void* userdata, const ResourcePlan& plan,
+                                         const ResourceSnapshot&       snapshot,
+                                         const ResourceSpecialization& specialization);
 
 // Image descriptors at base + first + k * step, k < count, within size bytes that a sampled
 // root selects by GPU-computed byte offset. The host keeps them resident instead of
@@ -46,7 +52,8 @@ struct SrtRuntime {
 	std::span<const uint32_t> workgroup_sizes;
 	uint64_t                  indirect_args_address      = 0;
 	bool                      dispatch_thread_dimensions = false;
-	ImageHeapSource*          image_heap            = nullptr;
+	ImageHeapSource*          image_heap                 = nullptr;
+	SrtSpeculativeValidator   validate_speculative       = nullptr;
 };
 
 class SrtReadCapture {
@@ -75,12 +82,21 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
 // Runs the walker. flat receives the scalar reads of reachable blocks and reads, when non-null,
 // one DWORD range per guest load. False when a reachable read is unknown.
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads);
+             std::vector<std::pair<uint64_t, uint64_t>>* reads,
+             bool*                                       deferred_control_read = nullptr);
 // Results of the last walk; false when unknown.
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+struct SrtWalkerFaultInfo {
+	uint32_t load_length = 0;
+	uint64_t abort_rip   = 0;
+};
+// Fault metadata for a guest load at rip if it belongs to the walker running on this thread.
+// When abort_rip is non-zero, jumping to it treats a GPU-dirty control-flow read as unknown.
+SrtWalkerFaultInfo SrtWalkerFault(uint64_t rip);
+void               MarkSrtWalkerDeferredControlRead();
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

@@ -25,9 +25,12 @@
 // the test reader's DWORD, or with zero like the emulator when the reader fails or is null.
 class FakeGuestMemory {
 public:
+  using GpuDirtyPredicate = bool (*)(void *userdata, uint64_t address);
+
   explicit FakeGuestMemory(Libs::Graphics::ShaderRecompiler::IR::SrtMemoryReader reader = nullptr,
-                           void *userdata = nullptr) {
-    Current() = {reader, userdata};
+                           void *userdata = nullptr,
+                           GpuDirtyPredicate is_gpu_dirty = nullptr) {
+    Current() = {reader, userdata, is_gpu_dirty};
 #if defined(__linux__) || defined(__APPLE__)
     struct sigaction action {};
     action.sa_sigaction = Handle;
@@ -51,15 +54,23 @@ public:
   FakeGuestMemory &operator=(const FakeGuestMemory &) = delete;
 
 private:
-  using Reader = std::pair<Libs::Graphics::ShaderRecompiler::IR::SrtMemoryReader, void *>;
+  struct Reader {
+    Libs::Graphics::ShaderRecompiler::IR::SrtMemoryReader reader = nullptr;
+    void *userdata = nullptr;
+    GpuDirtyPredicate is_gpu_dirty = nullptr;
+  };
   static Reader &Current() {
     static thread_local Reader reader;
     return reader;
   }
+  static bool IsGpuDirty(uint64_t address) {
+    const auto &cur = Current();
+    return cur.is_gpu_dirty != nullptr && cur.is_gpu_dirty(cur.userdata, address);
+  }
   static uint32_t Read(uint64_t address) {
     uint32_t word = 0;
-    const auto [reader, userdata] = Current();
-    return reader != nullptr && reader(userdata, address, {&word, 1}) ? word : 0u;
+    const auto &cur = Current();
+    return cur.reader != nullptr && cur.reader(cur.userdata, address, {&word, 1}) ? word : 0u;
   }
 #if defined(__linux__) || defined(__APPLE__)
 #if defined(__APPLE__)
@@ -79,20 +90,30 @@ private:
     auto &rax = native->uc_mcontext.gregs[REG_RAX];
     const auto r10 = native->uc_mcontext.gregs[REG_R10];
 #endif
-    const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(rip);
-    if (length == 0) std::abort();
+    const auto fault = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerFault(rip);
+    if (fault.load_length == 0) std::abort();
+    if (fault.abort_rip != 0 && IsGpuDirty(r10)) {
+      Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerDeferredControlRead();
+      rip = fault.abort_rip;
+      return;
+    }
     rax = Read(r10);
-    rip += length;
+    rip += fault.load_length;
   }
   struct sigaction m_previous[std::size(kSignals)] {};
 #elif defined(_WIN32)
   static LONG CALLBACK Handle(EXCEPTION_POINTERS *info) {
     auto &context = *info->ContextRecord;
-    const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(context.Rip);
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || length == 0)
+    const auto fault = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerFault(context.Rip);
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || fault.load_length == 0)
       return EXCEPTION_CONTINUE_SEARCH;
+    if (fault.abort_rip != 0 && IsGpuDirty(context.R10)) {
+      Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerDeferredControlRead();
+      context.Rip = fault.abort_rip;
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
     context.Rax = Read(context.R10);
-    context.Rip += length;
+    context.Rip += fault.load_length;
     return EXCEPTION_CONTINUE_EXECUTION;
   }
   void *m_handler = nullptr;

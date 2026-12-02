@@ -80,6 +80,9 @@ public:
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasGpuModifiedImageInRegion(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasDepthImageAtAddress(uint64_t address);
+	[[nodiscard]] bool HasConflictingImageInRegion(const ImageInfo& requested);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);

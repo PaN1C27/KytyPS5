@@ -407,6 +407,7 @@ struct Context {
 
 	[[nodiscard]] uint64_t Rip() const { return native->Rip; }
 	void                   Advance(size_t length) { native->Rip += length; }
+	void                   SetRip(uint64_t target) { native->Rip = target; }
 	[[nodiscard]] void*    Xmm(uint8_t index) const { return &native->Xmm0 + index; }
 
 	[[nodiscard]] auto& Gpr(uint8_t index) const {
@@ -440,6 +441,7 @@ struct Context {
 	void Advance(size_t length) {
 		native->uc_mcontext->__ss.__rip += static_cast<uint64_t>(length);
 	}
+	void SetRip(uint64_t target) { native->uc_mcontext->__ss.__rip = target; }
 	[[nodiscard]] auto& Gpr(uint8_t index) const {
 		auto*     state       = &native->uc_mcontext->__ss;
 		uint64_t* registers[] = {&state->__rax, &state->__rcx, &state->__rdx, &state->__rbx,
@@ -489,6 +491,9 @@ struct Context {
 	}
 	void Advance(size_t length) {
 		native->uc_mcontext.gregs[REG_RIP] += static_cast<greg_t>(length);
+	}
+	void SetRip(uint64_t target) {
+		native->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(target);
 	}
 	[[nodiscard]] void* Xmm(uint8_t index) const {
 		if (native->uc_mcontext.fpregs == nullptr) {
@@ -856,6 +861,11 @@ void CompleteLoad(void* native_context, size_t length, uint32_t value) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
 	context.Gpr(0) = value;
 	context.Advance(length);
+}
+
+void Jump(void* native_context, uint64_t target_rip) {
+	Context context {static_cast<decltype(Context::native)>(native_context)};
+	context.SetRip(target_rip);
 }
 
 } // namespace Loader::X64InstructionEmulator

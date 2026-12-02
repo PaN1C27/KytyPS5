@@ -670,6 +670,283 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
 }
 
+bool RenderContext::CanBindSpeculativeSnapshot(
+    const ShaderRecompiler::IR::ResourcePlan&           plan,
+    const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
+    const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	if (plan.info.ray_query_tlas[0] != plan.info.ray_query_tlas[1]) {
+		return false;
+	}
+	const auto max_range =
+	    uint64_t {m_graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange};
+	const auto limit = max_range - (m_graphics.StorageMinAlignment() - 1u);
+
+	for (uint32_t resource = 0; resource < snapshot.buffers.size(); ++resource) {
+		const uint32_t meta_index =
+		    resource < plan.info.buffers.size() ? resource : specialization.buffers[resource].indirect_root;
+		if (meta_index >= plan.info.buffers.size()) {
+			return false;
+		}
+		const auto& metadata = plan.info.buffers[meta_index];
+		const auto  descriptor =
+		    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+		const auto address = descriptor.Type() == 0u ? descriptor.Base48() : 0u;
+		auto       size =
+		    descriptor.Type() == 0u ? ShaderRecompiler::IR::BufferBindingSize(metadata, descriptor) : 0u;
+		const bool untyped_formatted_only = metadata.formatted && !metadata.raw_or_typed;
+		if (!metadata.scalar &&
+		    ((untyped_formatted_only && descriptor.Format() == Prospero::BufferFormat::kInvalid) ||
+		     (!metadata.written && descriptor.OutOfBounds() == 0u && descriptor.Stride() == 0u))) {
+			size = 0u;
+		}
+		if (address == 0 || size == 0) {
+			continue;
+		}
+		if (descriptor.NumRecords() == UINT32_MAX) {
+			if (metadata.written) {
+				for (const auto [read_address, read_size]: snapshot.specialization_reads) {
+					if (read_size == 0) continue;
+					if (read_address > address) {
+						size = std::min(size, read_address - address);
+					} else if (address - read_address < read_size) {
+						return false;
+					}
+				}
+			}
+			size = Libs::LibKernel::Memory::TryClampRangeSize(
+			    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
+			if (size == 0) {
+				return false;
+			}
+		} else if (size >= (uint64_t {1} << 30u)) {
+			size = Libs::LibKernel::Memory::TryClampRangeSize(address, size, true);
+			if (size == 0) {
+				return false;
+			}
+		}
+		if (!(GuestRange {address, size}.Valid()) || size > limit) {
+			return false;
+		}
+		if (!IsMapped(address, std::min<uint64_t>(size, 4u))) {
+			return false;
+		}
+		if (metadata.written && m_texture_cache.HasGpuModifiedImageInRegion(address, size)) {
+			return false;
+		}
+	}
+
+	size_t snap_image = 0;
+	for (uint32_t spec_idx = 0; spec_idx < specialization.images.size(); ++spec_idx) {
+		if (specialization.images[spec_idx].fmask) {
+			continue;
+		}
+		if (snap_image >= snapshot.images.size()) {
+			return false;
+		}
+		const auto&    value = snapshot.images[snap_image++];
+		const uint32_t meta_index =
+		    spec_idx < plan.info.images.size() ? spec_idx : specialization.images[spec_idx].indirect_root;
+		if (meta_index >= plan.info.images.size()) {
+			return false;
+		}
+		const auto& resource = plan.info.images[meta_index];
+		if (resource.heap) {
+			continue;
+		}
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+		if (descriptor.IsNull()) {
+			continue;
+		}
+		if (resource.atomic64 && !m_graphics.shader_image_int64_atomics_enabled) {
+			return false;
+		}
+		const bool storage = resource.written;
+		if (storage && !IsSupportedStorageImageResource(resource)) {
+			return false;
+		}
+		if (!IsCanonicalTextureEncoding(descriptor, resource.r128) ||
+		    !IsValidImageSwizzle(descriptor.DstSelXYZW())) {
+			return false;
+		}
+		const auto type = TextureType(descriptor);
+		switch (type) {
+			case Prospero::ImageType::kColor1D:
+			case Prospero::ImageType::kColor2D:
+			case Prospero::ImageType::kColor3D:
+			case Prospero::ImageType::kColor1DArray:
+			case Prospero::ImageType::kColor2DArray:
+			case Prospero::ImageType::kColor2DMsaa:
+			case Prospero::ImageType::kColor2DMsaaArray: break;
+			default: return false;
+		}
+		const auto tile = descriptor.TileMode();
+		switch (tile) {
+			case Prospero::TileMode::kLinear:
+			case Prospero::TileMode::kDepth:
+			case Prospero::TileMode::kStandard256B:
+			case Prospero::TileMode::kStandard4KB:
+			case Prospero::TileMode::kStandard64KB:
+			case Prospero::TileMode::kRenderTarget: break;
+			default: return false;
+		}
+		const auto base_level      = descriptor.BaseLevel();
+		const auto last_level      = descriptor.LastLevel();
+		const bool multisampled    = IsMultisampledTexture(type);
+		const auto max_mip         = resource.r128 ? last_level : descriptor.MaxMip();
+		const auto physical_levels = multisampled ? 1u : static_cast<uint32_t>(max_mip) + 1u;
+		const bool single_storage_mip =
+		    storage && resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;
+		const bool depth_tile = tile == Prospero::TileMode::kDepth;
+		const bool msaa_tile  = depth_tile || tile == Prospero::TileMode::kRenderTarget;
+		const bool msaa_array = type == Prospero::ImageType::kColor2DMsaaArray;
+		if ((!multisampled && base_level > last_level) ||
+		    (multisampled &&
+		     (base_level != 0 || last_level == 0 || last_level > 3 || max_mip != last_level ||
+		      !msaa_tile || (descriptor.MsaaDepth() && !depth_tile) ||
+		      (!msaa_array && (descriptor.Depth() != 0 || descriptor.BaseArray5() != 0)))) ||
+		    descriptor.MinLod() > last_level * 256u) {
+			return false;
+		}
+		const auto format = ShaderRecompiler::IR::ReadsDepthBits(resource)
+		                        ? Prospero::BufferFormat::k16UNorm
+		                        : descriptor.Format();
+		if (format == Prospero::BufferFormat::kInvalid) {
+			return false;
+		}
+		TileTextureElementLayout elem {};
+		if (!TileGetTextureElementLayout(format, elem)) {
+			return false;
+		}
+		if (storage) {
+			if (!IsSupportedStorageTextureDescriptor(resource, descriptor)) {
+				return false;
+			}
+			const bool uint_resource = resource.numeric_class == Prospero::TextureNumericClass::Uint;
+			const bool raw_sint_storage =
+			    uint_resource &&
+			    ShaderRecompiler::IR::RawSignedStorageFormat(resource, format) !=
+			        Prospero::BufferFormat::kInvalid;
+			const auto numeric_class =
+			    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
+			const bool format_ok =
+			    resource.atomic
+			        ? ShaderRecompiler::IR::IsSupportedAtomicImageFormat(format, resource.atomic64)
+			        : raw_sint_storage ||
+			              (numeric_class != Prospero::TextureNumericClass::Unsupported &&
+			               numeric_class != Prospero::TextureNumericClass::Sint &&
+			               uint_resource ==
+			                   (numeric_class == Prospero::TextureNumericClass::Uint));
+			if (!format_ok) {
+				return false;
+			}
+		} else {
+			const auto numeric_class =
+			    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
+			if (numeric_class == Prospero::TextureNumericClass::Unsupported ||
+			    (resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+			     resource.numeric_class != numeric_class)) {
+				return false;
+			}
+		}
+		const bool volume = type == Prospero::ImageType::kColor3D;
+		const bool layered = type == Prospero::ImageType::kColor1DArray ||
+		                     type == Prospero::ImageType::kColor2DArray ||
+		                     type == Prospero::ImageType::kColor2DMsaaArray;
+		const auto depth = static_cast<uint32_t>(descriptor.Depth()) + 1u;
+		auto       image_layers = layered ? depth : 1u;
+		if (descriptor.Type() == Prospero::ImageType::kCube) {
+			image_layers = std::max(image_layers, 6u);
+		}
+		if (!volume && descriptor.BaseArray5() >= image_layers) {
+			return false;
+		}
+		if (tile != Prospero::TileMode::kLinear) {
+			TileTextureBlockLayout block_layout {};
+			if (!TileGetTextureBlockLayout(format, tile, volume, block_layout)) {
+				return false;
+			}
+		}
+		const auto address = descriptor.Base40();
+		const auto width   = static_cast<uint32_t>(descriptor.Width5()) + 1u;
+		const auto height  = static_cast<uint32_t>(descriptor.Height5()) + 1u;
+		const auto samples = multisampled ? 1u << last_level : 1u;
+		auto       view_levels =
+		    multisampled || single_storage_mip ? 1u : static_cast<uint32_t>(last_level - base_level) + 1u;
+		auto       levels    = multisampled ? 1u : std::max(physical_levels, base_level + view_levels);
+		auto       view_base = static_cast<uint32_t>(base_level);
+		const auto surface_format = TextureGetSurfaceFormatInfo(format);
+		const auto pixel_format =
+		    SampledDepthCompareFormat(format, resource.depth_compare).value_or(surface_format.vk_format);
+		const auto block_bytes = Prospero::BlockCompressedBytesPerBlock(format);
+		ImageInfo  info {};
+		info.data            = {address, 0};
+		info.pixel_format    = pixel_format;
+		info.guest_format    = format;
+		info.type            = TextureBaseType(type);
+		info.extent          = {width, height, volume ? depth : 1u};
+		info.resources       = {levels, image_layers};
+		info.bytes_per_block = block_bytes != 0 ? block_bytes : Prospero::NumBytesPerElement(format);
+		info.samples         = samples;
+		info.tile_mode       = tile;
+		if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
+			info.metadata.kind = ImageMetadataKind::Dcc;
+		}
+		if (info.bytes_per_block != elem.bytes ||
+		    (tile == Prospero::TileMode::kLinear && (volume || levels != 1))) {
+			return false;
+		}
+		if (levels > physical_levels) {
+			if (!ResolveTextureMipView(info, physical_levels,
+			                           !resource.r128 && descriptor.MetaCompress(), view_levels,
+			                           view_base)) {
+				if (base_level >= physical_levels ||
+				    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+					return false;
+				}
+				info.resources.levels = physical_levels;
+				info.data.size        = 0;
+				info.UpdateSize();
+			}
+		} else {
+			info.UpdateSize();
+		}
+		const auto alignment = info.DataAlignment();
+		if (info.data.size == 0 || alignment == 0 ||
+		    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0 ||
+		    !IsMapped(address, info.data.size)) {
+			return false;
+		}
+		if (storage && m_texture_cache.HasDepthImageAtAddress(address)) {
+			return false;
+		}
+		if (m_texture_cache.HasConflictingImageInRegion(info)) {
+			return false;
+		}
+		if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
+			TileSizeAlign metadata_size {};
+			(void)TileGetDccSize(width, height, volume ? depth : image_layers,
+			                     info.bytes_per_block, physical_levels, tile, metadata_size,
+			                     std::countr_zero(samples));
+			const auto meta_addr = descriptor.MetaAddr() << 8u;
+			if (meta_addr == 0 || metadata_size.size == 0 ||
+			    !IsMapped(meta_addr, metadata_size.size)) {
+				return false;
+			}
+		}
+	}
+
+	for (const auto& value: snapshot.samplers) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
+		if (descriptor.XyMagFilter() > 3u || descriptor.XyMinFilter() > 3u ||
+		    descriptor.MipFilter() > 3u || descriptor.ClampX() > 7u || descriptor.ClampY() > 7u ||
+		    descriptor.ClampZ() > 7u || descriptor.BorderColorType() > 3u) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());

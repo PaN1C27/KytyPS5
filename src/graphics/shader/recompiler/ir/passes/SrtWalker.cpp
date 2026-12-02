@@ -221,7 +221,9 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
-thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+thread_local const Xbyak::CodeGenerator* t_running_walker        = nullptr;
+thread_local const ResourcePlan*         t_running_plan          = nullptr;
+thread_local bool*                       t_deferred_control_read = nullptr;
 
 bool MaskImplies(Value mask, Value target) {
 	target = target.Resolve();
@@ -957,7 +959,8 @@ private:
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
 	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
-	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
+	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_control_phase = 0,
+	         m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
 	bool     m_body = true;
 };
@@ -1637,8 +1640,10 @@ void WalkerCompiler::Layout() {
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (Thunk(index)) m_nodes[index].state = offset++;
 	}
-	m_states_end = offset;
-	offset       = (offset + 7u) & ~7u;
+	m_states_end             = offset;
+	m_control_phase          = offset++;
+	m_plan.srt_control_phase = m_control_phase;
+	offset                   = (offset + 7u) & ~7u;
 	for (auto& [pair, slot]: m_bases) {
 		slot = offset;
 		offset += 8u;
@@ -2276,6 +2281,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.mov(c.qword[At(slot)], c.rax);
 	}
 	Zero(m_reach, m_states_end - m_reach);
+	c.mov(c.byte[At(m_control_phase)], 0);
 	c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
 	if (!resources) {
 		for (uint32_t block = 0; block < blocks.size(); ++block)
@@ -2290,6 +2296,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			for (const auto block: m_plan.control_phi_predecessors.at(node.inst)) rechecks[block].push_back(node.state);
 		}
 		std::vector<Xbyak::Label> starts(blocks.size());
+		c.mov(c.byte[At(m_control_phase)], 1);
 		c.mov(c.byte[At(m_reach)], 1);
 		c.L(pass);
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
@@ -2337,6 +2344,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			}
 			c.L(next);
 		}
+		c.mov(c.byte[At(m_control_phase)], 0);
 	}
 	if (resources) {
 		const auto flat = [&](uint32_t slot) {
@@ -2407,6 +2415,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	c.mov(c.rax, c.r8);
 	c.L(m_ret);
+	m_plan.srt_ret_offset = static_cast<uint32_t>(c.getSize());
 	c.ret();
 	c.L(fail);
 	c.xor_(c.eax, c.eax);
@@ -2440,14 +2449,21 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 }
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+             std::vector<std::pair<uint64_t, uint64_t>>* reads, bool* deferred_control_read) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
-	t_running_walker = plan.srt_code.get();
+	const auto* prev_walker   = t_running_walker;
+	const auto* prev_plan     = t_running_plan;
+	auto*       prev_deferred = t_deferred_control_read;
+	t_running_walker          = plan.srt_code.get();
+	t_running_plan            = &plan;
+	t_deferred_control_read   = deferred_control_read;
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
-	t_running_walker = nullptr;
+	t_running_walker        = prev_walker;
+	t_running_plan          = prev_plan;
+	t_deferred_control_read = prev_deferred;
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
@@ -2504,12 +2520,30 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
 }
 
-uint32_t SrtWalkerLoadLength(uint64_t rip) {
-	if (t_running_walker == nullptr ||
-	    rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >= t_running_walker->getSize())
-		return 0;
+SrtWalkerFaultInfo SrtWalkerFault(uint64_t rip) {
+	if (t_running_walker == nullptr) return {};
+	const auto base = reinterpret_cast<uint64_t>(t_running_walker->getCode());
+	if (rip - base >= t_running_walker->getSize()) return {};
 	const auto* code = reinterpret_cast<const uint8_t*>(rip);
-	return code[0] == 0x41u && code[1] == 0x8bu && code[2] == 0x02u ? 3 : 0;
+	if (code[0] != 0x41u || code[1] != 0x8bu || code[2] != 0x02u) return {};
+	uint64_t abort_rip = 0;
+	if (t_deferred_control_read != nullptr && t_running_plan != nullptr &&
+	    Scratch(*t_running_plan)[t_running_plan->srt_control_phase] != 0u &&
+	    t_running_plan->srt_ret_offset < t_running_walker->getSize() &&
+	    reinterpret_cast<const uint8_t*>(base)[t_running_plan->srt_ret_offset] == 0xc3u) {
+		abort_rip = base + t_running_plan->srt_ret_offset;
+	}
+	return {.load_length = 3u, .abort_rip = abort_rip};
+}
+
+void MarkSrtWalkerDeferredControlRead() {
+	if (t_deferred_control_read != nullptr) {
+		*t_deferred_control_read = true;
+	}
+}
+
+uint32_t SrtWalkerLoadLength(uint64_t rip) {
+	return SrtWalkerFault(rip).load_length;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

@@ -116,6 +116,13 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
+bool ValidateSpeculativeResources(void* userdata, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                  const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
+                                  const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	auto* context = static_cast<RenderContext*>(userdata);
+	return context != nullptr && context->CanBindSpeculativeSnapshot(plan, snapshot, specialization);
+}
+
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 	if (!Config::GraphicsDebugDumpEnabled()) {
 		return;
@@ -598,8 +605,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
+	    .userdata                   = m_context,
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
+	    .validate_speculative =
+	        m_context != nullptr ? ValidateSpeculativeResources : nullptr,
 	};
 	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -705,8 +715,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
-                             const std::filesystem::path&           shader_store)
-    : m_graphics(graphics), m_image_heap(image_heap),
+                             const std::filesystem::path&           shader_store,
+                             RenderContext*                         context)
+    : m_graphics(graphics), m_image_heap(image_heap), m_context(context),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
