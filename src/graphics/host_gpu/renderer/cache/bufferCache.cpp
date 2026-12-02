@@ -572,6 +572,36 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	dst->Fill(dst_offset, size, value);
 }
 
+void BufferCache::WriteData(uint64_t vaddr, const void* source, uint64_t size) {
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || source == nullptr);
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	(void)dst_offset;
+	WriteDataBuffer(*dst, vaddr, source, size);
+}
+
+void BufferCache::WriteRegisteredBuffers(uint64_t vaddr, const void* source, uint64_t size) {
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || source == nullptr);
+	const auto* bytes = static_cast<const uint8_t*>(source);
+	const auto  end   = vaddr + size;
+	auto        it    = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	for (; it != m_buffers.end() && it->first < end; ++it) {
+		auto&      buffer    = m_slot_buffers[it->second];
+		const auto buf_begin = buffer.CpuAddress();
+		const auto buf_end   = buf_begin + buffer.Size();
+		if (buf_end <= vaddr) {
+			continue;
+		}
+		const auto seg_begin = std::max(vaddr, buf_begin);
+		const auto seg_end   = std::min(end, buf_end);
+		TouchBuffer(buffer);
+		WriteDataBuffer(buffer, seg_begin, bytes + (seg_begin - vaddr), seg_end - seg_begin);
+	}
+}
+
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
 	const bool dst_memory = !dst_gds;

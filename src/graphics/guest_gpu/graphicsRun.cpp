@@ -306,6 +306,28 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	if (dw_num > 0) {
+		const uint64_t write_size =
+		    write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t);
+		const uint32_t* write_src = write_one_address ? &src[dw_num - 1u] : src;
+		if (GuestRange {dst, write_size}.Valid() && m_renderer.IsMapped(dst, write_size) &&
+		    m_renderer.GetTextureCache().WriteBackTick(dst, write_size) == 0) {
+			auto& buffers = m_renderer.GetBufferCache();
+			if (buffers.IsRegionGpuModified(dst, write_size)) {
+				if (buffers.HasGpuDirtyBytes(dst, write_size)) {
+					buffers.WriteData(dst, write_src, write_size);
+					return;
+				}
+				if (LibKernel::Memory::TryWriteBacking(dst, write_src, write_size)) {
+					m_renderer.GetTextureCache().InvalidateMemory(dst, write_size);
+					m_renderer.GetImageHeap().InvalidateMemory(dst, write_size);
+					buffers.WriteRegisteredBuffers(dst, write_src, write_size);
+					return;
+				}
+			}
+		}
+	}
+
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
