@@ -1409,6 +1409,49 @@ void TestRebasedTextureMipViews() {
   sparse.data.address -= 0x100;
   Check(sparse.SubresourceOf(sparse_chain).mip == -1,
         "sparse view accepted a different mip-tail origin");
+
+  ImageInfo bc6_chain{};
+  bc6_chain.data = {0x50322ff000, 0};
+  bc6_chain.pixel_format = vk::Format::eBc6HUfloatBlock;
+  bc6_chain.guest_format = Prospero::BufferFormat::kBc6UFloat;
+  bc6_chain.type = Prospero::ImageType::kColor2D;
+  bc6_chain.extent = {256, 256, 1};
+  bc6_chain.resources = {6, 102};
+  bc6_chain.tile_mode = Prospero::TileMode::kStandard4KB;
+  bc6_chain.UpdateSize();
+  Check(bc6_chain.tiled_slice_stride == 0x16000 && bc6_chain.data.size == 9191424,
+        "BC6H 102-layer cubemap layout diverged from expected footprint");
+  constexpr std::array<std::tuple<uint32_t, uint32_t, uint64_t>, 6> bc6_mips{{
+      {0, 64, 0x6000}, {1, 32, 0x2000}, {2, 16, 0x1000},
+      {3, 8, 0x800},   {4, 4, 0x600},   {5, 2, 0x500},
+  }};
+  for (const uint32_t layer : {0u, 1u, 5u}) {
+    for (const auto [level, dim, offset] : bc6_mips) {
+      ImageInfo raw{};
+      raw.data = {bc6_chain.data.address + layer * bc6_chain.tiled_slice_stride + offset, 0};
+      raw.pixel_format = vk::Format::eR32G32B32A32Uint;
+      raw.guest_format = Prospero::BufferFormat::k32_32_32_32UInt;
+      raw.type = Prospero::ImageType::kColor2D;
+      raw.extent = {dim, dim, 1};
+      raw.resources = {1, 1};
+      raw.tile_mode = Prospero::TileMode::kStandard4KB;
+      raw.UpdateSize();
+      Check(raw.SubresourceOf(bc6_chain) ==
+                ImageSubresource{static_cast<int32_t>(level), static_cast<int32_t>(layer)},
+            "raw block-texel view did not resolve to its BC6H mip and layer");
+    }
+  }
+  ImageInfo whole_tail{};
+  whole_tail.data = {bc6_chain.data.address, 0};
+  whole_tail.pixel_format = vk::Format::eR32G32B32A32Uint;
+  whole_tail.guest_format = Prospero::BufferFormat::k32_32_32_32UInt;
+  whole_tail.type = Prospero::ImageType::kColor2D;
+  whole_tail.extent = {16, 16, 1};
+  whole_tail.resources = {1, 1};
+  whole_tail.tile_mode = Prospero::TileMode::kStandard4KB;
+  whole_tail.UpdateSize();
+  Check(whole_tail.SubresourceOf(bc6_chain).mip == -1,
+        "non-compact whole-tail raw block matched a single BC6H mip");
 }
 
 void TestShaderFeatureCollection() {

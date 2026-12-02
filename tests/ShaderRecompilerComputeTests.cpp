@@ -9771,6 +9771,70 @@ public:
         if (viewed) (void)texture_cache.FindTexture(raw_image, raw);
       }
 
+      // Single-mip raw block storage writes (non-tail and compact rebased tail)
+      // resolve directly into a cached BC6H array when block-texel views are
+      // supported, avoiding evicting and re-uploading untouched layers.
+      {
+        const uint64_t address = base + 0x1f80000;
+        auto bc = MakeLinearDesc(address, 0, vk::Format::eBc6HUfloatBlock,
+            Prospero::BufferFormat::kBc6UFloat, Prospero::ImageType::kColor2D,
+            {256, 256, 1}, 12, 16, 1);
+        bc.info.resources.levels = 6;
+        bc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        bc.info.UpdateSize();
+        bc.view_info.level_count = 6;
+        std::memset(memory + address - base, 0x55, bc.info.data.size);
+        const auto bc_id = texture_cache.FindImage(bc);
+        (void)texture_cache.FindTexture(bc_id, bc);
+        const bool can_storage_view =
+            context.GetGraphics().supports_block_texel_view &&
+            static_cast<bool>(texture_cache.GetImage(bc_id).backing.usage &
+                              vk::ImageUsageFlagBits::eStorage);
+        if (can_storage_view) {
+          constexpr std::array<std::tuple<uint32_t, uint32_t, uint64_t>, 2> sub_mips{{
+              {0, 64, 0x6000},
+              {3, 8, 0x800},
+          }};
+          for (const auto &[expected_mip, dim, offset] : sub_mips) {
+            auto raw = MakeLinearDesc(
+                address + bc.info.tiled_slice_stride + offset, 0,
+                vk::Format::eR32G32B32A32Uint, Prospero::BufferFormat::k32_32_32_32UInt,
+                Prospero::ImageType::kColor2D, {dim, dim, 1}, 1, 16, 1);
+            raw.type = BindingType::Storage;
+            raw.info.tile_mode = Prospero::TileMode::kStandard4KB;
+            raw.info.UpdateSize();
+            raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+            const auto raw_id = texture_cache.FindImage(raw);
+            Require(name, "BC6H block-texel subresource view reuse",
+                    raw_id == bc_id && texture_cache.GetImage(bc_id).registered &&
+                        raw.view_info.base_level == expected_mip &&
+                        raw.view_info.base_layer == 1 &&
+                        texture_cache.FindTexture(raw_id, raw) != nullptr &&
+                        texture_cache.GetImage(bc_id).IsGpuModified() &&
+                        !texture_cache.GetImage(bc_id).IsBufferModified(),
+                    "single-mip raw storage view evicted or failed to view cached BC6H array");
+          }
+          const auto rebound_bc = texture_cache.FindImage(bc);
+          Require(name, "BC6H array retained after block-texel storage views",
+                  rebound_bc == bc_id && texture_cache.FindTexture(rebound_bc, bc) != nullptr,
+                  "BC6H array was recreated after in-place block-texel storage views");
+          vk::BufferImageCopy probe{};
+          probe.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+          probe.imageExtent = {4, 4, 1};
+          auto readback = CreateHostBuffer(name, 16, vk::BufferUsageFlagBits::eTransferDst,
+                                           std::vector<uint32_t>(4, 0));
+          texture_cache.GetImage(bc_id).Download({&probe, 1}, readback.buffer, 0, readback.size);
+          HostReadBarrier(readback.buffer, readback.size, vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          Require(name, "BC6H untouched layer preserved",
+                  ReadBuffer(name, readback, 4) == std::vector<uint32_t>(4, 0x55555555u),
+                  "untouched BC6H layer lost its cached contents");
+          DestroyBuffer(&readback);
+        }
+        TextureCacheTestAccess::DeleteImage(texture_cache, bc_id);
+      }
+
       // A write through a separate buffer must not replace untouched image
       // texels with stale backing bytes. Exact-base writes still refresh it.
       constexpr uint64_t buffer_alias_offset = 0x1a00000;

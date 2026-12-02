@@ -119,6 +119,15 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	return true;
 }
 
+[[nodiscard]] bool CanViewBlockSubresource(const GraphicContext& graphics, const Image& cached,
+                                           const ImageInfo&          requested,
+                                           TextureCache::BindingType binding) {
+	return graphics.supports_block_texel_view && !requested.IsBlock() && cached.info.IsBlock() &&
+	       (binding != TextureCache::BindingType::Storage ||
+	        static_cast<bool>(cached.backing.usage & vk::ImageUsageFlagBits::eStorage)) &&
+	       requested.SubresourceOf(cached.info).mip >= 0;
+}
+
 } // namespace
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -833,7 +842,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.BlockExtent() == cached.info.BlockExtent() &&
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
-	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsCpuDirty()) {
+	const bool block_subresource = CanViewBlockSubresource(m_graphics, cached, requested, binding);
+	if (!raw_view && !block_subresource && BcAlias::Matches(requested, cached.info) &&
+	    !cached.IsCpuDirty()) {
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
@@ -940,20 +951,24 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		     static_cast<uint32_t>(cached.info.tile_mode));
 	}
 
-	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
-		return {cached_id, view.mip, view.layer};
+	if (requested.IsCompatible(cached.info) || block_subresource) {
+		if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
+			return {cached_id, view.mip, view.layer};
+		}
 	}
 
-	if (const auto view = cached.info.SubresourceOf(requested); view.mip >= 0) {
-		if (!merged_id) {
-			return {ExpandImage(requested, cached_id)};
+	if (cached.info.IsCompatible(requested)) {
+		if (const auto view = cached.info.SubresourceOf(requested); view.mip >= 0) {
+			if (!merged_id) {
+				return {ExpandImage(requested, cached_id)};
+			}
+			cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
+			m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
+			CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
+			             static_cast<uint32_t>(view.layer));
+			FreeImage(cached_id);
+			return {merged_id};
 		}
-		cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
-		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
-		             static_cast<uint32_t>(view.layer));
-		FreeImage(cached_id);
-		return {merged_id};
 	}
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
 		FreeImage(cached_id);
@@ -969,7 +984,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 		source.binding.needs_rebind = true;
 	}
 	InitializeImage(expanded_id);
-	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
+	const auto view =
+	    source.info.IsCompatible(info) ? source.info.SubresourceOf(info) : ImageSubresource {};
+	if (view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
 	} else {
@@ -2327,7 +2344,10 @@ bool TextureCache::HasConflictingImageInRegion(const ImageInfo& requested) {
 		}
 		if ((image.info.resources.levels == requested.resources.levels &&
 		     SameBacking(image.info, requested, false)) ||
-		    requested.SubresourceOf(image.info).mip >= 0) {
+		    ((requested.IsCompatible(image.info) ||
+		      (m_graphics.supports_block_texel_view && !requested.IsBlock() &&
+		       image.info.IsBlock())) &&
+		     requested.SubresourceOf(image.info).mip >= 0)) {
 			return false;
 		}
 		conflict = true;

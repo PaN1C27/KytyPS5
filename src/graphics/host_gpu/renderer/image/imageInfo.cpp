@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #include "common/alignment.h"
+#include "graphics/host_gpu/renderer/image/imageView.h"
 
 namespace Libs::Graphics {
 namespace {
@@ -230,8 +231,15 @@ uint32_t ImageInfo::DataAlignment() const {
 }
 
 ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container) const noexcept {
-	if (!IsCompatible(container) || tile_mode != container.tile_mode || type != container.type ||
-	    IsVolume() || resources.levels != 1 || resources.layers == 0 ||
+	const bool block_texel =
+	    !IsBlock() && container.IsBlock() && samples == 1 && container.samples == 1 &&
+	    bytes_per_block == container.bytes_per_block &&
+	    GetColorTransform() == ColorTransform::None &&
+	    container.GetColorTransform() == ColorTransform::None &&
+	    container.tiling.texel_width != 0 && container.tiling.texel_height != 0 &&
+	    ImageViewOps::FormatsCompatible(container.pixel_format, pixel_format);
+	if ((!IsCompatible(container) && !block_texel) || tile_mode != container.tile_mode ||
+	    type != container.type || IsVolume() || resources.levels != 1 || resources.layers == 0 ||
 	    container.resources.layers == 0 ||
 	    container.resources.levels > container.mip_layout.size() || !data.Valid() ||
 	    !container.data.Valid() || data.address < container.data.address ||
@@ -258,10 +266,21 @@ ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container) const noex
 	// Tail levels share an offset, so the extent identifies the level.
 	for (uint32_t level = 0; level < container.resources.levels; ++level) {
 		const auto& layout = container.mip_layout[level];
-		if (extent.width != std::max(container.extent.width >> level, 1u) ||
-		    extent.height != std::max(container.extent.height >> level, 1u) ||
+		const auto  mip_w  = std::max(container.extent.width >> level, 1u);
+		const auto  mip_h  = std::max(container.extent.height >> level, 1u);
+		const auto  expected_w =
+		    block_texel ? (mip_w + container.tiling.texel_width - 1u) / container.tiling.texel_width
+		                : mip_w;
+		const auto expected_h =
+		    block_texel
+		        ? (mip_h + container.tiling.texel_height - 1u) / container.tiling.texel_height
+		        : mip_h;
+		if (extent.width != expected_w || extent.height != expected_h ||
 		    mip_layout[0].pitch != layout.pitch || mip_layout[0].height != layout.height ||
 		    layout.size == 0 || layout.size % container.resources.layers != 0) {
+			continue;
+		}
+		if (block_texel && level >= container.first_tail_level && !compact) {
 			continue;
 		}
 		auto mip_offset = layout.offset;
