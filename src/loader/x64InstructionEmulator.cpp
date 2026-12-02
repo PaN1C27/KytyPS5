@@ -408,6 +408,10 @@ struct Context {
 	[[nodiscard]] uint64_t Rip() const { return native->Rip; }
 	void                   Advance(size_t length) { native->Rip += length; }
 	void                   SetRip(uint64_t target) { native->Rip = target; }
+	[[nodiscard]] uint64_t Flags() const { return native->EFlags; }
+	void                   SetFlags(uint64_t flags) const {
+		native->EFlags = static_cast<DWORD>(flags);
+	}
 	[[nodiscard]] void*    Xmm(uint8_t index) const { return &native->Xmm0 + index; }
 
 	[[nodiscard]] auto& Gpr(uint8_t index) const {
@@ -432,6 +436,30 @@ struct Context {
 			ymm[index] = {};
 		}
 	}
+
+	[[nodiscard]] bool TryWriteYmm(uint8_t index, const uint8_t in[32]) const {
+		if (index >= 16u || (native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
+			return false;
+		}
+		DWORD64 features = 0;
+		if (!GetXStateFeaturesMask(native, &features)) {
+			return false;
+		}
+		DWORD size = 0;
+		auto* ymm = static_cast<M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
+		if (ymm == nullptr || size < (index + 1u) * sizeof(M128A)) {
+			return false;
+		}
+		if ((features & XSTATE_MASK_AVX) == 0) {
+			if (!SetXStateFeaturesMask(native, features | XSTATE_MASK_AVX)) {
+				return false;
+			}
+			std::memset(ymm, 0, 16u * sizeof(M128A));
+		}
+		std::memcpy(Xmm(index), in, 16u);
+		std::memcpy(&ymm[index], in + 16u, 16u);
+		return true;
+	}
 #elif defined(__APPLE__)
 	ucontext_t* native;
 
@@ -441,7 +469,11 @@ struct Context {
 	void Advance(size_t length) {
 		native->uc_mcontext->__ss.__rip += static_cast<uint64_t>(length);
 	}
-	void SetRip(uint64_t target) { native->uc_mcontext->__ss.__rip = target; }
+	void                   SetRip(uint64_t target) { native->uc_mcontext->__ss.__rip = target; }
+	[[nodiscard]] uint64_t Flags() const {
+		return static_cast<uint64_t>(native->uc_mcontext->__ss.__rflags);
+	}
+	void SetFlags(uint64_t flags) const { native->uc_mcontext->__ss.__rflags = flags; }
 	[[nodiscard]] auto& Gpr(uint8_t index) const {
 		auto*     state       = &native->uc_mcontext->__ss;
 		uint64_t* registers[] = {&state->__rax, &state->__rcx, &state->__rdx, &state->__rbx,
@@ -479,9 +511,20 @@ struct Context {
 		if (index >= 16 || native->uc_mcsize < sizeof(_STRUCT_MCONTEXT_AVX64)) {
 			return;
 		}
-		auto* avx = reinterpret_cast<_STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
+		auto* avx  = reinterpret_cast<_STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
 		auto* ymmh = &avx->__fs.__fpu_ymmh0;
 		ymmh[index] = {};
+	}
+
+	[[nodiscard]] bool TryWriteYmm(uint8_t index, const uint8_t in[32]) const {
+		if (index >= 16 || native->uc_mcsize < sizeof(_STRUCT_MCONTEXT_AVX64)) {
+			return false;
+		}
+		auto* avx  = reinterpret_cast<_STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
+		auto* ymmh = &avx->__fs.__fpu_ymmh0;
+		std::memcpy(Xmm(index), in, 16u);
+		std::memcpy(&ymmh[index], in + 16u, 16u);
+		return true;
 	}
 #else
 	ucontext_t* native;
@@ -494,6 +537,12 @@ struct Context {
 	}
 	void SetRip(uint64_t target) {
 		native->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(target);
+	}
+	[[nodiscard]] uint64_t Flags() const {
+		return static_cast<uint64_t>(native->uc_mcontext.gregs[REG_EFL]);
+	}
+	void SetFlags(uint64_t flags) const {
+		native->uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(flags);
 	}
 	[[nodiscard]] void* Xmm(uint8_t index) const {
 		if (native->uc_mcontext.fpregs == nullptr) {
@@ -512,6 +561,9 @@ struct Context {
 	void ClearUpperYmm(uint8_t index) const {
 		// Linux signal frames use the standard XSAVE layout. An absent AVX component
 		// already restores the architectural initial value (all zeroes).
+		if (native->uc_mcontext.fpregs == nullptr) {
+			return;
+		}
 		auto*    state    = reinterpret_cast<uint8_t*>(native->uc_mcontext.fpregs);
 		uint32_t magic    = 0;
 		uint32_t size     = 0;
@@ -528,6 +580,30 @@ struct Context {
 		if ((features & 4) != 0) {
 			std::memset(state + 576 + index * 16, 0, 16);
 		}
+	}
+
+	[[nodiscard]] bool TryWriteYmm(uint8_t index, const uint8_t in[32]) const {
+		if (index >= 16u || native->uc_mcontext.fpregs == nullptr) {
+			return false;
+		}
+		auto*    state    = reinterpret_cast<uint8_t*>(native->uc_mcontext.fpregs);
+		uint32_t magic    = 0;
+		uint32_t size     = 0;
+		uint64_t features = 0;
+		std::memcpy(&magic, state + 464, sizeof(magic));
+		std::memcpy(&size, state + 480, sizeof(size));
+		if (magic != 0x46505853 || size < 832) {
+			return false;
+		}
+		std::memcpy(&features, state + 512, sizeof(features));
+		if ((features & 4) == 0) {
+			std::memset(state + 576, 0, 256u);
+			features |= 4u;
+			std::memcpy(state + 512, &features, sizeof(features));
+		}
+		std::memcpy(Xmm(index), in, 16u);
+		std::memcpy(state + 576 + index * 16u, in + 16u, 16u);
+		return true;
 	}
 #endif
 
@@ -866,6 +942,473 @@ void CompleteLoad(void* native_context, size_t length, uint32_t value) {
 void Jump(void* native_context, uint64_t target_rip) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
 	context.SetRip(target_rip);
+}
+
+namespace {
+
+constexpr uint64_t kArithFlagsMask = 0x8d5ull; // CF(0), PF(2), AF(4), ZF(6), SF(7), OF(11)
+
+uint64_t WidthMask(uint32_t bits) {
+	return bits >= 64u ? UINT64_MAX : ((uint64_t {1} << bits) - 1u);
+}
+
+bool ReadGpr(const Context& ctx, ZydisRegister reg, uint64_t& value, uint32_t& bits) {
+	if (reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15) {
+		bits  = 64u;
+		value = static_cast<uint64_t>(ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_RAX)));
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_R15D) {
+		bits  = 32u;
+		value = static_cast<uint32_t>(ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_EAX)));
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AX && reg <= ZYDIS_REGISTER_R15W) {
+		bits  = 16u;
+		value = static_cast<uint16_t>(ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AX)));
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AL && reg <= ZYDIS_REGISTER_BL) {
+		bits  = 8u;
+		value = static_cast<uint8_t>(ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AL)));
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AH && reg <= ZYDIS_REGISTER_BH) {
+		bits  = 8u;
+		value = static_cast<uint8_t>(ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AH)) >> 8u);
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_SPL && reg <= ZYDIS_REGISTER_R15B) {
+		bits  = 8u;
+		value = static_cast<uint8_t>(ctx.Gpr(static_cast<uint8_t>(4u + (reg - ZYDIS_REGISTER_SPL))));
+		return true;
+	}
+	return false;
+}
+
+bool WriteGpr(Context& ctx, ZydisRegister reg, uint64_t value) {
+	if (reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15) {
+		ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_RAX)) = value;
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_R15D) {
+		// 32-bit GPR writes zero-extend into the full 64-bit register.
+		ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_EAX)) = static_cast<uint32_t>(value);
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AX && reg <= ZYDIS_REGISTER_R15W) {
+		auto& dst = ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AX));
+		dst       = (dst & ~uint64_t {0xffffu}) | (value & 0xffffu);
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AL && reg <= ZYDIS_REGISTER_BL) {
+		auto& dst = ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AL));
+		dst       = (dst & ~uint64_t {0xffu}) | (value & 0xffu);
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_AH && reg <= ZYDIS_REGISTER_BH) {
+		auto& dst = ctx.Gpr(static_cast<uint8_t>(reg - ZYDIS_REGISTER_AH));
+		dst       = (dst & ~uint64_t {0xff00u}) | ((value & 0xffu) << 8u);
+		return true;
+	}
+	if (reg >= ZYDIS_REGISTER_SPL && reg <= ZYDIS_REGISTER_R15B) {
+		auto& dst = ctx.Gpr(static_cast<uint8_t>(4u + (reg - ZYDIS_REGISTER_SPL)));
+		dst       = (dst & ~uint64_t {0xffu}) | (value & 0xffu);
+		return true;
+	}
+	return false;
+}
+
+bool GetXmmIndex(ZydisRegister reg, uint8_t& index) {
+	if (reg >= ZYDIS_REGISTER_XMM0 && reg <= ZYDIS_REGISTER_XMM15) {
+		index = static_cast<uint8_t>(reg - ZYDIS_REGISTER_XMM0);
+		return true;
+	}
+	return false;
+}
+
+bool GetYmmIndex(ZydisRegister reg, uint8_t& index) {
+	if (reg >= ZYDIS_REGISTER_YMM0 && reg <= ZYDIS_REGISTER_YMM15) {
+		index = static_cast<uint8_t>(reg - ZYDIS_REGISTER_YMM0);
+		return true;
+	}
+	return false;
+}
+
+uint64_t ComputeTestFlags(uint64_t a, uint64_t b, uint32_t bits) {
+	const uint64_t mask = WidthMask(bits);
+	const uint64_t r    = (a & b) & mask;
+	uint64_t       f    = 0;
+	if ((std::popcount(static_cast<uint8_t>(r)) & 1) == 0) f |= 0x004u; // PF
+	if (r == 0) f |= 0x040u;                                            // ZF
+	if (((r >> (bits - 1u)) & 1u) != 0) f |= 0x080u;                    // SF
+	return f;
+}
+
+uint64_t ComputeCmpFlags(uint64_t a, uint64_t b, uint32_t bits) {
+	const uint64_t mask = WidthMask(bits);
+	const uint64_t ua   = a & mask;
+	const uint64_t ub   = b & mask;
+	const uint64_t r    = (ua - ub) & mask;
+	uint64_t       f    = 0;
+	if (ua < ub) f |= 0x001u;                                           // CF
+	if ((std::popcount(static_cast<uint8_t>(r)) & 1) == 0) f |= 0x004u; // PF
+	if ((((ua ^ ub ^ r) >> 4u) & 1u) != 0) f |= 0x010u;                 // AF
+	if (r == 0) f |= 0x040u;                                            // ZF
+	if (((r >> (bits - 1u)) & 1u) != 0) f |= 0x080u;                    // SF
+	if (((((ua ^ ub) & (ua ^ r)) >> (bits - 1u)) & 1u) != 0) f |= 0x800u; // OF
+	return f;
+}
+
+uint64_t DecodeImmediate(const ZydisDecodedOperand& op) {
+	return op.imm.is_signed ? static_cast<uint64_t>(op.imm.value.s) : op.imm.value.u;
+}
+
+uint64_t LoadUnsigned(const uint8_t* buf, size_t bytes) {
+	uint64_t value = 0;
+	std::memcpy(&value, buf, bytes);
+	return value;
+}
+
+uint64_t SignExtend(uint64_t raw, size_t bytes) {
+	switch (bytes) {
+		case 1: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
+		case 2: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)));
+		case 4: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)));
+		default: return raw;
+	}
+}
+
+bool RequiresAlignment(ZydisMnemonic mnemonic) {
+	switch (mnemonic) {
+		case ZYDIS_MNEMONIC_MOVAPS:
+		case ZYDIS_MNEMONIC_MOVAPD:
+		case ZYDIS_MNEMONIC_MOVDQA:
+		case ZYDIS_MNEMONIC_MOVNTPS:
+		case ZYDIS_MNEMONIC_MOVNTPD:
+		case ZYDIS_MNEMONIC_MOVNTDQ:
+		case ZYDIS_MNEMONIC_VMOVAPS:
+		case ZYDIS_MNEMONIC_VMOVAPD:
+		case ZYDIS_MNEMONIC_VMOVDQA:
+		case ZYDIS_MNEMONIC_VMOVNTPS:
+		case ZYDIS_MNEMONIC_VMOVNTPD:
+		case ZYDIS_MNEMONIC_VMOVNTDQ: return true;
+		default: return false;
+	}
+}
+
+} // namespace
+
+bool TryEmulateCleanMemoryRead(void* native_context, uint64_t fault_vaddr,
+                               CleanMemoryReadCallback read, void* userdata) {
+	if (native_context == nullptr || read == nullptr) {
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Context context {static_cast<PCONTEXT>(native_context)};
+#elif defined(__APPLE__)
+	auto* saved_context = static_cast<ucontext_t*>(native_context);
+	if (saved_context->uc_mcontext == nullptr) {
+		return false;
+	}
+	Context context {saved_context};
+#else
+	Context context {static_cast<ucontext_t*>(native_context)};
+#endif
+
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction,
+	                                         operands))) {
+		return false;
+	}
+
+	constexpr ZydisInstructionAttributes kForbiddenAttribs =
+	    ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
+	    ZYDIS_ATTRIB_HAS_REPNE | ZYDIS_ATTRIB_HAS_XACQUIRE | ZYDIS_ATTRIB_HAS_XRELEASE;
+	if ((instruction.attributes & kForbiddenAttribs) != 0) {
+		return false;
+	}
+
+	const uint8_t visible = instruction.operand_count_visible;
+	if (visible != 2u && visible != 3u) {
+		return false;
+	}
+
+	int mem_idx = -1;
+	for (uint8_t i = 0; i < visible; ++i) {
+		if (operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+			if (mem_idx != -1) {
+				return false;
+			}
+			mem_idx = static_cast<int>(i);
+		}
+	}
+	if (mem_idx < 0) {
+		return false;
+	}
+
+	const auto& mem_op = operands[mem_idx];
+	if (mem_op.mem.type != ZYDIS_MEMOP_TYPE_MEM || mem_op.mem.segment == ZYDIS_REGISTER_FS ||
+	    mem_op.mem.segment == ZYDIS_REGISTER_GS) {
+		return false;
+	}
+	if ((mem_op.size & 7u) != 0u) {
+		return false;
+	}
+	const size_t mem_bytes = mem_op.size / 8u;
+	if (mem_bytes == 0 || mem_bytes > 32u) {
+		return false;
+	}
+
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16u; ++i) {
+		const auto value                         = static_cast<uint64_t>(context.Gpr(i));
+		registers.values[ZYDIS_REGISTER_RAX + i] = value;
+		registers.values[ZYDIS_REGISTER_EAX + i] = static_cast<uint32_t>(value);
+	}
+	uint64_t mem_addr = 0;
+	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &mem_op, context.Rip(), &registers,
+	                                             &mem_addr))) {
+		return false;
+	}
+	if (fault_vaddr < mem_addr || (fault_vaddr - mem_addr) >= mem_bytes) {
+		return false;
+	}
+	if (RequiresAlignment(instruction.mnemonic) && (mem_addr & (mem_bytes - 1u)) != 0u) {
+		return false;
+	}
+
+	const auto mnemonic = instruction.mnemonic;
+	const bool is_vex   = instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+	if (instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+	    instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX) {
+		return false;
+	}
+
+	alignas(32) uint8_t buffer[32] {};
+
+	// GPR loads: MOV / MOVZX / MOVSX / MOVSXD
+	if (visible == 2u && mem_idx == 1 &&
+	    (mnemonic == ZYDIS_MNEMONIC_MOV || mnemonic == ZYDIS_MNEMONIC_MOVZX ||
+	     mnemonic == ZYDIS_MNEMONIC_MOVSX || mnemonic == ZYDIS_MNEMONIC_MOVSXD)) {
+		if (operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER || mem_bytes > 8u) {
+			return false;
+		}
+		uint64_t dummy    = 0;
+		uint32_t dst_bits = 0;
+		if (!ReadGpr(context, operands[0].reg.value, dummy, dst_bits)) {
+			return false;
+		}
+		if (mnemonic == ZYDIS_MNEMONIC_MOV && mem_bytes * 8u != dst_bits) {
+			return false;
+		}
+		if (mnemonic == ZYDIS_MNEMONIC_MOVZX && (mem_bytes != 1u && mem_bytes != 2u)) {
+			return false;
+		}
+		if ((mnemonic == ZYDIS_MNEMONIC_MOVSX || mnemonic == ZYDIS_MNEMONIC_MOVSXD) &&
+		    (mem_bytes != 1u && mem_bytes != 2u && mem_bytes != 4u)) {
+			return false;
+		}
+		if (!read(userdata, mem_addr, buffer, mem_bytes)) {
+			return false;
+		}
+		uint64_t val = LoadUnsigned(buffer, mem_bytes);
+		if (mnemonic == ZYDIS_MNEMONIC_MOVSX || mnemonic == ZYDIS_MNEMONIC_MOVSXD) {
+			val = SignExtend(val, mem_bytes);
+		}
+		if (!WriteGpr(context, operands[0].reg.value, val)) {
+			return false;
+		}
+		context.Advance(instruction.length);
+		return true;
+	}
+
+	if (visible == 2u && (mnemonic == ZYDIS_MNEMONIC_CMP || mnemonic == ZYDIS_MNEMONIC_TEST)) {
+		if (mem_bytes != 1u && mem_bytes != 2u && mem_bytes != 4u && mem_bytes != 8u) {
+			return false;
+		}
+		const auto& other     = operands[1 - mem_idx];
+		uint64_t    other_val = 0;
+		const auto  bits      = static_cast<uint32_t>(mem_bytes * 8u);
+		if (other.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+			uint32_t reg_bits = 0;
+			if (!ReadGpr(context, other.reg.value, other_val, reg_bits) || reg_bits != bits) {
+				return false;
+			}
+		} else if (other.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && mem_idx == 0) {
+			other_val = DecodeImmediate(other);
+		} else {
+			return false;
+		}
+		if (!read(userdata, mem_addr, buffer, mem_bytes)) {
+			return false;
+		}
+		const uint64_t mem_val = LoadUnsigned(buffer, mem_bytes);
+		const uint64_t lhs     = (mem_idx == 0) ? mem_val : other_val;
+		const uint64_t rhs     = (mem_idx == 0) ? other_val : mem_val;
+		const uint64_t arith   = (mnemonic == ZYDIS_MNEMONIC_CMP)
+		                             ? ComputeCmpFlags(lhs, rhs, bits)
+		                             : ComputeTestFlags(lhs, rhs, bits);
+		context.SetFlags((context.Flags() & ~kArithFlagsMask) | arith);
+		context.Advance(instruction.length);
+		return true;
+	}
+
+	// Scalar/packed SSE & AVX loads into XMM/YMM.
+	if (visible == 2u && mem_idx == 1 && operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+		uint8_t reg_idx = 0;
+		switch (mnemonic) {
+			case ZYDIS_MNEMONIC_MOVSS:
+			case ZYDIS_MNEMONIC_VMOVSS:
+			case ZYDIS_MNEMONIC_MOVD:
+			case ZYDIS_MNEMONIC_VMOVD:
+				if (mem_bytes != 4u || !GetXmmIndex(operands[0].reg.value, reg_idx)) {
+					return false;
+				}
+				if (auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+					if (!read(userdata, mem_addr, buffer, 4u)) {
+						return false;
+					}
+					std::memset(buffer + 4u, 0, 12u);
+					std::memcpy(xmm, buffer, 16u);
+					if (is_vex) context.ClearUpperYmm(reg_idx);
+					context.Advance(instruction.length);
+					return true;
+				}
+				return false;
+
+			case ZYDIS_MNEMONIC_MOVSD:
+			case ZYDIS_MNEMONIC_VMOVSD:
+			case ZYDIS_MNEMONIC_MOVQ:
+			case ZYDIS_MNEMONIC_VMOVQ:
+				if (mem_bytes != 8u || !GetXmmIndex(operands[0].reg.value, reg_idx)) {
+					return false;
+				}
+				if (auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+					if (!read(userdata, mem_addr, buffer, 8u)) {
+						return false;
+					}
+					std::memset(buffer + 8u, 0, 8u);
+					std::memcpy(xmm, buffer, 16u);
+					if (is_vex) context.ClearUpperYmm(reg_idx);
+					context.Advance(instruction.length);
+					return true;
+				}
+				return false;
+
+			case ZYDIS_MNEMONIC_MOVLPS:
+			case ZYDIS_MNEMONIC_MOVLPD:
+			case ZYDIS_MNEMONIC_MOVHPS:
+			case ZYDIS_MNEMONIC_MOVHPD:
+				if (mem_bytes != 8u || !GetXmmIndex(operands[0].reg.value, reg_idx)) {
+					return false;
+				}
+				if (auto* xmm = static_cast<uint8_t*>(context.Xmm(reg_idx)); xmm != nullptr) {
+					if (!read(userdata, mem_addr, buffer, 8u)) {
+						return false;
+					}
+					const size_t dst_off =
+					    (mnemonic == ZYDIS_MNEMONIC_MOVHPS || mnemonic == ZYDIS_MNEMONIC_MOVHPD)
+					        ? 8u
+					        : 0u;
+					std::memcpy(xmm + dst_off, buffer, 8u);
+					context.Advance(instruction.length);
+					return true;
+				}
+				return false;
+
+			case ZYDIS_MNEMONIC_MOVAPS:
+			case ZYDIS_MNEMONIC_MOVUPS:
+			case ZYDIS_MNEMONIC_MOVAPD:
+			case ZYDIS_MNEMONIC_MOVUPD:
+			case ZYDIS_MNEMONIC_MOVDQA:
+			case ZYDIS_MNEMONIC_MOVDQU:
+			case ZYDIS_MNEMONIC_LDDQU:
+				if (mem_bytes != 16u || !GetXmmIndex(operands[0].reg.value, reg_idx)) {
+					return false;
+				}
+				if (auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+					if (!read(userdata, mem_addr, buffer, 16u)) {
+						return false;
+					}
+					std::memcpy(xmm, buffer, 16u);
+					context.Advance(instruction.length);
+					return true;
+				}
+				return false;
+
+			case ZYDIS_MNEMONIC_VMOVAPS:
+			case ZYDIS_MNEMONIC_VMOVUPS:
+			case ZYDIS_MNEMONIC_VMOVAPD:
+			case ZYDIS_MNEMONIC_VMOVUPD:
+			case ZYDIS_MNEMONIC_VMOVDQA:
+			case ZYDIS_MNEMONIC_VMOVDQU:
+			case ZYDIS_MNEMONIC_VLDDQU:
+				if (!is_vex) return false;
+				if (mem_bytes == 16u && GetXmmIndex(operands[0].reg.value, reg_idx)) {
+					if (auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+						if (!read(userdata, mem_addr, buffer, 16u)) {
+							return false;
+						}
+						std::memcpy(xmm, buffer, 16u);
+						context.ClearUpperYmm(reg_idx);
+						context.Advance(instruction.length);
+						return true;
+					}
+					return false;
+				}
+				if (mem_bytes == 32u && GetYmmIndex(operands[0].reg.value, reg_idx)) {
+					if (!read(userdata, mem_addr, buffer, 32u)) {
+						return false;
+					}
+					if (!context.TryWriteYmm(reg_idx, buffer)) {
+						return false;
+					}
+					context.Advance(instruction.length);
+					return true;
+				}
+				return false;
+
+			default: return false;
+		}
+	}
+
+	// 3-operand VEX loads: VMOVLPS / VMOVLPD / VMOVHPS / VMOVHPD xmm_dst, xmm_src, [mem]
+	if (visible == 3u && is_vex && mem_idx == 2 && mem_bytes == 8u &&
+	    operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+	    operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+	    (mnemonic == ZYDIS_MNEMONIC_VMOVLPS || mnemonic == ZYDIS_MNEMONIC_VMOVLPD ||
+	     mnemonic == ZYDIS_MNEMONIC_VMOVHPS || mnemonic == ZYDIS_MNEMONIC_VMOVHPD)) {
+		uint8_t dst_idx = 0;
+		uint8_t src_idx = 0;
+		if (!GetXmmIndex(operands[0].reg.value, dst_idx) ||
+		    !GetXmmIndex(operands[1].reg.value, src_idx)) {
+			return false;
+		}
+		auto* dst_xmm = context.Xmm(dst_idx);
+		auto* src_xmm = context.Xmm(src_idx);
+		if (dst_xmm == nullptr || src_xmm == nullptr) {
+			return false;
+		}
+		if (!read(userdata, mem_addr, buffer, 8u)) {
+			return false;
+		}
+		uint8_t merged[16] {};
+		std::memcpy(merged, src_xmm, 16u);
+		const bool high =
+		    (mnemonic == ZYDIS_MNEMONIC_VMOVHPS || mnemonic == ZYDIS_MNEMONIC_VMOVHPD);
+		std::memcpy(merged + (high ? 8u : 0u), buffer, 8u);
+		std::memcpy(dst_xmm, merged, 16u);
+		context.ClearUpperYmm(dst_idx);
+		context.Advance(instruction.length);
+		return true;
+	}
+	return false;
 }
 
 } // namespace Loader::X64InstructionEmulator

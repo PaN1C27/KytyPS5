@@ -15548,6 +15548,179 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckSubpageCleanFaults() {
+    constexpr const char *name = "SubpageCleanFaults";
+    constexpr uintptr_t base = 0x0000000205080000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint64_t page_size = 0x10000;
+
+    // Writes user SGPR s4 into dst buffer s[0:3] at offset 0.
+    std::vector<u32> write_const{
+        EncodeVop1(0x01u, 1, 4),
+        EncodeMubuf0(0x1cu, 0, false, false),
+        EncodeMubuf1(1, 0, 0),
+    };
+    AppendEnd(&write_const);
+
+    // Loads dword 0 from s[0:3], s[4:7], s[8:11], sums them, stores to s[12:15].
+    std::vector<u32> sum_three{
+        EncodeMubuf0(0x0cu, 0, false, false),
+        EncodeMubuf1(1, 0, 0),
+        EncodeMubuf0(0x0cu, 0, false, false),
+        EncodeMubuf1(2, 1, 0),
+        EncodeMubuf0(0x0cu, 0, false, false),
+        EncodeMubuf1(3, 2, 0),
+        EncodeSopp(0x0cu, 0),
+        EncodeVop2(0x25u, 1, Vgpr(2), 1),
+        EncodeVop2(0x25u, 1, Vgpr(3), 1),
+        EncodeMubuf0(0x1cu, 0, false, false),
+        EncodeMubuf1(1, 3, 0),
+    };
+    AppendEnd(&sum_three);
+
+    for (const auto *code : {&write_const, &sum_three}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, page_size, 0, &direct_offset) == 0,
+            "subpage fault test direct allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map direct memory",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x33, 0x10, direct_offset, page_size) == 0 &&
+                reinterpret_cast<uintptr_t>(mapped) == base,
+            "subpage fault test mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    constexpr std::array<u32, 4> kInitClean{0x11223344u, 0x55667788u, 0x99aabbcdu, 0xdeadc0deu};
+    std::memcpy(reinterpret_cast<void *>(base + 0x000), kInitClean.data(), sizeof(kInitClean));
+    const u32 init_write_slot = 0x01020304u;
+    std::memcpy(reinterpret_cast<void *>(base + 0x200), &init_write_slot, sizeof(init_write_slot));
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &cache = context.GetBufferCache();
+
+    constexpr uint64_t kGpuDirtyAddr = base + 0x100;
+    constexpr uint64_t kCleanReadAddr = base + 0x000;
+    constexpr uint64_t kCleanWriteAddr = base + 0x200;
+    constexpr uint64_t kCleanSimdAddr = base + 0x210;
+    constexpr uint64_t kResultAddr = base + 0x4000; // Separate 16 KiB page
+    constexpr u32 kGpuValue = 0xcafebabeu;
+    constexpr u32 kCpuScalarWrite = 0x778899aau;
+    constexpr std::array<u32, 4> kCpuSimdWrite{0x10203040u, 0x50607080u, 0x90a0b0c0u, 0xd0e0f000u};
+
+    const auto set_buffer = [](HW::Shader &shaders, u32 slot, uint64_t address, u32 bytes) {
+      ShaderBufferResource descriptor{};
+      descriptor.UpdateAddress48(address);
+      descriptor.fields[2] = bytes;
+      descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (3u << 28u);
+      for (u32 i = 0; i < 4; ++i) {
+        shaders.SetCsUserSgpr(slot + i, descriptor.fields[i]);
+      }
+    };
+
+    context.GetGpu().SendCommandSync([&] {
+      context.MapMemory(base, allocation_size);
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(write_const.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 5});
+      set_buffer(shaders, 0, kGpuDirtyAddr, 16u);
+      shaders.SetCsUserSgpr(4, kGpuValue);
+      processor.DispatchDirect(1, 1, 1, 0x41u);
+      processor.TriggerEvent(0x00000007u, 0u);
+    });
+
+    Require(name, "page marked GPU-modified",
+            cache.IsRegionGpuModified(base, BufferCache::CACHING_PAGESIZE),
+            "page 0 should be GPU-modified after compute write");
+
+    // 1. Clean sub-page reads from non-GPU thread must succeed without downloading or unmarking page 0.
+    const u32 r0 = *reinterpret_cast<const volatile u32 *>(kCleanReadAddr + 0);
+    const u32 r1 = *reinterpret_cast<const volatile u32 *>(kCleanReadAddr + 4);
+    const uint64_t r23 = *reinterpret_cast<const volatile uint64_t *>(kCleanReadAddr + 8);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(name, "clean sub-page read values",
+            r0 == kInitClean[0] && r1 == kInitClean[1] &&
+                static_cast<u32>(r23) == kInitClean[2] &&
+                static_cast<u32>(r23 >> 32u) == kInitClean[3],
+            "clean sub-page read returned unexpected bytes");
+    Require(name, "clean read avoided GPU readback",
+            cache.IsRegionGpuModified(base, BufferCache::CACHING_PAGESIZE) &&
+                cache.HasGpuDirtyBytes(kGpuDirtyAddr, sizeof(u32)),
+            "clean sub-page read unnecessarily downloaded the GPU-modified page");
+
+    // 2. Reading GPU-dirty bytes on page 0 falls back to HandleGpuFault, downloads GPU value,
+    //    unmarks the page GPU-modified, and preserves clean bytes on the same page.
+    const u32 downloaded_gpu = *reinterpret_cast<const volatile u32 *>(kGpuDirtyAddr);
+    const u32 preserved_clean0 = *reinterpret_cast<const volatile u32 *>(kCleanReadAddr + 0);
+    const u32 preserved_write_slot = *reinterpret_cast<const volatile u32 *>(kCleanWriteAddr);
+    Require(name, "dirty-byte fallback downloaded GPU bytes and preserved clean bytes",
+            downloaded_gpu == kGpuValue && preserved_clean0 == kInitClean[0] &&
+                preserved_write_slot == init_write_slot &&
+                !cache.IsRegionGpuModified(base, BufferCache::CACHING_PAGESIZE),
+            "dirty-byte readback failed or clobbered clean bytes");
+
+    // 3. Subsequent CPU writes on page 0 are visible to a follow-up GPU shader alongside the
+    //    earlier GPU-written value.
+    *reinterpret_cast<volatile u32 *>(kCleanWriteAddr) = kCpuScalarWrite;
+    const uint64_t lo64 = (uint64_t{kCpuSimdWrite[1]} << 32u) | kCpuSimdWrite[0];
+    const uint64_t hi64 = (uint64_t{kCpuSimdWrite[3]} << 32u) | kCpuSimdWrite[2];
+    *reinterpret_cast<volatile uint64_t *>(kCleanSimdAddr + 0) = lo64;
+    *reinterpret_cast<volatile uint64_t *>(kCleanSimdAddr + 8) = hi64;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+
+    u32 gpu_sum = 0;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(sum_three.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 16});
+      set_buffer(shaders, 0, kCleanWriteAddr, sizeof(u32));
+      set_buffer(shaders, 4, kGpuDirtyAddr, sizeof(u32));
+      set_buffer(shaders, 8, kCleanSimdAddr, sizeof(u32));
+      set_buffer(shaders, 12, kResultAddr, sizeof(u32));
+      processor.DispatchDirect(1, 1, 1, 0x41u);
+      cache.ReadMemory(kResultAddr, sizeof(u32));
+      Require(name, "read GPU sum backing",
+              LibKernel::Memory::TryReadBacking(kResultAddr, &gpu_sum, sizeof(gpu_sum)),
+              "failed to read sum result");
+    });
+    const u32 expected_sum = kCpuScalarWrite + kGpuValue + kCpuSimdWrite[0];
+    Require(name, "GPU observed CPU writes and prior GPU write",
+            gpu_sum == expected_sum,
+            "GPU compute shader did not observe CPU writes after dirty-byte readback");
+
+    context.GetGpu().SendCommandSync([&] {
+      context.UnmapMemory(base, allocation_size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "subpage fault test unmap failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "subpage fault test release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRenderExecutorColorMetadataClear() {
     constexpr const char *name = "RenderExecutorColorMetadataClear";
     struct PackedCase {
@@ -62065,6 +62238,11 @@ int main(int argc, char **argv) {
     vulkan.CheckComputeBarrierSync();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--subpage-fault-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSubpageCleanFaults();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckOrderedDispatch();
@@ -62395,6 +62573,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   vulkan.CheckComputeBarrierSync();
+  vulkan.CheckSubpageCleanFaults();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckMergedHsTessellationPrepare(vulkan);

@@ -88,6 +88,24 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	return true;
 }
 
+bool RenderContext::TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	if (data == nullptr || size == 0 || size > 64 || !(GuestRange {vaddr, size}.Valid())) {
+		return false;
+	}
+	if ((vaddr >> BufferCache::CACHING_PAGEBITS) !=
+	    ((vaddr + size - 1u) >> BufferCache::CACHING_PAGEBITS)) {
+		return false;
+	}
+	if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size)) {
+		return false;
+	}
+	if (m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    m_texture_cache.HasReadTrackedImage(vaddr, size)) {
+		return false;
+	}
+	return m_buffer_cache.TryReadCleanSubpage(vaddr, data, size);
+}
+
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
 	if (tick == 0) {

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -679,6 +680,34 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, fault.load_length,
 			                                             value);
 			return true;
+		}
+		if (access == GpuAccess::Read) {
+			using Clock = std::chrono::steady_clock;
+			thread_local uint64_t          t_last_clean_page = 0;
+			thread_local uint32_t          t_clean_streak    = 0;
+			thread_local Clock::time_point t_clean_window {};
+			const uint64_t                 page = info->access_violation_vaddr >> 14u;
+			const auto                     now  = Clock::now();
+			if (page == t_last_clean_page &&
+			    (now - t_clean_window) < std::chrono::milliseconds(2)) {
+				++t_clean_streak;
+			} else {
+				t_last_clean_page = page;
+				t_clean_streak    = 1u;
+				t_clean_window    = now;
+			}
+			constexpr uint32_t kCleanSubpageBurstLimit = 256u;
+			if (t_clean_streak <= kCleanSubpageBurstLimit &&
+			    Loader::X64InstructionEmulator::TryEmulateCleanMemoryRead(
+			        info->native_context, info->access_violation_vaddr,
+			        [](void*, uint64_t addr, void* out, size_t size) {
+				        return Libs::LibKernel::Memory::TryReadCleanGpuBufferMemory(addr, out,
+				                                                                    size);
+			        })) {
+				return true;
+			}
+			t_clean_streak    = 0;
+			t_last_clean_page = 0;
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

@@ -531,6 +531,13 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 target_link_libraries(memory_tracker_tests fmt::fmt common)
 target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
 
+add_executable(x64_clean_memory_emulation_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/X64CleanMemoryEmulationTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
+)
+target_link_libraries(x64_clean_memory_emulation_tests common fmt::fmt Zydis::Zydis xbyak::xbyak)
+target_include_directories(x64_clean_memory_emulation_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderVertexMetadata.cpp"
@@ -806,6 +813,7 @@ if(BUILD_TESTING)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+	add_test(NAME x64_clean_memory_emulation COMMAND $<TARGET_FILE:x64_clean_memory_emulation_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
@@ -928,6 +936,7 @@ if(BUILD_TESTING)
 		scalar_provenance_tests
 		image_page_table_tests
 		memory_tracker_tests
+		x64_clean_memory_emulation_tests
 		page_manager_tests
 		build_flags_tests
 		archive_file_tests

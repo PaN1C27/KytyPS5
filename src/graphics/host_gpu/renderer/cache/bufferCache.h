@@ -15,6 +15,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -89,6 +90,8 @@ public:
 	[[nodiscard]] bool FindCleanRange(uint64_t vaddr, uint64_t size, uint64_t bound_lo,
 	                                  uint64_t bound_hi, uint64_t& out_lo,
 	                                  uint64_t& out_hi) const;
+	// Thread-safe clean sub-page read on GPU-tracked buffer pages without stalling the GPU.
+	[[nodiscard]] bool TryReadCleanSubpage(uint64_t vaddr, void* data, uint64_t size) const;
 	[[nodiscard]] bool HasPendingBdaSync() const noexcept {
 		return m_bda_sync_pending.load(std::memory_order_acquire);
 	}
@@ -167,7 +170,9 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
+	mutable std::shared_mutex                         m_gpu_modified_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                          m_gpu_downloading_ranges;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

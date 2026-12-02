@@ -154,19 +154,26 @@ void BufferCache::DeleteBuffer(BufferId id) {
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
-	std::vector<vk::BufferCopy> copies;
-	uint64_t                    total_size     = 0;
-	const auto                  buffer_address = buffer.CpuAddress();
+	std::vector<vk::BufferCopy>                copies;
+	std::vector<std::pair<uint64_t, uint64_t>> downloaded_ranges;
+	uint64_t                                   total_size     = 0;
+	const auto                                 buffer_address = buffer.CpuAddress();
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
-		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
-		                                           "buffer download");
-		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
-			    copies.emplace_back(start - buffer_address, total_size, end - start);
-			    // Start each packed range on its own 64-byte cache line.
-			    total_size += Common::AlignUp(end - start, 64);
-		    });
-		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    {
+			    std::unique_lock lock(m_gpu_modified_mutex);
+			    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
+			                                           "buffer download");
+			    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+				    const auto range_size = end - start;
+				    copies.emplace_back(start - buffer_address, total_size, range_size);
+				    downloaded_ranges.emplace_back(start, range_size);
+				    m_gpu_downloading_ranges.Add(start, range_size);
+				    // Start each packed range on its own 64-byte cache line.
+				    total_size += Common::AlignUp(range_size, 64);
+			    });
+			    m_gpu_modified_ranges.Subtract(address, bytes);
+		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -206,13 +213,18 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
-	auto publish = [total_size, buffer_address, copies = std::move(copies),
-	                download = std::move(download)] {
+	auto publish = [this, total_size, buffer_address, copies = std::move(copies),
+	                downloaded_ranges = std::move(downloaded_ranges),
+	                download          = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
 			Libs::LibKernel::Memory::WriteBacking(
 			    buffer_address + copy.srcOffset,
 			    download.mapped + (copy.dstOffset - download.offset), copy.size);
+		}
+		std::unique_lock lock(m_gpu_modified_mutex);
+		for (const auto& [start, range_size]: downloaded_ranges) {
+			m_gpu_downloading_ranges.Subtract(start, range_size);
 		}
 	};
 	if constexpr (async) {
@@ -265,7 +277,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
-	if (!m_gpu_modified_ranges.Empty()) {
+	if (!m_gpu_modified_ranges.Empty() || !m_gpu_downloading_ranges.Empty()) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
 	}
 	for (const auto& [vaddr, id]: m_buffers) {
@@ -515,12 +527,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
-		m_gpu_modified_ranges.Add(vaddr, size);
+		{
+			std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.Add(vaddr, size);
+		}
 		ShaderRecompiler::IR::InvalidateSrtCleanBackingRange(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
+	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
@@ -685,16 +700,36 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
-	return m_gpu_modified_ranges.Intersects(vaddr, size);
+	std::shared_lock lock(m_gpu_modified_mutex);
+	return m_gpu_modified_ranges.Intersects(vaddr, size) ||
+	       m_gpu_downloading_ranges.Intersects(vaddr, size);
 }
 
 bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	std::shared_lock lock(m_gpu_modified_mutex);
 	return m_gpu_modified_ranges.Contains(vaddr, size);
 }
 
 bool BufferCache::FindCleanRange(uint64_t vaddr, uint64_t size, uint64_t bound_lo,
                                  uint64_t bound_hi, uint64_t& out_lo, uint64_t& out_hi) const {
-	return m_gpu_modified_ranges.FindGapContaining(vaddr, size, bound_lo, bound_hi, out_lo, out_hi);
+	std::shared_lock lock(m_gpu_modified_mutex);
+	if (!m_gpu_modified_ranges.FindGapContaining(vaddr, size, bound_lo, bound_hi, out_lo, out_hi)) {
+		return false;
+	}
+	if (!m_gpu_downloading_ranges.Empty()) {
+		return m_gpu_downloading_ranges.FindGapContaining(vaddr, size, out_lo, out_hi, out_lo,
+		                                                  out_hi);
+	}
+	return true;
+}
+
+bool BufferCache::TryReadCleanSubpage(uint64_t vaddr, void* data, uint64_t size) const {
+	std::shared_lock lock(m_gpu_modified_mutex);
+	if (m_gpu_modified_ranges.Intersects(vaddr, size) ||
+	    m_gpu_downloading_ranges.Intersects(vaddr, size)) {
+		return false;
+	}
+	return LibKernel::Memory::TryReadBacking(vaddr, data, size);
 }
 
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
@@ -718,8 +753,11 @@ void BufferCache::RunGarbageCollector() {
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
-		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
-		                                           buffer.Size(), "garbage collection");
+		{
+			std::shared_lock lock(m_gpu_modified_mutex);
+			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+			                                           buffer.Size(), "garbage collection");
+		}
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (dirty && !aggressive) {
 			return false;
