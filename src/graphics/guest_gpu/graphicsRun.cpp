@@ -311,7 +311,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		    write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t);
 		const uint32_t* write_src = write_one_address ? &src[dw_num - 1u] : src;
 		if (GuestRange {dst, write_size}.Valid() && m_renderer.IsMapped(dst, write_size) &&
-		    m_renderer.GetTextureCache().WriteBackTick(dst, write_size) == 0) {
+		    m_renderer.GetTextureCache().WriteBackTick(dst, write_size) == 0 &&
+		    !m_renderer.GetTextureCache().HasReadTrackedImage(dst, write_size)) {
 			auto& buffers = m_renderer.GetBufferCache();
 			if (buffers.IsRegionGpuModified(dst, write_size)) {
 				if (buffers.HasGpuDirtyBytes(dst, write_size)) {
@@ -1020,6 +1021,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		auto&      buffers = m_renderer.GetBufferCache();
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
+		    m_renderer.GetTextureCache().HasReadTrackedImage(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}

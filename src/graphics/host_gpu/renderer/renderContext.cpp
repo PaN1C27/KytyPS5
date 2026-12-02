@@ -50,6 +50,10 @@ void RenderContext::ShutdownGpu() {
 	}
 }
 
+bool RenderContext::HasGpu() const noexcept {
+	return m_gpu != nullptr && !m_gpu->IsStopping();
+}
+
 GuestGpu& RenderContext::GetGpu() const {
 	EXIT_IF(m_gpu == nullptr);
 	return *m_gpu;
@@ -76,7 +80,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		if (!m_texture_cache.ReadMemory(fault_vaddr, fault_size) ||
+		    m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		}
 	}
 	return true;
 }

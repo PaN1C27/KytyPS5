@@ -5169,6 +5169,149 @@ public:
               "the large storage-readback mapping release failed");
     }
 
+    // With linear and storage readback flags off, GPU-written linear images are
+    // read-trapped on demand; the first CPU read downloads synchronously and
+    // promotes subsequent GPU writes to async pre-readback at ProcessDownloadImages
+    // so later reads observe fresh data without faulting. Adjacent or partial CPU
+    // writes preserve GPU bytes without falsely promoting async pre-readback.
+    {
+      constexpr uint64_t auto_linear_address = fault_base + 0x35000;
+      constexpr uint64_t auto_write_address = fault_base + 0x36000;
+      constexpr std::array<float, 4> texel1{1.0f, 2.0f, 3.0f, 0.0f};
+      constexpr std::array<float, 4> texel2{4.0f, 5.0f, 6.0f, 7.0f};
+      constexpr std::array<uint32_t, 4> stale{0x11111111u, 0x11111111u,
+                                              0x11111111u, 0x11111111u};
+      constexpr auto written1 = std::bit_cast<std::array<uint32_t, 4>>(texel1);
+      constexpr auto written2 = std::bit_cast<std::array<uint32_t, 4>>(texel2);
+      std::memset(reinterpret_cast<void *>(auto_linear_address), 0x11, 0x2000);
+
+      auto &texture_cache = resources.GetTextureCache();
+      auto &scheduler = resources.GetCommandScheduler();
+      ImageId auto_img{};
+      bool initial_state_ok = false;
+      bool promoted_state_ok = false;
+      bool handoff_state_ok = false;
+      bool buffer_not_created = false;
+      bool adjacent_not_promoted = false;
+
+      const auto write_linear = [&](uint64_t address,
+                                    const std::array<float, 4> &color) {
+        auto desc =
+            MakeLinearDesc(address, 0, vk::Format::eR32G32B32A32Sfloat,
+                           Prospero::BufferFormat::k32_32_32_32Float,
+                           Prospero::ImageType::kColor2D, {8, 8, 1}, 1, 16, 1);
+        desc.type = TextureCache::BindingType::Storage;
+        desc.info.tile_mode = Prospero::TileMode::kLinear;
+        desc.info.pitch = 0;
+        desc.info.UpdateSize();
+        desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto id = texture_cache.FindImage(desc);
+        (void)texture_cache.FindTexture(id, desc);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            vk::ClearValue{vk::ClearColorValue{color}});
+        return id;
+      };
+
+      LibKernel::Memory::InstallGpuResources(&resources);
+      gpu.SendCommandSync([&] {
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+        TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
+        auto_img = write_linear(auto_linear_address, texel1);
+        initial_state_ok =
+            !TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
+            texture_cache.HasReadTrackedImage(auto_linear_address,
+                                              sizeof(written1));
+      });
+
+      std::array<uint32_t, 4> read_first{};
+      std::memcpy(read_first.data(),
+                  reinterpret_cast<const void *>(auto_linear_address),
+                  sizeof(read_first));
+      bool cleared_after_read = false;
+      gpu.SendCommandSync([&] {
+        cleared_after_read = !texture_cache.HasReadTrackedImage(
+            auto_linear_address, sizeof(written1));
+        buffer_not_created = !buffer_cache.IsRegionRegistered(
+            auto_linear_address, sizeof(written1));
+        (void)write_linear(auto_linear_address, texel2);
+        promoted_state_ok =
+            TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
+            texture_cache.HasReadTrackedImage(auto_linear_address,
+                                              sizeof(written2));
+        texture_cache.ProcessDownloadImages();
+        handoff_state_ok =
+            !TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
+            texture_cache.WriteBackTick(auto_linear_address,
+                                        sizeof(written2)) != 0 &&
+            !texture_cache.HasReadTrackedImage(auto_linear_address,
+                                               sizeof(written2));
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+      });
+
+      const bool writeback_cleared =
+          texture_cache.WriteBackTick(auto_linear_address, sizeof(written2)) ==
+          0;
+      Common::DebugCounters::SetEnabled(true);
+      const auto faults_before =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      std::array<uint32_t, 4> read_second{};
+      std::memcpy(read_second.data(),
+                  reinterpret_cast<const void *>(auto_linear_address),
+                  sizeof(read_second));
+      const auto faults_after =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      Common::DebugCounters::SetEnabled(false);
+
+      ImageId write_img{};
+      gpu.SendCommandSync([&] {
+        write_img = write_linear(auto_write_address, texel1);
+      });
+      // Write beside the 1 KiB linear image in the same 4 KiB page.
+      std::memcpy(reinterpret_cast<void *>(auto_write_address + 0xc00),
+                  stale.data(), sizeof(stale));
+      std::array<uint32_t, 4> preserved_after_adjacent{};
+      std::memcpy(preserved_after_adjacent.data(),
+                  reinterpret_cast<const void *>(auto_write_address),
+                  sizeof(preserved_after_adjacent));
+      gpu.SendCommandSync([&] {
+        (void)write_linear(auto_write_address, texel1);
+        adjacent_not_promoted =
+            !TextureCacheTestAccess::PendingDownload(texture_cache, write_img);
+      });
+      // Partial CPU write inside the read-tracked linear image preserves bytes
+      // outside the write.
+      std::memcpy(reinterpret_cast<void *>(auto_write_address + 16),
+                  written2.data(), sizeof(written2));
+      std::array<uint32_t, 4> partial_head{};
+      std::array<uint32_t, 4> partial_tail{};
+      std::memcpy(partial_head.data(),
+                  reinterpret_cast<const void *>(auto_write_address),
+                  sizeof(partial_head));
+      std::memcpy(partial_tail.data(),
+                  reinterpret_cast<const void *>(auto_write_address + 16),
+                  sizeof(partial_tail));
+      LibKernel::Memory::InstallGpuResources(nullptr);
+
+      Require("GpuCommandLane", "auto linear first read fault",
+              initial_state_ok && read_first == written1 &&
+                  cleared_after_read && buffer_not_created,
+              "a GPU-written linear image was not read back on first CPU fault "
+              "or created a spurious buffer");
+      Require("GpuCommandLane", "auto linear async promotion",
+              promoted_state_ok && handoff_state_ok && writeback_cleared &&
+                  read_second == written2 && faults_after == faults_before,
+              "a CPU-read linear image did not promote to zero-fault async "
+              "pre-readback");
+      Require("GpuCommandLane", "auto linear adjacent and partial CPU write",
+              preserved_after_adjacent == written1 && adjacent_not_promoted &&
+                  partial_head == written1 && partial_tail == written2,
+              "an adjacent or partial CPU write lost GPU linear image bytes or "
+              "falsely promoted async readback");
+    }
+
     resources.UnmapMemory(fault_base, fault_size);
     Require("GpuCommandLane", "processor fault unmap",
             Libs::LibKernel::Memory::KernelMunmap(fault_base, fault_size) == 0,

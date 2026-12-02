@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -15,6 +16,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
 
@@ -235,6 +237,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	image.HeapChanged();
 	UntrackImage(id);
+	UntrackImageRead(id);
 	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
 		auto* bucket = m_image_page_table.Find(page);
 		if (bucket == nullptr) {
@@ -407,6 +410,27 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 }
 
+void TextureCache::TrackImageRead(ImageId id) {
+	auto& image = m_slot_images[id];
+	if (!image.registered || image.depth_id || image.read_tracked || m_readback_linear_images ||
+	    image.info.IsTiled() || !image.SafeToDownload() || !CanDownload(image)) {
+		return;
+	}
+	image.read_tracked = true;
+	m_read_tracked_count.fetch_add(1, std::memory_order_release);
+	m_page_manager.UpdatePageWatchers<true, true>(image.info.data.address, image.info.data.size);
+}
+
+void TextureCache::UntrackImageRead(ImageId id) {
+	auto& image = m_slot_images[id];
+	if (!image.read_tracked) {
+		return;
+	}
+	image.read_tracked = false;
+	m_read_tracked_count.fetch_sub(1, std::memory_order_release);
+	m_page_manager.UpdatePageWatchers<false, true>(image.info.data.address, image.info.data.size);
+}
+
 void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	// Small tiled targets are written back too: games read GPU results such as reductions and
 	// simulation state from them on the CPU (PPSA04263 keeps the origin of its ocean wave grid
@@ -415,7 +439,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
 	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
-	                   : m_readback_linear_images) {
+	                   : (m_readback_linear_images || image.cpu_read)) {
 		m_download_images.insert(id);
 	}
 }
@@ -556,6 +580,8 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
+			UntrackImageRead(destination_id);
+			m_download_images.erase(destination_id);
 		}
 		return;
 	}
@@ -579,10 +605,15 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
-	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
-	}
 	destination.ClearBufferModified();
+	if (source.IsGpuModified()) {
+		destination.cpu_read |= source.cpu_read;
+		destination.MarkGpuModified();
+		TrackImageRead(destination_id);
+		if (destination.cpu_read) {
+			TrackImageDownload(destination_id, destination);
+		}
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -599,7 +630,12 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
+		destination.cpu_read |= source.cpu_read;
 		destination.MarkGpuModified();
+		TrackImageRead(destination_id);
+		if (destination.cpu_read) {
+			TrackImageDownload(destination_id, destination);
+		}
 	}
 }
 
@@ -714,7 +750,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			EXIT("TextureCache: multisample depth conversion source is not native-current\n");
 		}
 		m_blit_helper.ReinterpretColorAsMsDepth(cached, replacement);
-		CommitGpuWrite(replacement);
+		CommitGpuWrite(replacement_id);
 	} else {
 		LOGF_COLOR(Log::Color::BrightYellow,
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
@@ -744,7 +780,8 @@ bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
 	       !TextureCache::SameBacking(cached, requested, false);
 }
 
-bool Publish(TextureCache& cache, Image& image) {
+bool Publish(TextureCache& cache, ImageId id) {
+	auto& image = cache.m_slot_images[id];
 	if (!cache.CanDownload(image)) {
 		return false;
 	}
@@ -754,6 +791,8 @@ bool Publish(TextureCache& cache, Image& image) {
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
 	image.MarkBufferModified();
+	cache.UntrackImageRead(id);
+	cache.m_download_images.erase(id);
 	return true;
 }
 
@@ -763,10 +802,10 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
+		if (merged && merged->SafeToDownload() && !Publish(cache, merged_id)) {
 			return;
 		}
-		if (!Publish(cache, cached)) {
+		if (!Publish(cache, cached_id)) {
 			return;
 		}
 		if (merged) {
@@ -1152,7 +1191,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					}
 				}
 				command.endRendering();
-				CommitGpuWrite(image);
+				CommitGpuWrite(id);
 				return;
 			}
 		}
@@ -1509,7 +1548,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
-			CommitGpuWrite(image);
+			CommitGpuWrite(id);
 			TrackImageDownload(id, image);
 			if (first_write) {
 				m_download_images.insert(id);
@@ -1529,7 +1568,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	TouchImage(image);
 	image.usage.render_target = true;
 	RefreshImage(id);
-	CommitGpuWrite(image);
+	CommitGpuWrite(id);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
 }
@@ -1568,7 +1607,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		metadata->second.owner = id;
 	}
 	RefreshImage(id);
-	CommitGpuWrite(image);
+	CommitGpuWrite(id);
 	if (image.info.HasSeparateStencil()) {
 		if (desc.info.HasSeparateStencil()) {
 			RefreshImage(AssociateStencil(id, desc.info.stencil));
@@ -1587,21 +1626,26 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 		EXIT("TextureCache: cannot mark an unavailable image GPU-written\n");
 	}
 	TrackImage(id);
-	CommitGpuWrite(image);
+	CommitGpuWrite(id);
 	if (image.info.HasSeparateStencil()) {
 		const auto stencil_id = AssociateStencil(id, image.info.stencil);
 		TrackImage(stencil_id);
-		CommitGpuWrite(m_slot_images[stencil_id]);
+		CommitGpuWrite(stencil_id);
 	}
 }
 
-void TextureCache::CommitGpuWrite(Image& image) {
+void TextureCache::CommitGpuWrite(ImageId id) {
+	auto& image = m_slot_images[id];
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	TrackImageRead(id);
+	if (image.cpu_read) {
+		TrackImageDownload(id, image);
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -1670,7 +1714,7 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	            subresources.base_layer, subresources.layer_count}, clear);
 	if (stencil_id) {
 		TrackImage(stencil_id);
-		CommitGpuWrite(m_slot_images[stencil_id]);
+		CommitGpuWrite(stencil_id);
 	}
 	return true;
 }
@@ -1705,7 +1749,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 			RefreshImage(stencil_id);
 		} else {
 			TrackImage(stencil_id);
-			CommitGpuWrite(m_slot_images[stencil_id]);
+			CommitGpuWrite(stencil_id);
 		}
 	}
 	command.EndRendering();
@@ -1716,7 +1760,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
 		                    range.layerCount, &clear, command.Handle());
 		command.Handle().endRendering();
-		CommitGpuWrite(image);
+		CommitGpuWrite(id);
 		return;
 	}
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
@@ -1734,7 +1778,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		                                        vk::ImageLayout::eTransferDstOptimal,
 		                                        &clear.depthStencil, 1, &native_range);
 	}
-	CommitGpuWrite(image);
+	CommitGpuWrite(id);
 }
 
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
@@ -1898,7 +1942,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool force_trap) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -1930,16 +1974,21 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	const bool trap_write_back =
+	    force_trap || m_readback_storage_images || (!m_readback_linear_images && image.read_tracked);
+	// Guest accesses to trapped write-backs wait until the stored data lands. Arm the write-back
+	// watcher before releasing read_tracked so access_watchers stays non-zero without a window.
+	if (trap_write_back) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
+			m_pending_write_backs.fetch_add(1, std::memory_order_release);
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
+	UntrackImageRead(id);
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	                                    trapped = trap_write_back] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
 		if (trapped) {
@@ -1947,13 +1996,14 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
+			m_pending_write_backs.fetch_sub(1, std::memory_order_release);
 		}
 	});
 	return true;
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
+	if (m_pending_write_backs.load(std::memory_order_acquire) == 0) {
 		return 0;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -1969,14 +2019,96 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
+bool TextureCache::HasReadTrackedImage(uint64_t address, uint64_t size) {
+	if (m_read_tracked_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (image.read_tracked) {
+			found = true;
+			return true;
+		}
+		return false;
+	});
+	return found;
+}
+
+bool TextureCache::ReadMemory(uint64_t address, uint64_t size, bool is_write) {
+	if (m_read_tracked_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	{
+		std::scoped_lock lock {m_lock};
+		bool             found = false;
+		ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, Image& image) {
+			if (image.read_tracked) {
+				found = true;
+				return true;
+			}
+			return false;
+		});
+		if (!found) {
+			return false;
+		}
+	}
+	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported image readback from an asynchronous GPU completion, "
+		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     address, size);
+	}
+	auto download_on_gpu = [this, page_begin, page_end, address, size, is_write] {
+		uint64_t wait_tick = 0;
+		{
+			std::scoped_lock lock {m_lock};
+			Common::SmallVector<ImageId, 8> image_ids;
+			ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId id, Image& image) {
+				if (image.read_tracked) {
+					image_ids.push_back(id);
+				}
+			});
+			for (const auto id: image_ids) {
+				auto& image = m_slot_images[id];
+				if (!image.read_tracked) {
+					continue;
+				}
+				if (!is_write && image.Overlaps(address, size)) {
+					image.cpu_read = true;
+				}
+				m_download_images.erase(id);
+				if (DownloadImageMemory(id, true)) {
+					wait_tick = m_scheduler.CurrentTick();
+				} else {
+					UntrackImageRead(id);
+				}
+			}
+		}
+		if (wait_tick != 0) {
+			m_scheduler.Wait(wait_tick);
+			m_scheduler.WaitPriorityOperations(wait_tick);
+		}
+	};
+	if (m_scheduler.Context().HasGpu() && !GuestGpu::IsGpuThread()) {
+		m_scheduler.Context().GetGpu().SendCommandSync(std::move(download_on_gpu));
+	} else {
+		download_on_gpu();
+	}
+	return true;
+}
+
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
 		if (image.info.data.address != address) {
 			return;
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		UntrackImageRead(id);
+		m_download_images.erase(id);
 	});
 }
 
@@ -2048,28 +2180,63 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
-	std::scoped_lock lock {m_lock};
-	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
-	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
-	Common::SmallVector<ImageId, 8> image_ids;
-	ForEachImageInRegion(page_begin, page_end - page_begin,
-	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
-	for (const auto id: image_ids) {
-		auto& owner = m_slot_images[id];
-		if (owner.Overlaps(address, size)) {
-			owner.MarkCpuDirty();
-			UntrackImage(id);
+	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	for (;;) {
+		if (m_read_tracked_count.load(std::memory_order_acquire) != 0) {
+			bool needs_readback = false;
+			{
+				std::scoped_lock lock {m_lock};
+				ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, Image& owner) {
+					if (owner.read_tracked &&
+					    (address > owner.info.data.address ||
+					     address + size < owner.info.data.End())) {
+						needs_readback = true;
+						return true;
+					}
+					return false;
+				});
+			}
+			if (needs_readback) {
+				(void)ReadMemory(address, size, true);
+			}
+		}
+
+		std::scoped_lock lock {m_lock};
+		bool             retry = false;
+		Common::SmallVector<ImageId, 8> image_ids;
+		ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId id, Image& owner) {
+			if (owner.read_tracked &&
+			    (address > owner.info.data.address || address + size < owner.info.data.End())) {
+				retry = true;
+				return true;
+			}
+			image_ids.push_back(id);
+			return false;
+		});
+		if (retry) {
 			continue;
 		}
-		const auto image_begin = owner.info.data.address;
-		const auto image_end   = owner.info.data.End();
-		if (page_end < image_end) {
-			UntrackImageHead(id);
-		} else if (image_begin < page_begin) {
-			UntrackImageTail(id);
-		} else {
-			MarkAsMaybeDirty(id, owner);
+		for (const auto id: image_ids) {
+			auto& owner = m_slot_images[id];
+			if (owner.Overlaps(address, size)) {
+				UntrackImageRead(id);
+				m_download_images.erase(id);
+				owner.MarkCpuDirty();
+				UntrackImage(id);
+				continue;
+			}
+			const auto image_begin = owner.info.data.address;
+			const auto image_end   = owner.info.data.End();
+			if (page_end < image_end) {
+				UntrackImageHead(id);
+			} else if (image_begin < page_begin) {
+				UntrackImageTail(id);
+			} else {
+				MarkAsMaybeDirty(id, owner);
+			}
 		}
+		return;
 	}
 }
 
@@ -2249,10 +2416,23 @@ void TextureCache::RunGarbageCollector() {
 }
 
 void TextureCache::ProcessDownloadImages() {
-	if (!m_readback_linear_images && !m_readback_tiled_images) {
+	if (m_readback_linear_images || m_readback_tiled_images) {
+		(void)DownloadQueuedImages();
 		return;
 	}
-	(void)DownloadQueuedImages();
+	std::scoped_lock lock {m_lock};
+	for (auto it = m_download_images.begin(); it != m_download_images.end();) {
+		const auto id    = *it;
+		auto&      image = m_slot_images[id];
+		if (!image.cpu_read) {
+			++it;
+			continue;
+		}
+		if (image.IsGpuModified()) {
+			(void)DownloadImageMemory(id);
+		}
+		it = m_download_images.erase(it);
+	}
 }
 
 bool TextureCache::WriteBackImages() {

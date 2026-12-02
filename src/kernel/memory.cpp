@@ -830,6 +830,7 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	    !Graphics::GuestGpu::IsGpuThread() ||
 	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
 	    GetGpuResources().GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
+	    GetGpuResources().GetTextureCache().HasReadTrackedImage(vaddr, size) ||
 	    !TryReadBufferBacking(vaddr, data, size)) {
 		std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	}
