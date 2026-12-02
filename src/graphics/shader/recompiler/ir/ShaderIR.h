@@ -623,6 +623,8 @@ struct ShaderInfo {
 	std::vector<SampledResourcePair> sampled_pairs;
 	std::vector<std::array<uint32_t, 2>> address_bases; // Flattened SRT slots of global bases.
 	std::vector<std::array<uint32_t, 2>> user_address_bases; // User data dwords of global bases.
+	std::vector<uint32_t>                address_base_extents;
+	std::vector<uint32_t>                user_address_base_extents;
 	std::array<uint32_t, 2>          ray_query_tlas {}; // Flattened SRT slots of the TLAS header.
 	std::vector<StageInput>          inputs;
 	std::vector<StageOutput>         outputs;
@@ -806,8 +808,10 @@ struct ResourcePlan {
 	std::vector<SrtRead>                srt_reads;
 	std::vector<std::pair<uint64_t, uint64_t>> source_reads;
 	bool                                capture_specialization_reads = false;
-	bool                                srt_plan_complete          = false;
-	bool                                resource_tracking_complete = false;
+	bool                                srt_plan_complete               = false;
+	bool                                resource_tracking_complete      = false;
+	bool                                has_payload_scalar_reads        = false;
+	bool                                keep_payload_scalar_reads_on_gpu = false;
 	ShaderInfo                          info;
 	UniformFillPlan                     uniform_fill;
 	// x86 walker over the retained SRT, descriptor and condition values.

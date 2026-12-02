@@ -744,12 +744,22 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 			return false;
 		}
 		const auto&    value = snapshot.images[snap_image++];
+		const auto&    spec_image = specialization.images[spec_idx];
 		const uint32_t meta_index =
-		    spec_idx < plan.info.images.size() ? spec_idx : specialization.images[spec_idx].indirect_root;
+		    spec_idx < plan.info.images.size() ? spec_idx : spec_image.indirect_root;
 		if (meta_index >= plan.info.images.size()) {
 			return false;
 		}
-		const auto& resource = plan.info.images[meta_index];
+		auto resource              = plan.info.images[meta_index];
+		resource.numeric_class     = spec_image.numeric_class;
+		resource.dimension         = spec_image.dimension;
+		resource.mip_count         = spec_image.mip_count;
+		resource.conversion_format = spec_image.conversion_format;
+		resource.shader_swizzle    = spec_image.shader_swizzle;
+		resource.srgb_decode       = spec_image.srgb_decode;
+		resource.cube              = spec_image.cube;
+		resource.skip_degamma      = spec_image.skip_degamma;
+		resource.heap              = spec_image.heap;
 		if (resource.heap) {
 			continue;
 		}

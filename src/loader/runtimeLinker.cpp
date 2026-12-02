@@ -647,15 +647,20 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
 			// needs no readback. Control-flow predicates hitting GPU-dirty bytes defer to unknown
 			// first; otherwise the load retries once its fault is handled, or reads zero.
-			uint32_t value = 0;
-			if (fault.abort_rip != 0 &&
-			    Libs::LibKernel::Memory::HasGpuDirtyBufferBytes(info->r10, sizeof(value))) {
-				Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerDeferredControlRead();
-				Loader::X64InstructionEmulator::Jump(info->native_context, fault.abort_rip);
-				return true;
+			uint32_t   value     = 0;
+			const bool gpu_dirty =
+			    Libs::LibKernel::Memory::HasGpuDirtyBufferBytes(info->r10, sizeof(value));
+			if (gpu_dirty) {
+				if (fault.abort_rip != 0) {
+					Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerDeferredControlRead();
+					Loader::X64InstructionEmulator::Jump(info->native_context, fault.abort_rip);
+					return true;
+				}
+				Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerGpuDirtyRead();
 			}
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+				Libs::Graphics::ShaderRecompiler::IR::MarkSrtWalkerGpuDirtyRead();
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;
 			}

@@ -617,7 +617,8 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		LOGF("ShaderRecompiler %s native IR before resource tracking:\n%s", stage,
 		     MakeIrDump(cfg_dump, ir).c_str());
 	}
-	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
+	IR::TrackResources(ir, decoded, native_cfg, options.input_info,
+	                   options.keep_payload_scalar_reads_on_gpu);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {

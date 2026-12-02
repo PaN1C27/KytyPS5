@@ -97,6 +97,8 @@ struct SrtWalkerFaultInfo {
 // When abort_rip is non-zero, jumping to it treats a GPU-dirty control-flow read as unknown.
 SrtWalkerFaultInfo SrtWalkerFault(uint64_t rip);
 void               MarkSrtWalkerDeferredControlRead();
+void               MarkSrtWalkerGpuDirtyRead();
+uint64_t           SrtWalkerGpuDirtyReadCount();
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

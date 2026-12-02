@@ -138,9 +138,12 @@ struct Fixture {
                  Value(0u), Value(0u), Value(0u)});
   }
 
-  void PlanAndTrack() { PlanAndTrack({.compute = &compute_info}); }
+  void PlanAndTrack(bool keep_payload_scalar_reads_on_gpu = false) {
+    PlanAndTrack({.compute = &compute_info}, keep_payload_scalar_reads_on_gpu);
+  }
 
-  void PlanAndTrack(Libs::Graphics::ShaderStageInputInfo input) {
+  void PlanAndTrack(Libs::Graphics::ShaderStageInputInfo input,
+                    bool keep_payload_scalar_reads_on_gpu = false) {
     for (size_t index = 0; index < program.blocks.size(); ++index) {
       const auto condition = program.blocks[index]->condition;
       if (!condition.IsEmpty())
@@ -162,7 +165,7 @@ struct Fixture {
         Emit(ValueOpcode::ReferenceU32, {value}, 0, target);
       }
     }
-    TrackResources(program, {}, {}, input);
+    TrackResources(program, {}, {}, input, keep_payload_scalar_reads_on_gpu);
   }
 };
 
@@ -6306,6 +6309,268 @@ void TestDynamicSrtReadRemainsExplicit() {
         "dynamic scalar read received the wrong resource usage");
 }
 
+void TestKeepPayloadScalarReadsOnGpu() {
+  for (const bool keep_on_gpu : {false, true}) {
+    Fixture fixture;
+    const auto desc_base = fixture.Address(fixture.UserData(0), fixture.UserData(1), 4);
+    const auto payload_base = fixture.Address(fixture.UserData(2), fixture.UserData(3), 8);
+    MemoryInfo desc_scalar;
+    desc_scalar.kind = ResourceKind::ScalarAddress;
+    desc_scalar.offset = 4;
+    const auto desc_word0 = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                         {desc_base, Value(0u), Value(0u), Value(true)},
+                                         fixture.AddMemory(desc_scalar, 4));
+    MemoryInfo payload_scalar;
+    payload_scalar.kind = ResourceKind::ScalarAddress;
+    payload_scalar.offset = 0x14000u;
+    const auto payload_flags = fixture.AddMemory(payload_scalar, 8);
+    const auto payload = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                      {payload_base, Value(0u), Value(0u), Value(true)},
+                                      payload_flags);
+    const auto out_buf = fixture.Buffer({desc_word0, Value(0u), Value(64u), Value(0u)}, 12);
+    MemoryInfo store;
+    store.kind = ResourceKind::Buffer;
+    fixture.Emit(ValueOpcode::StoreBufferU32,
+                 {out_buf, Value(0u), Value(0u), Value(0u), payload, Value(true)},
+                 fixture.AddMemory(store, 12));
+    fixture.PlanAndTrack(keep_on_gpu);
+    auto plan = ExtractResourcePlan(fixture.program);
+    const auto saved = SaveResourcePlan(plan);
+    ResourcePlan reloaded;
+    Check(LoadResourcePlan(saved, reloaded) && reloaded.has_payload_scalar_reads &&
+              reloaded.keep_payload_scalar_reads_on_gpu == keep_on_gpu,
+          "ResourcePlan serialization lost payload scalar read flags");
+    Check(fixture.program.has_payload_scalar_reads &&
+              fixture.program.keep_payload_scalar_reads_on_gpu == keep_on_gpu,
+          "PlanScalarReads did not record payload scalar read flags");
+    if (!keep_on_gpu) {
+      Check(fixture.program.srt_reads.size() == 2u &&
+                fixture.program.memory_info[0].planning_only &&
+                fixture.program.memory_info[payload_flags.index].planning_only,
+            "default mode did not hoist both descriptor and payload scalar reads");
+    } else {
+      Check(fixture.program.srt_reads.size() == 1u &&
+                fixture.program.memory_info[0].planning_only &&
+                !fixture.program.memory_info[payload_flags.index].planning_only,
+            "GPU-payload mode did not keep descriptor read on CPU and payload read on GPU");
+      Check(fixture.program.info.user_address_bases.size() == 1u &&
+                fixture.program.info.user_address_bases[0] == std::array{2u, 3u} &&
+                fixture.program.info.user_address_base_extents.size() == 1u &&
+                fixture.program.info.user_address_base_extents[0] >= 0x14004u,
+            "GPU-payload mode did not record user address base and constant offset extent");
+    }
+  }
+}
+
+void TestPruneUnusedScalarReadFromIndirectDescriptor() {
+  uint32_t default_srt_count = 0;
+  for (const bool keep_on_gpu : {false, true}) {
+    Fixture fixture;
+    const auto srt_base = fixture.Address(fixture.UserData(0), fixture.UserData(1), 4);
+    std::array<Value, 4> counter_v{};
+    std::array<Value, 4> table_v{};
+    for (uint32_t w = 0; w < 4u; ++w) {
+      MemoryInfo m_cnt;
+      m_cnt.kind = ResourceKind::ScalarAddress;
+      m_cnt.offset = 0x20u + w * 4u;
+      counter_v[w] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                  {srt_base, Value(0u), Value(0u), Value(true)},
+                                  fixture.AddMemory(m_cnt, 4));
+      MemoryInfo m_tbl;
+      m_tbl.kind = ResourceKind::ScalarAddress;
+      m_tbl.offset = 0x90u + w * 4u;
+      table_v[w] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                {srt_base, Value(0u), Value(0u), Value(true)},
+                                fixture.AddMemory(m_tbl, 8));
+    }
+    const auto counter_handle = fixture.Buffer(counter_v, 12);
+    MemoryInfo counter_mem;
+    counter_mem.kind = ResourceKind::ScalarBuffer;
+    counter_mem.offset = 0u;
+    const auto counter = fixture.Emit(ValueOpcode::ReadConstBuffer, {counter_handle, Value(0u)},
+                                      fixture.AddMemory(counter_mem, 12));
+
+    MemoryInfo payload_mem;
+    payload_mem.kind = ResourceKind::ScalarAddress;
+    payload_mem.offset = 0x30u;
+    const auto payload = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                      {srt_base, Value(0u), Value(0u), Value(true)},
+                                      fixture.AddMemory(payload_mem, 16));
+
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto active = fixture.Emit(
+        ValueOpcode::LogicalAnd,
+        {fixture.Emit(ValueOpcode::ULessThan32, {lane, counter}),
+         fixture.Emit(ValueOpcode::INotEqual32, {payload, Value(0u)})});
+    const auto dyn_idx = fixture.Emit(ValueOpcode::SelectU32, {active, lane, Value(0u)});
+    const auto dyn_off = fixture.Emit(ValueOpcode::IMul32, {dyn_idx, Value(16u)});
+    const auto table_handle = fixture.Buffer(table_v, 20);
+    std::array<Value, 4> indirect_v{};
+    for (uint32_t w = 0; w < 4u; ++w) {
+      MemoryInfo m_entry;
+      m_entry.kind = ResourceKind::ScalarBuffer;
+      m_entry.offset = w * 4u;
+      indirect_v[w] = fixture.Emit(ValueOpcode::ReadConstBuffer, {table_handle, dyn_off},
+                                   fixture.AddMemory(m_entry, 20));
+    }
+    const auto indirect_handle = fixture.Buffer(indirect_v, 24);
+    MemoryInfo load_mem;
+    load_mem.kind = ResourceKind::Buffer;
+    const auto loaded = fixture.Emit(ValueOpcode::LoadBufferU32,
+                                     {indirect_handle, Value(0u), Value(0u), Value(0u), active},
+                                     fixture.AddMemory(load_mem, 24));
+    fixture.Emit(ValueOpcode::ReferenceU32, {loaded});
+
+    fixture.PlanAndTrack(keep_on_gpu);
+    const auto plan = ExtractResourcePlan(fixture.program);
+    for (const auto& read : fixture.program.srt_reads) {
+      const auto* inst = read.value.Resolve().TryInstruction();
+      Check(inst == nullptr || inst->GetOpcode() != ValueOpcode::ReadConstBuffer,
+            "CPU-unused ReadConstBuffer from indirect descriptor guard was not pruned from srt_reads");
+    }
+    const bool has_scalar_counter_buffer = std::ranges::any_of(
+        fixture.program.info.buffers, [](const BufferResource& b) { return b.scalar; });
+    Check(has_scalar_counter_buffer,
+          "un-hoisted ReadConstBuffer did not register a scalar BufferResource for GPU execution");
+    Check(fixture.program.has_payload_scalar_reads,
+          "CPU-unused LoadAddressU32 from indirect descriptor guard was not marked as payload read");
+    if (!keep_on_gpu) {
+      default_srt_count = static_cast<uint32_t>(fixture.program.srt_reads.size());
+      Check(default_srt_count == 9u,
+            "expected 8 descriptor words + 1 payload scalar read in default mode");
+    } else {
+      Check(fixture.program.srt_reads.size() == 8u &&
+                fixture.program.srt_reads.size() < default_srt_count,
+            "GPU-payload mode did not prune CPU-unused LoadAddressU32 from srt_reads");
+    }
+
+    LinearTestMemory memory;
+    constexpr uint64_t counter_addr = 0x99990000ull;
+    memory.words[0x20 / 4] = static_cast<uint32_t>(counter_addr);
+    memory.words[0x24 / 4] = static_cast<uint32_t>(counter_addr >> 32u);
+    memory.words[0x28 / 4] = 4u;
+    memory.words[0x2c / 4] = 0x5204u;
+    memory.words[0x30 / 4] = 1u;
+    memory.words[0x90 / 4] = static_cast<uint32_t>(memory.base + 0x200u);
+    memory.words[0x94 / 4] = 0u;
+    memory.words[0x98 / 4] = 64u;
+    memory.words[0x9c / 4] = 0x5204u;
+    memory.fail_address = counter_addr;
+    std::array<uint32_t, 2> user_data{static_cast<uint32_t>(memory.base), 0u};
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                       .read_specialization_memory = ReadLinearTestMemory};
+    FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization),
+          "MaterializeResources attempted to read pruned counter buffer address on CPU");
+  }
+}
+
+void TestPruneUnusedScalarReadWithTrinityBvh8() {
+  for (const bool trinity_bvh8 : {true, false}) {
+    Fixture fixture;
+    const auto srt_base = fixture.Address(fixture.UserData(0), fixture.UserData(1), 4);
+    std::array<Value, 4> counter_v{};
+    std::array<Value, 4> table_v{};
+    for (uint32_t w = 0; w < 4u; ++w) {
+      MemoryInfo m_cnt;
+      m_cnt.kind = ResourceKind::ScalarAddress;
+      m_cnt.offset = 0x20u + w * 4u;
+      counter_v[w] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                  {srt_base, Value(0u), Value(0u), Value(true)},
+                                  fixture.AddMemory(m_cnt, 4));
+      MemoryInfo m_tbl;
+      m_tbl.kind = ResourceKind::ScalarAddress;
+      m_tbl.offset = 0x90u + w * 4u;
+      table_v[w] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                {srt_base, Value(0u), Value(0u), Value(true)},
+                                fixture.AddMemory(m_tbl, 8));
+    }
+    const auto counter_handle = fixture.Buffer(counter_v, 12);
+    MemoryInfo counter_mem;
+    counter_mem.kind = ResourceKind::ScalarBuffer;
+    counter_mem.offset = 0u;
+    const auto counter = fixture.Emit(ValueOpcode::ReadConstBuffer, {counter_handle, Value(0u)},
+                                      fixture.AddMemory(counter_mem, 12));
+
+    MemoryInfo payload_mem;
+    payload_mem.kind = ResourceKind::ScalarAddress;
+    payload_mem.offset = 0x30u;
+    const auto payload = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                      {srt_base, Value(0u), Value(0u), Value(true)},
+                                      fixture.AddMemory(payload_mem, 16));
+
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto active = fixture.Emit(
+        ValueOpcode::LogicalAnd,
+        {fixture.Emit(ValueOpcode::ULessThan32, {lane, counter}),
+         fixture.Emit(ValueOpcode::INotEqual32, {payload, Value(0u)})});
+    const auto dyn_idx = fixture.Emit(ValueOpcode::SelectU32, {active, lane, Value(0u)});
+    const auto dyn_off = fixture.Emit(ValueOpcode::IMul32, {dyn_idx, Value(16u)});
+    const auto table_handle = fixture.Buffer(table_v, 20);
+    std::array<Value, 4> indirect_v{};
+    for (uint32_t w = 0; w < 4u; ++w) {
+      MemoryInfo m_entry;
+      m_entry.kind = ResourceKind::ScalarBuffer;
+      m_entry.offset = w * 4u;
+      indirect_v[w] = fixture.Emit(ValueOpcode::ReadConstBuffer, {table_handle, dyn_off},
+                                   fixture.AddMemory(m_entry, 20));
+    }
+    const auto indirect_handle = fixture.Buffer(indirect_v, 24);
+    MemoryInfo load_mem;
+    load_mem.kind = ResourceKind::Buffer;
+    const auto loaded = fixture.Emit(ValueOpcode::LoadBufferU32,
+                                     {indirect_handle, Value(0u), Value(0u), Value(0u), active},
+                                     fixture.AddMemory(load_mem, 24));
+    fixture.Emit(ValueOpcode::ReferenceU32, {loaded});
+
+    const auto vec4 = fixture.Emit(ValueOpcode::CompositeConstructU32x4,
+                                   {Value(0u), Value(0u), Value(0u), Value(0u)});
+    const auto ray = fixture.Emit(
+        ValueOpcode::MakeImageAddress,
+        {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+         Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
+    if (trinity_bvh8) {
+      const auto bvh8 = fixture.Emit(ValueOpcode::Bvh8Intersect, {vec4, ray, Value(true)});
+      const auto bvh8_word = fixture.Emit(ValueOpcode::Bvh8Extract, {bvh8, Value(0u)});
+      MemoryInfo lds_mem;
+      lds_mem.kind = ResourceKind::Lds;
+      lds_mem.offset = 8u;
+      const auto stack = fixture.Emit(ValueOpcode::BvhStack,
+                                      {Value(0u), Value(0u), vec4, vec4, Value(true)},
+                                      fixture.AddMemory(lds_mem, 28));
+      const auto stack_word = fixture.Emit(ValueOpcode::CompositeExtractU32x2, {stack, Value(0u)});
+      fixture.Emit(ValueOpcode::ReferenceU32, {bvh8_word});
+      fixture.Emit(ValueOpcode::ReferenceU32, {stack_word});
+    } else {
+      const auto bvh = fixture.Emit(ValueOpcode::BvhIntersect, {vec4, ray, Value(true)});
+      const auto bvh_word = fixture.Emit(ValueOpcode::CompositeExtractU32x4, {bvh, Value(0u)});
+      fixture.Emit(ValueOpcode::ReferenceU32, {bvh_word});
+    }
+
+    fixture.PlanAndTrack(false);
+    ValidateProgram(fixture.program);
+    const bool has_srt_rcb = std::ranges::any_of(fixture.program.srt_reads, [](const SrtRead& r) {
+      const auto* inst = r.value.Resolve().TryInstruction();
+      return inst != nullptr && inst->GetOpcode() == ValueOpcode::ReadConstBuffer;
+    });
+    if (trinity_bvh8) {
+      Check(!has_srt_rcb,
+            "Trinity BVH8 shader must still prune CPU-unused ReadConstBuffer from srt_reads");
+      const bool has_scalar_buffer = std::ranges::any_of(
+          fixture.program.info.buffers, [](const BufferResource& b) { return b.scalar; });
+      Check(has_scalar_buffer,
+            "Trinity BVH8 shader un-hoisted ReadConstBuffer must register a scalar BufferResource");
+      Check(fixture.program.has_payload_scalar_reads,
+            "Trinity BVH8 shader must mark CPU-unused LoadAddressU32 as payload scalar read");
+    } else {
+      Check(has_srt_rcb,
+            "BvhIntersect shader must skip PruneUnusedSrtReads to preserve RayQueryTraversal slots");
+    }
+  }
+}
+
 void TestWritableDescriptorPhi() {
   Fixture fixture;
   auto *left = fixture.block;
@@ -10946,6 +11211,11 @@ int main() {
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("scalar data control flow", TestScalarDataReadControlFlow);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
+    Run("keep payload scalar reads on GPU", TestKeepPayloadScalarReadsOnGpu);
+    Run("prune unused scalar read from indirect descriptor",
+        TestPruneUnusedScalarReadFromIndirectDescriptor);
+    Run("prune unused scalar read with Trinity BVH8",
+        TestPruneUnusedScalarReadWithTrinityBvh8);
     Run("writable descriptor phi", TestWritableDescriptorPhi);
     Run("bounded formatted buffer store", TestBoundedFormattedBufferStore);
     Run("bounded buffer records", [] {

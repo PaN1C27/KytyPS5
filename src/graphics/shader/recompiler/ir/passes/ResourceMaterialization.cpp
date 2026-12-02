@@ -1458,8 +1458,10 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.info                       = program.info;
 	plan.memory_info                = program.memory_info;
 	plan.source_reads               = program.source_reads;
-	plan.srt_plan_complete          = program.srt_plan_complete;
-	plan.resource_tracking_complete = program.resource_tracking_complete;
+	plan.srt_plan_complete                = program.srt_plan_complete;
+	plan.resource_tracking_complete       = program.resource_tracking_complete;
+	plan.has_payload_scalar_reads         = program.has_payload_scalar_reads;
+	plan.keep_payload_scalar_reads_on_gpu = program.keep_payload_scalar_reads_on_gpu;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
 	const auto unwrap_clone_source = [&](Value value) -> Value {
@@ -2366,14 +2368,16 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
-	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
+	       srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
+	       keep_payload_scalar_reads_on_gpu, info, uniform_fill,
 	       // Derived on load.
 	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_ret_offset, srt_scratch,
 	       material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
-	      srt_plan_complete, resource_tracking_complete, info, uniform_fill);
+	      srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
+	      keep_payload_scalar_reads_on_gpu, info, uniform_fill);
 }
 
 } // namespace

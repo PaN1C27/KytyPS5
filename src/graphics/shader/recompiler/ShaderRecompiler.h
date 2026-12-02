@@ -21,9 +21,10 @@ struct CompileOptions {
 	uint32_t                    wave_size       = 64;
 	uint32_t                    user_data_base  = 0;
 	uint64_t                    shader_hash     = 0;
-	bool                        dump_ir                    = true;
-	bool                        emit_debug_info            = false;
-	const Spirv::Profile*       profile                    = &Spirv::DefaultProfile;
+	bool                        dump_ir                           = true;
+	bool                        emit_debug_info                   = false;
+	bool                        keep_payload_scalar_reads_on_gpu  = false;
+	const Spirv::Profile*       profile                           = &Spirv::DefaultProfile;
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;
 	ShaderStageInputInfo        input_info;

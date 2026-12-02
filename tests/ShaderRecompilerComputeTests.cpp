@@ -53031,6 +53031,237 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckAdaptiveGpuScalarReads(VulkanHarness &vulkan) {
+  constexpr const char *name = "AdaptiveGpuScalarReads";
+  constexpr uintptr_t base = 0x0000000205200000ull;
+  constexpr uint64_t allocation_size = 0x20000;
+  constexpr uint64_t payload_offset = 0x4000;
+  // s[0:3] = output buffer, s[4:5] = 64-bit guest pointer to GPU-written payload (sbase = 4 >> 1 = 2).
+  std::vector<u32> compute{
+      EncodeSmem0(0x00, 8, 2), EncodeSmem1(0, 125),
+      EncodeSopp(0x0c, 0),
+      EncodeVop1(0x01, 1, 8),
+      EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0),
+  };
+  AppendEnd(&compute);
+  ShaderMapUserData(reinterpret_cast<uint64_t>(compute.data()),
+                    {.type = Prospero::ShaderBinaryType::kCs,
+                     .user_data = nullptr,
+                     .code_size_bytes = static_cast<u32>(compute.size() * sizeof(u32))});
+  int64_t direct_offset = -1;
+  void *mapped = reinterpret_cast<void *>(base);
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+              &direct_offset) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                       direct_offset, 0x10000) == 0,
+          "adaptive scalar read guest allocation failed");
+  const auto store_dir = std::filesystem::temp_directory_path() /
+                         fmt::format("kyty_adaptive_scalar_{}",
+                                     std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto store = store_dir / "TEST00000.shaders";
+
+  const auto run_session = [&](bool warm) {
+    std::memset(mapped, 0, allocation_size);
+    RenderContext context(vulkan.RuntimeContext(), store);
+    auto &pipelines = context.GetPipelineCache();
+    const auto compiled_before = PipelineCacheTestAccess::Compiled(pipelines);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(compute.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 6});
+      const ShaderBufferResource output{
+          {static_cast<u32>(base), static_cast<u32>(base >> 32u), 4,
+           DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+      for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(i, output.fields[i]);
+      const uint64_t payload_addr = base + payload_offset;
+      shaders.SetCsUserSgpr(4, static_cast<u32>(payload_addr));
+      shaders.SetCsUserSgpr(5, static_cast<u32>(payload_addr >> 32u));
+      context.MapMemory(base, allocation_size);
+
+      auto &cache = context.GetBufferCache();
+      const auto dispatch_with_gpu_value = [&](u32 expected, bool expect_dma,
+                                               bool expect_no_download) {
+        auto [buf, off] = cache.ObtainBuffer(payload_addr, sizeof(u32), true, false);
+        Require(name, "gpu payload buffer", buf != nullptr, "failed to obtain payload buffer");
+        buf->Fill(off, sizeof(u32), expected);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        if (expect_no_download) {
+          Require(name, "promoted shader keeps payload GPU-dirty",
+                  cache.IsRegionGpuModified(payload_addr, sizeof(u32)),
+                  "promoted compute shader synchronously downloaded GPU-dirty scalar payload");
+        }
+        ShaderComputeInputInfo probe{};
+        probe.workgroup_counts[0] = probe.workgroup_counts[1] = probe.workgroup_counts[2] = 1;
+        const auto *mod = pipelines.GetComputeProgram(shaders.GetCs(), probe);
+        Require(name, "compute module dma mode",
+                mod != nullptr && mod->info.info.uses_dma == expect_dma,
+                "compute module uses_dma did not match adaptive promotion state");
+        u32 actual = 0;
+        cache.ReadMemory(base, sizeof(u32));
+        Require(name, "read output",
+                LibKernel::Memory::TryReadBacking(base, &actual, sizeof(u32)) &&
+                    actual == expected,
+                "adaptive scalar read output value mismatch");
+      };
+
+      if (!warm) {
+        dispatch_with_gpu_value(0x11111111u, false, false);
+        dispatch_with_gpu_value(0x22222222u, false, false);
+        dispatch_with_gpu_value(0x33333333u, true, false);
+        dispatch_with_gpu_value(0x44444444u, true, true);
+      } else {
+        dispatch_with_gpu_value(0x55555555u, true, true);
+        Require(name, "warm store zero recompiles",
+                PipelineCacheTestAccess::Compiled(pipelines) == compiled_before,
+                "warm shader store recompiled promoted adaptive scalar compute shader");
+      }
+      context.GetCommandScheduler().Finish();
+      context.UnmapMemory(base, allocation_size);
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    pipelines.Save();
+  };
+
+  run_session(false);
+  run_session(true);
+  std::error_code ec;
+  std::filesystem::remove_all(store_dir, ec);
+  Require(name, "release mapping", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+          "adaptive scalar read unmap failed");
+  Require(name, "release direct",
+          LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+          "adaptive scalar read direct memory release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+void CheckSpeculativeControlFlowWithSampledImage(VulkanHarness &vulkan) {
+  constexpr const char *name = "SpeculativeControlFlowImage";
+  constexpr uintptr_t base = 0x0000000205300000ull;
+  constexpr uint64_t allocation_size = 0x30000;
+  constexpr uint64_t ctrl_offset = 0x10000;
+  constexpr uint64_t img_offset = 0x20000;
+  constexpr u32 expected_bits = 0x42280000u; // 42.0f
+  // s[0:3] = output buffer, s[4:7] = GPU-dirty control buffer, s[8:15] = sampled 2D Float T#.
+  // s_buffer_load_dword s16, s[4:7], 0; s_waitcnt 0; s_cmp_eq_u32 s16, 0; s_cbranch_scc1 exit;
+  // v_mov v0, 0; v_mov v1, 0; image_load v4, v[0:1], s[8:15] dmask:1; s_waitcnt 0;
+  // buffer_store_dword v4, off, s[0:3], 0; exit: s_endpgm
+  std::vector<u32> compute{
+      EncodeSmem0(0x08u, 16u, 2u), EncodeSmem1(0u, 125u),
+      EncodeSopp(0x0cu, 0u),
+      EncodeSopc(0x00u, 16u, InlineU32(0u)),
+  };
+  const auto branch_idx = compute.size();
+  compute.push_back(0u);
+  compute.insert(compute.end(), {
+      EncodeVop1(0x01u, 0u, InlineU32(0u)),
+      EncodeVop1(0x01u, 1u, InlineU32(0u)),
+      EncodeMimg0(0x00u, 0x1u), EncodeMimg1(4u, 0u, 2u),
+      EncodeSopp(0x0cu, 0u),
+      EncodeMubuf0(0x1cu), EncodeMubuf1(4u, 0u, 0u),
+  });
+  compute[branch_idx] =
+      EncodeSopp(0x05u, static_cast<u32>(compute.size() - branch_idx - 1u));
+  AppendEnd(&compute);
+  ShaderMapUserData(reinterpret_cast<uint64_t>(compute.data()),
+                    {.type = Prospero::ShaderBinaryType::kCs,
+                     .user_data = nullptr,
+                     .code_size_bytes = static_cast<u32>(compute.size() * sizeof(u32))});
+  int64_t direct_offset = -1;
+  void *mapped = reinterpret_cast<void *>(base);
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+              &direct_offset) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                       direct_offset, 0x10000) == 0,
+          "speculative image guest allocation failed");
+  std::memset(mapped, 0, allocation_size);
+  auto *img_words = reinterpret_cast<u32 *>(static_cast<uint8_t *>(mapped) + img_offset);
+  for (u32 i = 0; i < 64u; ++i) img_words[i] = expected_bits;
+
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  LibKernel::Memory::InstallGpuResources(&context);
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    auto &shaders = processor.GetShCtx();
+    shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(compute.data()),
+                         .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                         .wave_size = 64, .user_sgpr = 16});
+    const ShaderBufferResource output{
+        {static_cast<u32>(base), static_cast<u32>(base >> 32u), 4u,
+         DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+    const uint64_t ctrl_addr = base + ctrl_offset;
+    const ShaderBufferResource ctrl{
+        {static_cast<u32>(ctrl_addr), static_cast<u32>(ctrl_addr >> 32u), 4u,
+         DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+    const uint64_t img_addr = base + img_offset;
+    const ShaderTextureResource image{
+        {static_cast<u32>(img_addr >> 8u),
+         (static_cast<u32>(Prospero::BufferFormat::k32Float) << 20u) | (1u << 30u), 1u << 14u,
+         DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+             (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+         0u, 0x00700000u, 0u, 0u}};
+    for (u32 i = 0; i < 4; ++i) {
+      shaders.SetCsUserSgpr(i, output.fields[i]);
+      shaders.SetCsUserSgpr(4u + i, ctrl.fields[i]);
+    }
+    for (u32 i = 0; i < 8; ++i) {
+      shaders.SetCsUserSgpr(8u + i, image.fields[i]);
+    }
+    context.MapMemory(base, allocation_size);
+
+    auto &cache = context.GetBufferCache();
+    auto [ctrl_buf, ctrl_off] = cache.ObtainBuffer(ctrl_addr, sizeof(u32), true, false);
+    Require(name, "gpu ctrl buffer", ctrl_buf != nullptr, "failed to obtain control buffer");
+    // Prime compilation with a CPU-clean value first, then test steady-state speculative dispatch.
+    ctrl_buf->Fill(ctrl_off, sizeof(u32), 1u);
+    context.GetCommandScheduler().Finish();
+    cache.ReadMemory(ctrl_addr, sizeof(u32));
+    processor.DispatchDirect(1, 1, 1, 0x41u);
+    context.GetCommandScheduler().Finish();
+
+    // Now make the control buffer GPU-dirty and dispatch again: speculative walk must accept the
+    // sampled Float image without downloading the control buffer or triggering an SRT GPU stall.
+    std::tie(ctrl_buf, ctrl_off) = cache.ObtainBuffer(ctrl_addr, sizeof(u32), true, false);
+    Require(name, "gpu ctrl buffer dirty",
+            ctrl_buf != nullptr && cache.IsRegionGpuModified(ctrl_addr, sizeof(u32)),
+            "failed to mark control buffer GPU-dirty");
+    ctrl_buf->Fill(ctrl_off, sizeof(u32), 1u);
+    const uint64_t dirty_before = ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount();
+    processor.DispatchDirect(1, 1, 1, 0x41u);
+    Require(name, "no srt stall on sampled image",
+            ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount() == dirty_before &&
+                cache.IsRegionGpuModified(ctrl_addr, sizeof(u32)),
+            "speculative walk rejected valid sampled image and stalled on GPU-dirty control buffer");
+    u32 actual = 0;
+    cache.ReadMemory(base, sizeof(u32));
+    Require(name, "read image output",
+            LibKernel::Memory::TryReadBacking(base, &actual, sizeof(u32)) &&
+                actual == expected_bits,
+            "speculative sampled image compute output mismatch");
+    context.GetCommandScheduler().Finish();
+    context.UnmapMemory(base, allocation_size);
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release mapping", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+          "speculative image unmap failed");
+  Require(name, "release direct",
+          LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+          "speculative image direct memory release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 void CheckStreamingIndirectBufferReuse(VulkanHarness &vulkan) {
   constexpr const char *name = "StreamingIndirectBufferReuse";
   constexpr uintptr_t base = 0x0000000206000000ull;
@@ -61558,6 +61789,8 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
+    CheckAdaptiveGpuScalarReads(vulkan);
+    CheckSpeculativeControlFlowWithSampledImage(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-range-only") == 0) {

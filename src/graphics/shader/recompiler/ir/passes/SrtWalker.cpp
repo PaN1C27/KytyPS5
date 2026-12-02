@@ -224,6 +224,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 thread_local const Xbyak::CodeGenerator* t_running_walker        = nullptr;
 thread_local const ResourcePlan*         t_running_plan          = nullptr;
 thread_local bool*                       t_deferred_control_read = nullptr;
+thread_local uint64_t                    t_srt_gpu_dirty_reads   = 0;
 
 bool MaskImplies(Value mask, Value target) {
 	target = target.Resolve();
@@ -2541,6 +2542,10 @@ void MarkSrtWalkerDeferredControlRead() {
 		*t_deferred_control_read = true;
 	}
 }
+
+void MarkSrtWalkerGpuDirtyRead() { ++t_srt_gpu_dirty_reads; }
+
+uint64_t SrtWalkerGpuDirtyReadCount() { return t_srt_gpu_dirty_reads; }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
 	return SrtWalkerFault(rip).load_length;

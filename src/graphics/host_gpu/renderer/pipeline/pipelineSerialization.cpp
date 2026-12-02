@@ -237,10 +237,27 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
-			if (inserted &&
-			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
-				m_program_cache.erase(program);
-				return false;
+			if (inserted) {
+				if (!ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
+					m_program_cache.erase(program);
+					return false;
+				}
+			} else {
+				ShaderRecompiler::IR::ResourcePlan loaded_plan;
+				if (!ShaderRecompiler::IR::LoadResourcePlan(plan, loaded_plan)) {
+					return false;
+				}
+				if (loaded_plan.keep_payload_scalar_reads_on_gpu &&
+				    !program->second.resource_plan.keep_payload_scalar_reads_on_gpu) {
+					for (const auto& old_module: program->second.modules) {
+						m_retired_modules.push_back(old_module.module);
+					}
+					program->second.modules.clear();
+					program->second.resource_plan = std::move(loaded_plan);
+				} else if (loaded_plan.keep_payload_scalar_reads_on_gpu !=
+				           program->second.resource_plan.keep_payload_scalar_reads_on_gpu) {
+					break;
+				}
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
 			program->second.modules.push_back(std::move(module));

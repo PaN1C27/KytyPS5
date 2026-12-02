@@ -813,8 +813,9 @@ static ShaderWrites ClassifyWrites(const Program& program) {
 class Tracker {
 public:
 	Tracker(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
-	        ShaderStageInputInfo input)
+	        ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu)
 	    : m_program(program), m_decoded(decoded), m_native_cfg(native_cfg), m_input(input),
+	      m_keep_payload_scalar_reads_on_gpu(keep_payload_scalar_reads_on_gpu),
 	      m_scalar_writes(std::move(program.scalar_writes)), m_info(program.info) {
 		std::ranges::sort(m_scalar_writes, {}, &Program::ScalarWrite::pc);
 		m_block_index.reserve(m_program.blocks.size());
@@ -827,6 +828,8 @@ public:
 		m_info.sampled_pairs.clear();
 		m_info.address_bases.clear();
 		m_info.user_address_bases.clear();
+		m_info.address_base_extents.clear();
+		m_info.user_address_base_extents.clear();
 		m_shader_writes = ClassifyWrites(program);
 	}
 
@@ -845,6 +848,7 @@ public:
 				Collect(inst);
 			}
 		}
+		PruneUnusedSrtReads();
 		for (const auto& patch: m_handle_patches) {
 			patch.handle->SetFlags<uint32_t>(patch.resource);
 		}
@@ -1527,13 +1531,21 @@ private:
 				}
 			}
 		}
+		m_program.has_payload_scalar_reads         = false;
+		m_program.keep_payload_scalar_reads_on_gpu = m_keep_payload_scalar_reads_on_gpu;
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				uint32_t index = 0;
 				if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 &&
 				    ScalarReadMemory(inst, index) != nullptr && inst.Arg(1).Resolve().IsImmediate() &&
-				    ValidateRuntimeValue(m_program, Value(&inst)))
-					CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
+				    ValidateRuntimeValue(m_program, Value(&inst))) {
+					if (!m_srt_visited.contains(&inst)) {
+						m_program.has_payload_scalar_reads = true;
+						if (!m_keep_payload_scalar_reads_on_gpu) {
+							CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
+						}
+					}
+				}
 			}
 		}
 		for (auto* read: m_scalar_reads) {
@@ -1602,6 +1614,300 @@ private:
 			}
 		}
 		m_program.srt_plan_complete = true;
+	}
+
+	void PruneUnusedSrtReads() {
+		const auto srt_count = static_cast<uint32_t>(m_program.srt_reads.size());
+		if (srt_count == 0u) return;
+		// RayQueryTraversal only rewrites ValueOpcode::BvhIntersect and matches its TLAS base
+		// through flattened ReadConst slots; Trinity Bvh8Intersect/BvhStack do not use it.
+		for (const auto* block: m_program.blocks) {
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() == ValueOpcode::BvhIntersect) {
+					return;
+				}
+			}
+		}
+
+		const auto is_srt_read_const = [srt_count](const Inst& inst, uint32_t& slot) -> bool {
+			if (inst.GetOpcode() != ValueOpcode::ReadConst || inst.NumArgs() != 2u) return false;
+			const auto* res = inst.Arg(0).Resolve().TryInstruction();
+			if (res == nullptr || res->GetOpcode() != ValueOpcode::GetSrtResource) return false;
+			const auto arg = inst.Arg(1).Resolve();
+			if (!arg.IsImmediate() || arg.GetType() != Type::U32 || arg.U32() >= srt_count) {
+				return false;
+			}
+			slot = arg.U32();
+			return true;
+		};
+
+		std::vector<bool> needed(srt_count, false);
+		std::vector<uint32_t> slot_queue;
+		std::unordered_set<const Inst*> dep_visited;
+		const auto enqueue_slot = [&](uint32_t slot) {
+			if (slot < srt_count && !needed[slot]) {
+				needed[slot] = true;
+				slot_queue.push_back(slot);
+			}
+		};
+		const auto mark_value_deps = [&](Value root) {
+			std::vector<Value> work {root};
+			while (!work.empty()) {
+				const auto v = work.back().Resolve();
+				work.pop_back();
+				const auto* inst = v.TryInstruction();
+				if (inst == nullptr || !dep_visited.insert(inst).second) continue;
+				uint32_t slot = 0;
+				if (is_srt_read_const(*inst, slot)) {
+					enqueue_slot(slot);
+					continue;
+				}
+				for (size_t i = 0; i < inst->NumArgs(); ++i) work.push_back(inst->Arg(i));
+			}
+			while (!slot_queue.empty()) {
+				const uint32_t s = slot_queue.back();
+				slot_queue.pop_back();
+				work.push_back(m_program.srt_reads[s].value);
+				while (!work.empty()) {
+					const auto v = work.back().Resolve();
+					work.pop_back();
+					const auto* inst = v.TryInstruction();
+					if (inst == nullptr || !dep_visited.insert(inst).second) continue;
+					uint32_t dep = 0;
+					if (is_srt_read_const(*inst, dep)) {
+						enqueue_slot(dep);
+						continue;
+					}
+					for (size_t i = 0; i < inst->NumArgs(); ++i) work.push_back(inst->Arg(i));
+				}
+			}
+		};
+
+		const auto mark_source_deps = [&](const DescriptorSource& source) {
+			for (uint32_t w = 0; w < source.dword_count; ++w) mark_value_deps(source.dwords[w]);
+			if (source.indirect_descriptor.has_value()) {
+				mark_value_deps(source.indirect_descriptor->key_count);
+				mark_value_deps(source.indirect_descriptor->selector_first);
+				mark_value_deps(source.indirect_descriptor->selector_mask);
+			}
+		};
+		for (const auto& source: m_sources) mark_source_deps(source);
+		for (const auto [low, high]: m_info.address_bases) {
+			enqueue_slot(low);
+			enqueue_slot(high);
+		}
+		mark_value_deps({});
+
+		std::vector<std::vector<std::pair<Block*, Inst*>>> flat_sites(srt_count);
+		for (auto* block: m_program.blocks) {
+			for (auto& inst: *block) {
+				uint32_t slot = 0;
+				if (is_srt_read_const(inst, slot)) {
+					flat_sites[slot].emplace_back(block, &inst);
+				}
+			}
+		}
+
+		for (uint32_t slot = srt_count; slot-- > 0;) {
+			if (needed[slot]) continue;
+			const auto* read = m_program.srt_reads[slot].value.Resolve().TryInstruction();
+			if (read == nullptr) continue;
+			const auto op = read->GetOpcode();
+			if (op != ValueOpcode::ReadConstBuffer && op != ValueOpcode::LoadAddressU32) {
+				enqueue_slot(slot);
+				mark_value_deps({});
+				continue;
+			}
+			const auto& sites = flat_sites[slot];
+			if (op == ValueOpcode::LoadAddressU32) {
+				if (!sites.empty()) {
+					m_program.has_payload_scalar_reads = true;
+				}
+				if (!m_keep_payload_scalar_reads_on_gpu) {
+					if (!sites.empty()) {
+						enqueue_slot(slot);
+						mark_value_deps({});
+					}
+					continue;
+				}
+			}
+			if (sites.empty()) continue;
+
+			const uint32_t    width          = op == ValueOpcode::ReadConstBuffer ? 4u : 2u;
+			const ValueOpcode expected_handle =
+			    width == 4u ? ValueOpcode::GetBufferResource : ValueOpcode::GetAddressResource;
+			const auto* planned_handle = read->Arg(0).Resolve().TryInstruction();
+			const bool  can_add_buffer =
+			    op != ValueOpcode::ReadConstBuffer || m_info.buffers.size() < ShaderInfo::MaxBufferRoots;
+			bool can_restore = can_add_buffer && planned_handle != nullptr &&
+			                   planned_handle->GetOpcode() == expected_handle &&
+			                   planned_handle->NumArgs() == width &&
+			                   read->NumArgs() == (op == ValueOpcode::ReadConstBuffer ? 2u : 4u);
+			for (const auto [block, flat]: sites) {
+				if (!can_restore) break;
+				for (size_t arg = 1; arg < read->NumArgs(); ++arg) {
+					const auto v = read->Arg(arg).Resolve();
+					if (v.IsImmediate()) continue;
+					const auto* inst = v.TryInstruction();
+					if (inst == nullptr || inst->Parent() == nullptr ||
+					    !AvailableBefore(*inst, *flat)) {
+						can_restore = false;
+						break;
+					}
+				}
+				if (!can_restore) break;
+				for (uint32_t w = 0; w < width; ++w) {
+					const auto v = planned_handle->Arg(w).Resolve();
+					if (v.IsImmediate()) continue;
+					const auto* inst = v.TryInstruction();
+					if (inst == nullptr) {
+						can_restore = false;
+						break;
+					}
+					uint32_t dep_slot = 0;
+					if (is_srt_read_const(*inst, dep_slot)) {
+						if (dep_slot >= slot && !needed[dep_slot]) {
+							can_restore = false;
+							break;
+						}
+						continue;
+					}
+					if (inst->GetOpcode() == ValueOpcode::GetUserData) continue;
+					if (inst->Parent() == nullptr || !AvailableBefore(*inst, *flat)) {
+						can_restore = false;
+						break;
+					}
+				}
+			}
+			if (!can_restore) {
+				enqueue_slot(slot);
+				mark_value_deps({});
+				continue;
+			}
+
+			const auto old_flags   = read->Flags<MemoryFlags>();
+			const auto sources_before = m_sources.size();
+			const auto bases_before   = m_info.address_bases.size();
+			for (const auto [block, flat]: sites) {
+				auto&      list  = block->Instructions();
+				const auto where = std::ranges::find_if(
+				    list, [&](const Inst& inst) { return &inst == flat; });
+				EXIT_IF(where == list.end());
+				std::array<Value, 4> dwords {};
+				for (uint32_t w = 0; w < width; ++w) {
+					const auto v = planned_handle->Arg(w).Resolve();
+					if (v.IsImmediate()) {
+						dwords[w] = v;
+						continue;
+					}
+					const auto* inst = v.TryInstruction();
+					if (inst->Parent() != nullptr && AvailableBefore(*inst, *flat)) {
+						dwords[w] = v;
+					} else if (inst->GetOpcode() == ValueOpcode::GetUserData) {
+						dwords[w] = Value(&*block->PrependNewInst(
+						    where, ValueOpcode::GetUserData, {inst->Arg(0)}));
+					} else {
+						uint32_t dep_slot = 0;
+						EXIT_IF(!is_srt_read_const(*inst, dep_slot));
+						const auto srt_res = Value(
+						    &*block->PrependNewInst(where, ValueOpcode::GetSrtResource));
+						dwords[w] = Value(&*block->PrependNewInst(
+						    where, ValueOpcode::ReadConst, {srt_res, Value(dep_slot)}));
+					}
+				}
+				Inst* new_handle = nullptr;
+				if (width == 4u) {
+					new_handle = &*block->PrependNewInst(
+					    where, ValueOpcode::GetBufferResource,
+					    {dwords[0], dwords[1], dwords[2], dwords[3]});
+				} else {
+					new_handle = &*block->PrependNewInst(
+					    where, ValueOpcode::GetAddressResource, {dwords[0], dwords[1]});
+				}
+				const auto new_mem_index = static_cast<uint32_t>(m_program.memory_info.size());
+				auto       mem_copy      = m_program.memory_info[old_flags.index];
+				mem_copy.planning_only   = false;
+				m_program.memory_info.push_back(mem_copy);
+				const MemoryFlags new_flags {.index = new_mem_index, .pc = old_flags.pc};
+				Inst* restored = nullptr;
+				if (op == ValueOpcode::ReadConstBuffer) {
+					restored = &*block->PrependNewInst(
+					    where, ValueOpcode::ReadConstBuffer,
+					    {Value(new_handle), read->Arg(1)});
+				} else {
+					restored = &*block->PrependNewInst(
+					    where, ValueOpcode::LoadAddressU32,
+					    {Value(new_handle), read->Arg(1), read->Arg(2), read->Arg(3)});
+				}
+				restored->SetFlags(new_flags);
+				flat->ReplaceUsesWith(Value(restored));
+				for (auto* b: m_program.blocks) {
+					if (b->condition.Resolve() == Value(flat)) b->condition = Value(restored);
+					if (b->indirect_target.Resolve() == Value(flat)) {
+						b->indirect_target = Value(restored);
+					}
+				}
+				for (auto& plan: m_indirect_descriptors) {
+					if (plan.key.Resolve() == Value(flat)) plan.key = Value(restored);
+					for (auto& r: plan.roots) {
+						if (r.Resolve() == Value(flat)) r = Value(restored);
+					}
+				}
+				auto* srt_res = flat->Arg(0).Resolve().TryInstruction();
+				flat->Invalidate();
+				list.erase(where);
+				if (srt_res != nullptr && srt_res->Parent() == block && srt_res->Uses().empty()) {
+					const auto res_it = std::ranges::find_if(
+					    list, [&](const Inst& inst) { return &inst == srt_res; });
+					if (res_it != list.end()) {
+						srt_res->Invalidate();
+						list.erase(res_it);
+					}
+				}
+				Collect(*restored);
+			}
+			for (uint32_t w = 0; w < width; ++w) mark_value_deps(planned_handle->Arg(w));
+			for (size_t i = sources_before; i < m_sources.size(); ++i) mark_source_deps(m_sources[i]);
+			for (size_t i = bases_before; i < m_info.address_bases.size(); ++i) {
+				enqueue_slot(m_info.address_bases[i][0]);
+				enqueue_slot(m_info.address_bases[i][1]);
+			}
+			mark_value_deps({});
+		}
+
+		std::vector<uint32_t> remap(srt_count, UINT32_MAX);
+		std::vector<SrtRead>  compacted;
+		compacted.reserve(srt_count);
+		for (uint32_t s = 0; s < srt_count; ++s) {
+			if (!needed[s]) continue;
+			remap[s]          = static_cast<uint32_t>(compacted.size());
+			auto entry        = m_program.srt_reads[s];
+			entry.flat_offset = remap[s];
+			compacted.push_back(entry);
+		}
+		if (compacted.size() == srt_count) return;
+		m_program.srt_reads = std::move(compacted);
+		for (auto* block: m_program.blocks) {
+			for (auto& inst: *block) {
+				uint32_t s = 0;
+				if (!is_srt_read_const(inst, s)) continue;
+				EXIT_IF(s >= remap.size() || remap[s] == UINT32_MAX);
+				inst.SetArg(1, Value(remap[s]));
+			}
+		}
+		for (auto& inst: m_program.value_storage) {
+			uint32_t s = 0;
+			if (!is_srt_read_const(inst, s)) continue;
+			if (s < remap.size() && remap[s] != UINT32_MAX) {
+				inst.SetArg(1, Value(remap[s]));
+			}
+		}
+		for (auto& base: m_info.address_bases) {
+			EXIT_IF(base[0] >= remap.size() || remap[base[0]] == UINT32_MAX ||
+			        base[1] >= remap.size() || remap[base[1]] == UINT32_MAX);
+			base[0] = remap[base[0]];
+			base[1] = remap[base[1]];
+		}
 	}
 
 	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword) const {
@@ -6749,8 +7055,25 @@ private:
 				            : read->Arg(1).Resolve().U32();
 			};
 			const std::array base {slot(low), slot(high)};
-			auto&            bases = user ? m_info.user_address_bases : m_info.address_bases;
-			if (std::ranges::find(bases, base) == bases.end()) bases.push_back(base);
+			uint32_t         extent = 32768u;
+			if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 &&
+			    inst.Arg(1).Resolve().IsImmediate()) {
+				const int64_t off =
+				    static_cast<int64_t>(inst.Arg(1).Resolve().U32() & ~3u) +
+				    static_cast<int32_t>(memory.offset & ~3u);
+				if (off >= 0 && off <= 1024 * 1024 - 4) {
+					extent = std::max(extent, static_cast<uint32_t>(off + 4));
+				}
+			}
+			auto& bases   = user ? m_info.user_address_bases : m_info.address_bases;
+			auto& extents = user ? m_info.user_address_base_extents : m_info.address_base_extents;
+			if (const auto it = std::ranges::find(bases, base); it != bases.end()) {
+				const auto idx = static_cast<size_t>(std::distance(bases.begin(), it));
+				extents[idx]   = std::max(extents[idx], extent);
+			} else {
+				bases.push_back(base);
+				extents.push_back(extent);
+			}
 			return;
 		}
 
@@ -6808,6 +7131,7 @@ private:
 	const Decoder::Program&                    m_decoded;
 	const CFG::Graph&                          m_native_cfg;
 	ShaderStageInputInfo                       m_input;
+	bool                                       m_keep_payload_scalar_reads_on_gpu = false;
 	std::vector<Program::ScalarWrite>          m_scalar_writes;
 	std::map<std::pair<uintptr_t, uint32_t>, ResolvedHandle> m_resolved_handles;
 	std::vector<ScalarReadStep>                m_srt_walk;
@@ -6887,8 +7211,8 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 } // namespace
 
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
-                    ShaderStageInputInfo input) {
-	Tracker(program, decoded, native_cfg, input).Run();
+                    ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu) {
+	Tracker(program, decoded, native_cfg, input, keep_payload_scalar_reads_on_gpu).Run();
 	program.uniform_fill = RecognizePatternFill(program, decoded, input);
 }
 

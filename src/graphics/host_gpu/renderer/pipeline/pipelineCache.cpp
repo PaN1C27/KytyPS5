@@ -9,6 +9,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -109,17 +110,31 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	Log::WriteToConsoleAndLog(message);
 }
 
-bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
+struct ShaderGuestReadContext {
+	RenderContext* context       = nullptr;
+	bool           hit_gpu_dirty = false;
+};
+
+bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
-	return !values.empty() &&
-	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
+	if (values.empty()) {
+		return false;
+	}
+	auto* state = static_cast<ShaderGuestReadContext*>(userdata);
+	if (state != nullptr && state->context != nullptr && !state->hit_gpu_dirty &&
+	    state->context->GetBufferCache().HasGpuDirtyBytes(address, values.size_bytes())) {
+		state->hit_gpu_dirty = true;
+	}
+	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(),
+	                                                     values.size_bytes());
 }
 
 bool ValidateSpeculativeResources(void* userdata, const ShaderRecompiler::IR::ResourcePlan& plan,
                                   const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-	auto* context = static_cast<RenderContext*>(userdata);
+	auto* state   = static_cast<ShaderGuestReadContext*>(userdata);
+	auto* context = state != nullptr ? state->context : nullptr;
 	return context != nullptr && context->CanBindSpeculativeSnapshot(plan, snapshot, specialization);
 }
 
@@ -560,7 +575,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto function_code = program.FunctionCode();
 	ShaderRecompiler::IR::Writer inputs;
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
-	                            info.bindings.push_data_start_dword, compile_spec);
+	                            info.bindings.push_data_start_dword, compile_spec,
+	                            program.resource_plan.keep_payload_scalar_reads_on_gpu);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
@@ -602,10 +618,11 @@ template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
+	ShaderGuestReadContext read_context {.context = m_context};
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
-	    .userdata                   = m_context,
+	    .userdata                   = &read_context,
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
 	    .validate_speculative =
@@ -647,18 +664,32 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
-	bool source_changed = false;
+	bool source_changed           = false;
+	bool promote_gpu_scalar_reads = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
+		const uint64_t srt_gpu_dirty_before = ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount();
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
 		}
-		if (module != nullptr) return bind(*module);
+		const bool hit_gpu_dirty =
+		    read_context.hit_gpu_dirty ||
+		    ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount() != srt_gpu_dirty_before;
+		if (options.stage == ShaderType::Compute && hit_gpu_dirty &&
+		    cached.resource_plan.has_payload_scalar_reads &&
+		    !cached.resource_plan.keep_payload_scalar_reads_on_gpu &&
+		    (module == nullptr ||
+		     (!module->info.info.ray_query && !module->info.info.bvh && !module->info.info.bvh8))) {
+			if (++cached.gpu_dirty_srt_hits >= 2u) {
+				promote_gpu_scalar_reads = true;
+			}
+		}
+		if (module != nullptr && !promote_gpu_scalar_reads) return bind(*module);
 	}
 
 	options.shader_hash     = params.hash;
@@ -666,6 +697,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	options.keep_payload_scalar_reads_on_gpu =
+	    promote_gpu_scalar_reads ||
+	    (entry != m_program_cache.end() &&
+	     entry->second.resource_plan.keep_payload_scalar_reads_on_gpu);
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
@@ -701,6 +736,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
+		    program.resource_plan, runtime, program.resources, program.specialization));
+	} else if (promote_gpu_scalar_reads) {
+		auto& program = entry->second;
+		for (const auto& old_module: program.modules) {
+			m_retired_modules.push_back(old_module.module);
+		}
+		program.modules.clear();
+		program.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
@@ -739,6 +783,9 @@ PipelineCache::~PipelineCache() {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
 		}
+	}
+	for (const auto module: m_retired_modules) {
+		m_graphics.device.destroyShaderModule(module, nullptr);
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 }
