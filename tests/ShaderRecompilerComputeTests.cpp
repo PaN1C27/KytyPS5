@@ -44397,6 +44397,172 @@ void CheckWave64WholeWaveResults() {
           "emulated halves repeated the first-active-lane broadcast");
 }
 
+TestCase WaveLdsWithoutBarrier(u32 wave_size, bool storage_lds = false) {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  const u32 mov_exec_op = wave_size == 32 ? 0x03u : 0x04u;
+  // Save EXEC, restrict to lane (wave_size - 1), write magic to lds[0], restore EXEC.
+  code.push_back(EncodeSop1(mov_exec_op, 10, 126));
+  code.push_back(EncodeVopc(0xc2, InlineU32(wave_size - 1), 0));
+  code.push_back(EncodeSop1(mov_exec_op, 126, 106));
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovLiteral(&code, 2, 0x12345678u);
+  code.push_back(EncodeDs0(0x0d)); // ds_write_b32 lds[0], v2
+  code.push_back(EncodeDs1(0, 2, 1));
+  code.push_back(EncodeSop1(mov_exec_op, 126, 10));
+  // No S_BARRIER: all lanes read lds[0] written by lane (wave_size - 1).
+  AppendVMovU32(&code, 1, 0);
+  code.push_back(EncodeDs0(0x36)); // ds_read_b32 v3, lds[0]
+  code.push_back(EncodeDs1(3, 0, 1));
+  // No S_BARRIER: all lanes write 1000 + lane to lds[4 + lane * 4].
+  AppendVMovLiteral(&code, 4, 1000u);
+  code.push_back(EncodeVop2(0x25, 4, Vgpr(0), 4));
+  code.push_back(EncodeVop2(0x1a, 5, InlineU32(2), 0));
+  code.push_back(EncodeDs0(0x0d, 4)); // ds_write_b32 lds[4 + lane*4], v4
+  code.push_back(EncodeDs1(0, 4, 5));
+  // No S_BARRIER: all lanes read two neighbor slots consecutively.
+  code.push_back(EncodeVop2(0x25, 6, InlineU32(1), 0));
+  code.push_back(EncodeVop2(0x1b, 6, InlineU32(wave_size - 1), 6));
+  code.push_back(EncodeVop2(0x1a, 6, InlineU32(2), 6));
+  code.push_back(EncodeDs0(0x36, 4)); // ds_read_b32 v6, lds[4 + ((lane+1)&mask)*4]
+  code.push_back(EncodeDs1(6, 0, 6));
+  code.push_back(EncodeVop2(0x25, 7, InlineU32(17), 0));
+  code.push_back(EncodeVop2(0x1b, 7, InlineU32(wave_size - 1), 7));
+  code.push_back(EncodeVop2(0x1a, 7, InlineU32(2), 7));
+  code.push_back(EncodeDs0(0x36, 4)); // ds_read_b32 v7, lds[4 + ((lane+17)&mask)*4]
+  code.push_back(EncodeDs1(7, 0, 7));
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 0, 0);
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 0, wave_size);
+  AppendStoreVgprAtLaneDwordOffset(&code, 7, 0, wave_size * 2);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = wave_size == 32
+                  ? (storage_lds ? "Wave32StorageLdsWithoutBarrier" : "Wave32LdsWithoutBarrier")
+                  : (storage_lds ? "Wave64StorageLdsWithoutBarrier" : "Wave64LdsWithoutBarrier");
+  test.code = std::move(code);
+  test.initial.resize(wave_size * 3, 0);
+  test.expected.insert(test.expected.end(), wave_size, 0x12345678u);
+  for (u32 lane = 0; lane < wave_size; ++lane) {
+    test.expected.push_back(1000u + ((lane + 1u) & (wave_size - 1u)));
+  }
+  for (u32 lane = 0; lane < wave_size; ++lane) {
+    test.expected.push_back(1000u + ((lane + 17u) & (wave_size - 1u)));
+  }
+  test.opcodes = {wave_size == 32 ? O::S_MOV_B32 : O::S_MOV_B64,
+                  O::V_CMP_EQ_U32,
+                  O::V_MOV_B32,
+                  O::DS_WRITE_B32,
+                  O::DS_READ_B32,
+                  O::V_ADD_NC_U32,
+                  O::V_AND_B32,
+                  O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  // ScopeSubgroup(3), ScopeSubgroup(3), AcquireRelease(8)|Workgroup(256)/Uniform(64).
+  test.required_spirv = {storage_lds ? "OpControlBarrier %uint_3 %uint_3 %uint_72"
+                                     : "OpControlBarrier %uint_3 %uint_3 %uint_264"};
+  test.ir_counts = {{"Barrier", 0}};
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.lds_size_dwords = 128;
+  test.compute_info.lds_storage = storage_lds;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase WaveDivergentMultiSubgroupLdsBarrier() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Two Wave32 subgroups in one 64-thread workgroup: only subgroup 0 enters the
+  // barrierless LDS branch, while subgroup 1 skips it completely.
+  AppendVMovLiteral(&code, 1, 0xdeadbeefu);
+  code.push_back(EncodeVop2(0x1b, 2, InlineU32(32), 0)); // v2 = v0 & 32
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 2));     // vcc = (v2 == 0)
+  const auto skip_branch = code.size();
+  code.push_back(0);
+  // Subgroup 0: two consecutive same-EXEC DS_WRITE_B32s (coalesced, 0 W->W barrier),
+  // followed by a cross-lane DS_READ_B32 without S_BARRIER.
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 0)); // v3 = v0 << 2
+  AppendVMovLiteral(&code, 4, 1000u);
+  code.push_back(EncodeVop2(0x25, 4, Vgpr(0), 4));      // v4 = 1000 + v0
+  code.push_back(EncodeDs0(0x0d, 0));                   // ds_write_b32 lds[v3 + 0], v4
+  code.push_back(EncodeDs1(0, 4, 3));
+  code.push_back(EncodeDs0(0x0d, 128));                 // ds_write_b32 lds[v3 + 128], v4
+  code.push_back(EncodeDs1(0, 4, 3));
+  code.push_back(EncodeVop2(0x25, 5, InlineU32(1), 0));
+  code.push_back(EncodeVop2(0x1b, 5, InlineU32(31), 5));
+  code.push_back(EncodeVop2(0x1a, 5, InlineU32(2), 5));
+  code.push_back(EncodeDs0(0x36, 128));                 // ds_read_b32 v1, lds[128 + ((v0+1)&31)*4]
+  code.push_back(EncodeDs1(1, 0, 5));
+  const auto skip_target = code.size();
+  code[skip_branch] = EncodeSopp(0x06, skip_target - skip_branch - 1); // s_cbranch_vccz skip
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "WaveDivergentMultiSubgroupLdsBarrier";
+  test.code = std::move(code);
+  test.initial.resize(64, 0);
+  for (u32 lane = 0; lane < 32; ++lane) {
+    test.expected.push_back(1000u + ((lane + 1u) & 31u));
+  }
+  test.expected.insert(test.expected.end(), 32, 0xdeadbeefu);
+  test.opcodes = {O::V_MOV_B32,
+                  O::V_AND_B32,
+                  O::V_CMP_EQ_U32,
+                  O::S_CBRANCH_VCCZ,
+                  O::V_LSHLREV_B32,
+                  O::V_ADD_NC_U32,
+                  O::DS_WRITE_B32,
+                  O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.required_spirv = {"OpControlBarrier %uint_3 %uint_3 %uint_264"};
+  test.forbidden_spirv = {"OpControlBarrier %uint_2", "OpControlBarrier %uint_3 %uint_2"};
+  test.ir_counts = {{"Barrier", 0}};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 32;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.lds_size_dwords = 64;
+  test.compute_info.lds_storage = false;
+  test.has_compute_info = true;
+  return test;
+}
+
+void CheckWaveLdsWithoutBarrierBarrierCount() {
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+  for (u32 wave_size : {32u, 64u}) {
+    for (bool storage_lds : {false, true}) {
+      const auto test = WaveLdsWithoutBarrier(wave_size, storage_lds);
+      const auto compiled = CompileCase(test, 32);
+      std::string text;
+      Require(test.name, "disassembly", tools.Disassemble(compiled.spirv, &text),
+              "failed to disassemble barrierless LDS shader");
+      // Exactly 3 subgroup barriers: write->read, read->write, write->read (0 between consecutive reads).
+      Require(test.name, "subgroup LDS barrier count",
+              CountText(text, "OpControlBarrier ") == 3u,
+              "expected 3 subgroup LDS barriers without extra barriers between consecutive reads");
+    }
+  }
+  {
+    const auto test = WaveDivergentMultiSubgroupLdsBarrier();
+    const auto compiled = CompileCase(test, 32);
+    std::string text;
+    Require(test.name, "disassembly", tools.Disassemble(compiled.spirv, &text),
+            "failed to disassemble multi-subgroup divergent LDS shader");
+    // Exactly 1 subgroup barrier: 0 between the two same-EXEC writes, 1 before the read.
+    Require(test.name, "same-EXEC write coalescing barrier count",
+            CountText(text, "OpControlBarrier ") == 1u,
+            "expected 1 subgroup LDS barrier without extra barrier between same-EXEC writes");
+  }
+}
+
 TestCase Wave64RawMasksAndScalarBranch() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -52955,6 +53121,11 @@ std::vector<TestCase> MakeCases() {
   AddCase(DsReadWrite2EqualOffsetsUseData0);
   AddCase(DsWideLdsPartialBounds);
   AddCase(DsWideGdsPartialBounds);
+  for (u32 wave_size : {32u, 64u}) {
+    cases.push_back(WaveLdsWithoutBarrier(wave_size, false));
+    cases.push_back(WaveLdsWithoutBarrier(wave_size, true));
+  }
+  cases.push_back(WaveDivergentMultiSubgroupLdsBarrier());
   AddCase(DsAtomicNoReturnVariants);
   for (bool gds : {false, true}) {
     cases.push_back(DsMaskedOrBounds(gds));
@@ -61410,6 +61581,12 @@ int main(int argc, char **argv) {
       for (bool gds : {false, true})
         RunCase(&vulkan, DsReadWriteFullRegionAddress(wave_size, gds));
     RunCase(&vulkan, DsWideLdsPartialBounds());
+    CheckWaveLdsWithoutBarrierBarrierCount();
+    for (u32 wave_size : {32u, 64u}) {
+      RunCase(&vulkan, WaveLdsWithoutBarrier(wave_size, false));
+      RunCase(&vulkan, WaveLdsWithoutBarrier(wave_size, true));
+    }
+    RunCase(&vulkan, WaveDivergentMultiSubgroupLdsBarrier());
     RunCase(&vulkan, DsAtomic64Bounds(false));
     RunCase(&vulkan, DsAtomic64Bounds(true));
     for (auto test : {DsWideLdsPartialBounds(), DsAtomic64Bounds(false), DsAtomic64Bounds(true), DsAtomicReturn64(),
@@ -61888,6 +62065,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--wave64-only") == 0) {
     CheckWave64WholeWaveResults();
+  CheckWaveLdsWithoutBarrierBarrierCount();
     VulkanHarness vulkan;
     RunCase(&vulkan, Wave32VccMasksPreserveOtherHalf());
     RunCase(&vulkan, DsPermuteWave64UsesIndependentHalves());
@@ -62781,6 +62959,7 @@ int main(int argc, char **argv) {
   CheckFiniteInlineSamplerPhi(vulkan);
   CheckSamplerCandidateTables(vulkan);
   CheckWave64WholeWaveResults();
+  CheckWaveLdsWithoutBarrierBarrierCount();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
   vulkan.CheckHostImageAllocation();

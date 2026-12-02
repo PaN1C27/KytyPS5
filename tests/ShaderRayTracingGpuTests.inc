@@ -503,7 +503,9 @@ TestCase TrinityStack(u32 wave_size, u32 capacity, bool storage = false) {
   test.compute_info.lds_storage = storage;
   test.has_compute_info = true;
   test.decoded_counts = {{"DS_BVH_STACK_PUSH8_POP1_RTN_B32", 1}};
-  test.forbidden_spirv = {"OpControlBarrier", "OpMemoryBarrier", "get_bda_pointer"};
+  // Explicit DS_WRITE_B32/DS_READ_B32 setup/readback emits subgroup LDS barriers (%uint_3),
+  // while DS_BVH_STACK_PUSH8_POP1_RTN_B32 must not emit workgroup barriers, memory barriers, or BDA.
+  test.forbidden_spirv = {"OpControlBarrier %uint_2", "OpMemoryBarrier", "get_bda_pointer"};
   return test;
 }
 

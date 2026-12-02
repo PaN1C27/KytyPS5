@@ -734,6 +734,17 @@ void EmitBarrier(EmitterState& state) {
 	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
 }
 
+void EmitSubgroupLdsBarrier(EmitterState& state) {
+	// Single-wavefront RDNA2 shaders rely on lockstep LDS ordering without S_BARRIER.
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	const bool storage_lds = state.lds_storage_class == spv::StorageClassStorageBuffer;
+	const auto memory      = storage_lds ? spv::MemorySemanticsUniformMemoryMask
+	                                     : spv::MemorySemanticsWorkgroupMemoryMask;
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+}
+
 uint32_t EmitLaneId(EmitterState& state) {
 	return state.program.stage == ShaderType::TessellationControl
 	           ? EmitBuiltinU32(state, IR::StageInputKind::InvocationId, 0)

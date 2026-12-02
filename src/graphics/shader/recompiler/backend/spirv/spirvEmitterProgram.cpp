@@ -291,11 +291,267 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+enum class LdsAccess : uint8_t { None, Read, Write, Atomic, Barrier };
+enum class LdsWriteState : uint8_t { None, Single, Multiple };
+
+struct LdsReach {
+	bool read   = false;
+	bool write  = false;
+	bool atomic = false;
+};
+
+struct LdsForwardEntry {
+	bool          read       = false;
+	LdsWriteState write      = LdsWriteState::None;
+	IR::Value     write_exec {};
+};
+
+struct LdsBlockState {
+	bool          pending_read   = false;
+	bool          pending_atomic = false;
+	LdsWriteState write          = LdsWriteState::None;
+	IR::Value     write_exec {};
+};
+
+struct LdsSyncPlan {
+	bool                                                  active = false;
+	std::unordered_map<const IR::Block*, LdsForwardEntry> entry;
+	std::unordered_map<const IR::Block*, LdsReach>        exit;
+
+	[[nodiscard]] LdsForwardEntry EntryFor(const IR::Block* block) const {
+		const auto it = entry.find(block);
+		return it == entry.end() ? LdsForwardEntry {} : it->second;
+	}
+
+	[[nodiscard]] LdsReach ExitFor(const IR::Block* block) const {
+		const auto it = exit.find(block);
+		return it == exit.end() ? LdsReach {} : it->second;
+	}
+};
+
+LdsAccess ClassifyLdsAccess(const IR::Program& program, const IR::Inst& inst) {
+	const auto op = inst.GetOpcode();
+	if (op == IR::ValueOpcode::Barrier) {
+		return LdsAccess::Barrier;
+	}
+	const auto shared = IR::SharedAccessOf(op);
+	if (shared == IR::SharedAccess::Read || shared == IR::SharedAccess::Write ||
+	    shared == IR::SharedAccess::Atomic) {
+		const auto& mem = program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
+		if (mem.kind != IR::ResourceKind::Lds) {
+			return LdsAccess::None;
+		}
+		if (shared == IR::SharedAccess::Read) return LdsAccess::Read;
+		if (shared == IR::SharedAccess::Write) return LdsAccess::Write;
+		return LdsAccess::Atomic;
+	}
+	const auto addr = IR::AddressOpcodeInfoOf(op);
+	if (addr.access != IR::AddressAccess::None) {
+		const auto& mem = program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
+		if (mem.kind == IR::ResourceKind::FlatLocal) {
+			return addr.access == IR::AddressAccess::Read ? LdsAccess::Read : LdsAccess::Write;
+		}
+	}
+	return LdsAccess::None;
+}
+
+IR::Value LdsWriteExec(const IR::Inst& inst) {
+	return inst.Arg(inst.NumArgs() - 1u).Resolve();
+}
+
+bool NeedsLdsBarrierBefore(const LdsBlockState& st, LdsAccess access, const IR::Inst& inst) {
+	if (access == LdsAccess::Read) {
+		return st.write != LdsWriteState::None || st.pending_atomic;
+	}
+	if (access == LdsAccess::Write) {
+		if (st.pending_read || st.pending_atomic || st.write == LdsWriteState::Multiple) {
+			return true;
+		}
+		if (st.write == LdsWriteState::Single && st.write_exec != LdsWriteExec(inst)) {
+			return true;
+		}
+		return false;
+	}
+	if (access == LdsAccess::Atomic) {
+		return st.pending_read || st.write != LdsWriteState::None;
+	}
+	return false;
+}
+
+void ApplyLdsAccess(LdsBlockState& st, LdsAccess access, const IR::Inst& inst,
+                    bool barrier_emitted) {
+	if (access == LdsAccess::Barrier || barrier_emitted) {
+		st = {};
+	}
+	if (access == LdsAccess::Read) {
+		st.pending_read = true;
+	} else if (access == LdsAccess::Write) {
+		st.write      = LdsWriteState::Single;
+		st.write_exec = LdsWriteExec(inst);
+	} else if (access == LdsAccess::Atomic) {
+		st.pending_atomic = true;
+	}
+}
+
+bool NeedsLdsExitBarrier(const LdsBlockState& st, const LdsReach& exit) {
+	return (st.write != LdsWriteState::None && (exit.read || exit.atomic)) ||
+	       (st.pending_atomic && (exit.read || exit.write));
+}
+
+bool MergeLdsForward(LdsForwardEntry& dst, const LdsForwardEntry& src) {
+	bool changed = false;
+	if (src.read && !dst.read) {
+		dst.read = true;
+		changed  = true;
+	}
+	if (src.write != LdsWriteState::None) {
+		if (dst.write == LdsWriteState::None) {
+			dst.write      = src.write;
+			dst.write_exec = src.write_exec;
+			changed        = true;
+		} else if (dst.write == LdsWriteState::Single &&
+		           (src.write == LdsWriteState::Multiple || dst.write_exec != src.write_exec)) {
+			dst.write      = LdsWriteState::Multiple;
+			dst.write_exec = {};
+			changed        = true;
+		}
+	}
+	return changed;
+}
+
+LdsSyncPlan BuildLdsSyncPlan(const EmitterState& state) {
+	LdsSyncPlan plan;
+	const bool  shared_lds = state.lds_storage_class == spv::StorageClassWorkgroup ||
+	                         state.lds_storage_class == spv::StorageClassStorageBuffer;
+	if (!shared_lds || !state.program.info.uses_lds || state.program.blocks.empty()) {
+		return plan;
+	}
+	const auto& blocks = state.program.blocks;
+	const auto  count  = blocks.size();
+	std::unordered_map<const IR::Block*, size_t> block_index;
+	block_index.reserve(count);
+	for (size_t i = 0; i < count; i++) {
+		block_index.emplace(blocks[i], i);
+	}
+	std::vector<LdsReach> entry(count);
+	std::vector<bool>     has_barrier(count, false);
+	LdsReach              any {};
+	for (size_t i = 0; i < count; i++) {
+		bool seen_barrier = false;
+		for (const auto& inst: *blocks[i]) {
+			const auto access = ClassifyLdsAccess(state.program, inst);
+			if (access == LdsAccess::Barrier) {
+				seen_barrier   = true;
+				has_barrier[i] = true;
+			} else if (access == LdsAccess::Read) {
+				any.read = true;
+				if (!seen_barrier) entry[i].read = true;
+			} else if (access == LdsAccess::Write) {
+				any.write = true;
+				if (!seen_barrier) entry[i].write = true;
+			} else if (access == LdsAccess::Atomic) {
+				any.atomic = true;
+				if (!seen_barrier) entry[i].atomic = true;
+			}
+		}
+	}
+	if (!any.write && !any.atomic) {
+		return plan;
+	}
+	std::vector<LdsReach> in      = entry;
+	bool                  changed = true;
+	while (changed) {
+		changed = false;
+		for (size_t i = count; i-- > 0;) {
+			if (has_barrier[i]) {
+				continue;
+			}
+			for (const auto* succ: blocks[i]->ImmSuccessors()) {
+				const auto it = block_index.find(succ);
+				if (it == block_index.end()) continue;
+				const auto& s = in[it->second];
+				if (s.read && !in[i].read) {
+					in[i].read = true;
+					changed    = true;
+				}
+				if (s.write && !in[i].write) {
+					in[i].write = true;
+					changed     = true;
+				}
+				if (s.atomic && !in[i].atomic) {
+					in[i].atomic = true;
+					changed      = true;
+				}
+			}
+		}
+	}
+	std::vector<LdsReach> exit_reach(count);
+	for (size_t i = 0; i < count; i++) {
+		const auto succs = blocks[i]->ImmSuccessors();
+		if (blocks[i]->terminator.kind == CFG::TerminatorKind::IndirectBranch && succs.empty()) {
+			exit_reach[i] = any;
+		} else {
+			for (const auto* succ: succs) {
+				const auto it = block_index.find(succ);
+				if (it == block_index.end()) continue;
+				exit_reach[i].read   |= in[it->second].read;
+				exit_reach[i].write  |= in[it->second].write;
+				exit_reach[i].atomic |= in[it->second].atomic;
+			}
+		}
+	}
+	std::vector<LdsForwardEntry> fwd_in(count);
+	changed = true;
+	while (changed) {
+		changed = false;
+		for (size_t i = 0; i < count; i++) {
+			LdsBlockState st {fwd_in[i].read, false, fwd_in[i].write, fwd_in[i].write_exec};
+			for (const auto& inst: *blocks[i]) {
+				const auto access = ClassifyLdsAccess(state.program, inst);
+				if (access == LdsAccess::None) continue;
+				const bool bar = NeedsLdsBarrierBefore(st, access, inst);
+				ApplyLdsAccess(st, access, inst, bar);
+			}
+			if (NeedsLdsExitBarrier(st, exit_reach[i])) {
+				st = {};
+			}
+			const LdsForwardEntry out {st.pending_read, st.write, st.write_exec};
+			if (!out.read && out.write == LdsWriteState::None) {
+				continue;
+			}
+			const auto succs = blocks[i]->ImmSuccessors();
+			if (blocks[i]->terminator.kind == CFG::TerminatorKind::IndirectBranch &&
+			    succs.empty()) {
+				for (size_t target = 0; target < count; target++) {
+					changed |= MergeLdsForward(fwd_in[target], out);
+				}
+			} else {
+				for (const auto* succ: succs) {
+					const auto it = block_index.find(succ);
+					if (it == block_index.end()) continue;
+					changed |= MergeLdsForward(fwd_in[it->second], out);
+				}
+			}
+		}
+	}
+	plan.active = true;
+	plan.entry.reserve(count);
+	plan.exit.reserve(count);
+	for (size_t i = 0; i < count; i++) {
+		plan.entry.emplace(blocks[i], fwd_in[i]);
+		plan.exit.emplace(blocks[i], exit_reach[i]);
+	}
+	return plan;
+}
+
 template <typename EmitInstruction>
-void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
+void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, const LdsSyncPlan& lds_sync,
+               EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
-	bool emitted_non_phi = false;
+	bool            emitted_non_phi = false;
+	const auto      entry           = lds_sync.active ? lds_sync.EntryFor(block) : LdsForwardEntry {};
+	LdsBlockState   lds_state {entry.read, false, entry.write, entry.write_exec};
 	for (const auto& inst: *block) {
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
@@ -303,6 +559,15 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		} else {
 			emitted_non_phi = true;
+		}
+		const auto lds_access =
+		    lds_sync.active ? ClassifyLdsAccess(ctx.state.program, inst) : LdsAccess::None;
+		if (lds_access != LdsAccess::None) {
+			const bool bar = NeedsLdsBarrierBefore(lds_state, lds_access, inst);
+			if (bar) {
+				EmitSubgroupLdsBarrier(ctx.state);
+			}
+			ApplyLdsAccess(lds_state, lds_access, inst, bar);
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
@@ -315,6 +580,9 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+	}
+	if (lds_sync.active && NeedsLdsExitBarrier(lds_state, lds_sync.ExitFor(block))) {
+		EmitSubgroupLdsBarrier(ctx.state);
 	}
 }
 
@@ -333,13 +601,13 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 	}
 }
 
-void EmitStructuredFunction(ValueEmitContext& ctx) {
+void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) {
 	const auto& program = ctx.state.program;
 	StructuredFunctionState structured;
 	ctx.state.builder.AddFunction(spv::OpBranch, program.blocks.front()->Definition());
 	for (size_t index = 0; index < program.blocks.size(); index++) {
 		const auto* block = program.blocks[index];
-		EmitBlock(ctx, block, [&](ValueEmitContext& lane, const IR::Inst& inst) {
+		EmitBlock(ctx, block, lds_sync, [&](ValueEmitContext& lane, const IR::Inst& inst) {
 			EmitStructuredInstruction(lane, structured, inst);
 		});
 		structured.block_exit_labels.emplace(block, ctx.state.current_label);
@@ -348,11 +616,12 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	PatchStructuredPhis(ctx, structured);
 }
 
-void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher) {
+void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
+                            const LdsSyncPlan& lds_sync) {
 	auto&       state = ctx.state;
 	const auto* entry = state.program.blocks.front();
 	state.builder.AddFunction(spv::OpBranch, entry->Definition());
-	EmitBlock(ctx, entry, [&](ValueEmitContext& lane, const IR::Inst& inst) {
+	EmitBlock(ctx, entry, lds_sync, [&](ValueEmitContext& lane, const IR::Inst& inst) {
 		EmitDispatcherInstruction(lane, dispatcher, inst);
 	});
 	const auto initial_pc     = EmitDispatcherNextPc(ctx, dispatcher, entry);
@@ -386,7 +655,7 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 	                                     ConstantU32(state, UINT32_MAX), dispatcher.select_label};
 
 	for (size_t index = 1; index < state.program.blocks.size(); index++) {
-		EmitBlock(ctx, state.program.blocks[index],
+		EmitBlock(ctx, state.program.blocks[index], lds_sync,
 		          [&](ValueEmitContext& lane, const IR::Inst& inst) {
 			          EmitDispatcherInstruction(lane, dispatcher, inst);
 		          });
@@ -749,12 +1018,13 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	const auto lds_sync = BuildLdsSyncPlan(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
-		EmitDispatcherFunction(ctx, *dispatcher);
+		EmitDispatcherFunction(ctx, *dispatcher, lds_sync);
 	} else {
-		EmitStructuredFunction(ctx);
+		EmitStructuredFunction(ctx, lds_sync);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
 	state.current_block = nullptr;
