@@ -1908,6 +1908,395 @@ void TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate() 
         "shared GPU predicate/srt_read produced wrong flattened_srt on fallback");
 }
 
+void TestIndirectWorkgroupCountSkippedForEmptyTable() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  // DS[0]: selector buffer V# (non-empty)
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(12u << 16u), Value(4u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(sel_src);
+
+  // DS[1]: table buffer V# with NumRecords = 0 (empty!)
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 4u;
+  tbl_src.dwords = {Value(0x5000u), Value(196u << 16u), Value(0u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  // DS[2]: indirect buffer reading DS[1] with selector DS[0] and workgroup_axis = 0
+  DescriptorSource ind_src;
+  ind_src.dword_count = 4u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 196u;
+  ind.table_immediate = 64u;
+  ind.indexed = true;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 12u, .offset = 0u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.buffers.push_back(
+      {.source = 2u, .max_byte_extent = 4u, .read = true, .written = false});
+
+  auto plan = Extract(program);
+  uint32_t read_calls = 0;
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &read_calls,
+      .read_specialization_memory =
+          +[](void *ud, uint64_t, std::span<uint32_t>) {
+            ++*static_cast<uint32_t *>(ud);
+            return false;
+          },
+      .indirect_args_address = 0x9000u,
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) && read_calls == 0u &&
+            snapshot.buffers.size() == 1u &&
+            snapshot.buffers[0] == DescriptorValue{.dword_count = 4u},
+        "empty indirect table should skip indirect_args_address read and resolve to null");
+}
+
+void TestIndirectWorkgroupCountSkippedForSmallBoundedSelectorDomain() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  // DS[0]: selector buffer V#
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(8u << 16u), Value(4u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(sel_src);
+
+  // DS[1]: 64-bit pointer table (dw=2) at 0x6000
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 2u;
+  tbl_src.dwords.fill(Value(0u));
+  tbl_src.dwords[0] = Value(0x6000u);
+  tbl_src.dwords[1] = Value(0u);
+  program.descriptor_sources.push_back(tbl_src);
+
+  // DS[2]: indirect sampled 2D image with bit_mask = 3 (keys 0..3)
+  DescriptorSource ind_src;
+  ind_src.dword_count = 8u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 32u;
+  ind.table_immediate = 16u;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 8u, .offset = 4u, .bit_offset = 16u, .bit_mask = 3u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.images.push_back({
+      .source = 2u,
+      .resource_class = ImageResourceClass::Sampled,
+      .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+      .read = true,
+  });
+
+  auto plan = Extract(program);
+  struct State {
+    uint32_t indirect_args_reads = 0;
+    uint32_t selector_reads = 0;
+    bool allow_speculative = true;
+  } state;
+
+  const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    if (address == 0x9000u && words.size() == 3u) {
+      ++s.indirect_args_reads;
+      words[0] = 1u;
+      words[1] = 1u;
+      words[2] = 1u;
+      return true;
+    }
+    if (address == 0x4004u && words.size() == 1u) {
+      ++s.selector_reads;
+      words[0] = 2u << 16u; // selects key 2
+      return true;
+    }
+    if (address >= 0x6010u && address < 0x6010u + 4u * 32u && ((address - 0x6010u) % 32u) == 0u &&
+        words.size() == 8u) {
+      const auto slot = static_cast<uint32_t>((address - 0x6010u) / 32u);
+      words[0] = 0x1000u + slot;
+      words[1] = static_cast<uint32_t>(BufferFormat::k8_8_8_8UNorm) << 20u;
+      words[2] = 0u;
+      words[3] = (static_cast<uint32_t>(ImageType::kColor2D) << 28u) | ShaderImageIdentitySwizzle;
+      words[4] = words[5] = words[6] = words[7] = 0u;
+      return true;
+    }
+    return false;
+  };
+  const auto validator = +[](void *ud, const ResourcePlan &, const ResourceSnapshot &,
+                             const ResourceSpecialization &) -> bool {
+    return static_cast<State *>(ud)->allow_speculative;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+      .indirect_args_address = 0x9000u,
+      .validate_speculative = validator,
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 0u && state.selector_reads == 0u &&
+            snapshot.images.size() == 4u && specialization.images[0].indirect_root == 0u,
+        "small bounded selector domain should avoid indirect_args and selector reads");
+  const auto map_off = specialization.images[0].indirect_mapping_offset;
+  Check(map_off + 9u <= snapshot.flattened_srt.size() && snapshot.flattened_srt[map_off] == 4u &&
+            snapshot.flattened_srt[map_off + 1u] == 0u &&
+            snapshot.flattened_srt[map_off + 3u] == 1u &&
+            snapshot.flattened_srt[map_off + 5u] == 2u &&
+            snapshot.flattened_srt[map_off + 7u] == 3u,
+        "small bounded selector domain produced wrong mapping keys");
+
+  // Speculative rejection must cleanly fall back to reading indirect_args_address + selector.
+  state.allow_speculative = false;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 1u && state.selector_reads == 1u &&
+            snapshot.images.size() == 1u && snapshot.images[0].dwords[0] == 0x1002u,
+        "small bounded selector domain did not fall back when speculative validation failed");
+}
+
+void TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  // DS[0]: selector buffer V# (2 records, stride 12) at 0x4000
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(12u << 16u), Value(2u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(sel_src);
+
+  // DS[1]: table buffer V# (2 records of 196 bytes) at 0x6000
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 4u;
+  tbl_src.dwords = {Value(0x6000u), Value(196u << 16u), Value(2u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  // DS[2]: indirect buffer with unbounded selector bit_mask and workgroup_axis = 0
+  DescriptorSource ind_src;
+  ind_src.dword_count = 4u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 196u;
+  ind.table_immediate = 64u;
+  ind.indexed = true;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 12u, .offset = 0u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.buffers.push_back(
+      {.source = 2u, .max_byte_extent = 4u, .read = true, .written = false});
+
+  auto plan = Extract(program);
+  struct State {
+    uint32_t indirect_args_reads = 0;
+    uint32_t selector_reads = 0;
+    bool selector_dirty = false;
+  } state;
+
+  const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    if (address == 0x9000u && words.size() == 3u) {
+      ++s.indirect_args_reads;
+      words[0] = 1u;
+      words[1] = 1u;
+      words[2] = 1u;
+      return true;
+    }
+    if (address >= 0x4000u && address + words.size_bytes() <= 0x4018u) {
+      ++s.selector_reads;
+      for (size_t i = 0; i < words.size(); ++i) {
+        const auto off = (address - 0x4000u) + i * 4u;
+        words[i] = off == 0u ? 0u : (off == 12u ? 1u : 0u);
+      }
+      return true;
+    }
+    if (address == 0x6040u && words.size() == 4u) {
+      words[0] = 0x20000u;
+      words[1] = 4u << 16u;
+      words[2] = 4u;
+      words[3] = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+      return true;
+    }
+    if (address == 0x6040u + 196u && words.size() == 4u) {
+      words[0] = 0x21000u;
+      words[1] = 4u << 16u;
+      words[2] = 4u;
+      words[3] = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+      return true;
+    }
+    return false;
+  };
+  const auto dirty_checker = +[](void *ud, uint64_t address, uint64_t size) -> bool {
+    const auto &s = *static_cast<const State *>(ud);
+    if (address < 0x900cu && address + size > 0x9000u) return true;
+    if (s.selector_dirty && address < 0x4018u && address + size > 0x4000u) return true;
+    return false;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+      .has_gpu_dirty_memory = dirty_checker,
+      .indirect_args_address = 0x9000u,
+      .validate_speculative =
+          +[](void *, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) { return true; },
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 0u && state.selector_reads > 0u &&
+            snapshot.buffers.size() == 2u && specialization.buffers[0].indirect_root == 0u,
+        "clean selector buffer should avoid reading GPU-dirty indirect_args_address");
+
+  // When selector buffer is GPU-dirty, speculative path must not read it and must fall back.
+  state.indirect_args_reads = 0u;
+  state.selector_reads = 0u;
+  state.selector_dirty = true;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 1u && state.selector_reads == 1u &&
+            snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[0] == 0x20000u,
+        "GPU-dirty selector buffer should fall back to exact indirect_args_address read");
+}
+
+void TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  // DS[0]: selector V#
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(8u << 16u), Value(2u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(sel_src);
+
+  // DS[1]: table V# at 0x6000
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 4u;
+  tbl_src.dwords = {Value(0x6000u), Value(16u << 16u), Value(2u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  // DS[2]: indirect written buffer with small bounded selector bit_mask = 1
+  DescriptorSource ind_src;
+  ind_src.dword_count = 4u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 16u;
+  ind.indexed = true;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 8u, .offset = 0u, .bit_mask = 1u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.buffers.push_back(
+      {.source = 2u, .max_byte_extent = 4u, .read = false, .written = true});
+
+  auto plan = Extract(program);
+  struct State {
+    uint32_t indirect_args_reads = 0;
+  } state;
+
+  const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    if (address == 0x9000u && words.size() == 3u) {
+      ++s.indirect_args_reads;
+      words[0] = 1u;
+      words[1] = 1u;
+      words[2] = 1u;
+      return true;
+    }
+    if (address == 0x4000u && words.size() == 1u) {
+      words[0] = 0u; // exact pass only selects key 0 (non-overlapping)
+      return true;
+    }
+    if (address == 0x6000u && words.size() == 4u) {
+      words[0] = 0x30000u; // non-overlapping target
+      words[1] = 4u << 16u;
+      words[2] = 4u;
+      words[3] = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+      return true;
+    }
+    if (address == 0x6010u && words.size() == 4u) {
+      words[0] = 0x6000u; // overlaps the descriptor table itself!
+      words[1] = 4u << 16u;
+      words[2] = 8u;
+      words[3] = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+      return true;
+    }
+    return false;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+      .indirect_args_address = 0x9000u,
+      .validate_speculative =
+          +[](void *, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) { return true; },
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 1u && snapshot.buffers.size() == 1u &&
+            snapshot.buffers[0].dwords[0] == 0x30000u,
+        "speculative indirect-args pass did not reject descriptor-table write overlap");
+}
+
 } // namespace
 
 namespace Common {
@@ -1950,6 +2339,10 @@ int main() {
   TestSpeculativeControlFlowDefersGpuDirtyPredicate();
   TestSpeculativeControlFlowFallsBackWhenPredicateAlsoFeedsDescriptor();
   TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate();
+  TestIndirectWorkgroupCountSkippedForEmptyTable();
+  TestIndirectWorkgroupCountSkippedForSmallBoundedSelectorDomain();
+  TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer();
+  TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

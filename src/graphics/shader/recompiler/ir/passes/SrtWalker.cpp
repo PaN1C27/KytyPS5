@@ -22,6 +22,8 @@ SrtRuntime SrtReadCapture::ObservedRuntime() {
 	runtime.userdata = this;
 	runtime.read_specialization_memory = m_source.read_specialization_memory != nullptr
 	                                         ? Read : nullptr;
+	runtime.has_gpu_dirty_memory = m_source.has_gpu_dirty_memory != nullptr
+	                                   ? HasGpuDirty : nullptr;
 	return runtime;
 }
 
@@ -32,6 +34,11 @@ bool SrtReadCapture::Read(void* userdata, uint64_t address, std::span<uint32_t> 
 	}
 	capture.m_ranges.emplace_back(address, values.size_bytes());
 	return true;
+}
+
+bool SrtReadCapture::HasGpuDirty(void* userdata, uint64_t address, uint64_t size) {
+	auto& capture = *static_cast<SrtReadCapture*>(userdata);
+	return capture.m_source.has_gpu_dirty_memory(capture.m_source.userdata, address, size);
 }
 
 namespace {

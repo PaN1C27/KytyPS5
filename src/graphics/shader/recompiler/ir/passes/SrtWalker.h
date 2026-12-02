@@ -11,7 +11,8 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 struct ResourceSnapshot;
 struct ResourceSpecialization;
 
-using SrtMemoryReader = bool (*)(void* userdata, uint64_t address, std::span<uint32_t> values);
+using SrtMemoryReader    = bool (*)(void* userdata, uint64_t address, std::span<uint32_t> values);
+using SrtGpuDirtyChecker = bool (*)(void* userdata, uint64_t address, uint64_t size);
 using SrtSpeculativeValidator = bool (*)(void* userdata, const ResourcePlan& plan,
                                          const ResourceSnapshot&       snapshot,
                                          const ResourceSpecialization& specialization);
@@ -48,6 +49,7 @@ struct SrtRuntime {
 	uint64_t                  shader_base                = 0;
 	void*                     userdata                   = nullptr;
 	SrtMemoryReader           read_specialization_memory = nullptr;
+	SrtGpuDirtyChecker        has_gpu_dirty_memory       = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	std::span<const uint32_t> workgroup_sizes;
 	uint64_t                  indirect_args_address      = 0;
@@ -64,6 +66,7 @@ public:
 
 private:
 	static bool Read(void* userdata, uint64_t address, std::span<uint32_t> values);
+	static bool HasGpuDirty(void* userdata, uint64_t address, uint64_t size);
 
 	SrtRuntime                                  m_source;
 	std::vector<std::pair<uint64_t, uint64_t>>& m_ranges;

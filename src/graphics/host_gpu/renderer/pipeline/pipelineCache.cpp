@@ -130,6 +130,12 @@ bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t>
 	                                                     values.size_bytes());
 }
 
+bool HasShaderGuestGpuDirtyMemory(void* userdata, uint64_t address, uint64_t size) {
+	auto* state = static_cast<ShaderGuestReadContext*>(userdata);
+	return state != nullptr && state->context != nullptr &&
+	       state->context->GetBufferCache().HasGpuDirtyBytes(address, size);
+}
+
 bool ValidateSpeculativeResources(void* userdata, const ShaderRecompiler::IR::ResourcePlan& plan,
                                   const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
@@ -624,6 +630,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .shader_base                = params.Base(),
 	    .userdata                   = &read_context,
 	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .has_gpu_dirty_memory       = m_context != nullptr ? HasShaderGuestGpuDirtyMemory : nullptr,
 	    .image_heap                 = m_image_heap,
 	    .validate_speculative =
 	        m_context != nullptr ? ValidateSpeculativeResources : nullptr,
