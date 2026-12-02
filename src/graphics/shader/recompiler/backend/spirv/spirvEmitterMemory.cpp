@@ -187,10 +187,13 @@ struct BdaPageLookup {
 	uint32_t entry;
 	uint32_t bda;
 	uint32_t present;
+	uint32_t in_bounds;
 };
 
 BdaPageLookup LookupBdaPage(EmitterState& state, uint32_t address) {
 	const auto type     = TypeU64(state);
+	const auto in_lower = Binary(state, spv::OpULessThan, TypeBool(state), address,
+	                             ConstantU64(state, LOWER_ADDRESS_SIZE));
 	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
 	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
 	const auto packed   = Select(
@@ -200,20 +203,27 @@ BdaPageLookup LookupBdaPage(EmitterState& state, uint32_t address) {
 	    address);
 	const auto page64 = Binary(state, spv::OpShiftRightLogical, type, packed,
 	                           ConstantU32(state, BufferCache::CACHING_PAGEBITS));
-	const auto page   = Unary(state, spv::OpUConvert, TypeU32(state), page64);
+	const auto in_extended = Binary(
+	    state, spv::OpLogicalAnd, TypeBool(state), extended,
+	    Binary(state, spv::OpULessThan, TypeBool(state), page64,
+	           ConstantU64(state, BufferCache::CACHING_NUMPAGES)));
+	const auto in_bounds = Binary(state, spv::OpLogicalOr, TypeBool(state), in_lower, in_extended);
+	const auto raw_page  = Unary(state, spv::OpUConvert, TypeU32(state), page64);
+	const auto page      = Select(state, TypeU32(state), in_bounds, raw_page, ConstantU32(state, 0));
 	const auto entry_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),
 	                          entry_pointer, state.bda_pagetable_variable, ConstantU32(state, 0),
 	                          page);
-	const auto entry = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+	const auto raw_entry = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, type, raw_entry, entry_pointer);
+	const auto entry = Select(state, type, in_bounds, raw_entry, ConstantU64(state, 0));
 	const auto present =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), entry, ConstantU64(state, 0));
 	const auto offset = Binary(state, spv::OpBitwiseAnd, type, address,
 	                           ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1));
 	const auto bda = Select(state, type, present, Binary(state, spv::OpIAdd, type, entry, offset),
 	                        ConstantU64(state, 0));
-	return {page, entry, bda, present};
+	return {page, entry, bda, present, in_bounds};
 }
 
 void RecordMaskedBdaFault(EmitterState& state, uint32_t page, uint32_t unbacked) {
@@ -1188,11 +1198,14 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 		        ConstantU32(state, kPageBytes));
 		    const auto first = LookupBdaPage(state, first_addr);
 		    const auto last  = LookupBdaPage(state, last_addr);
-		    const auto first_unbacked =
-		        Binary(state, spv::OpIEqual, TypeBool(state), first.entry, ConstantU64(state, 0));
+		    const auto first_unbacked = AndCondition(
+		        state, first.in_bounds,
+		        Binary(state, spv::OpIEqual, TypeBool(state), first.entry, ConstantU64(state, 0)));
 		    const auto last_unbacked = AndCondition(
 		        state, crosses_page,
-		        Binary(state, spv::OpIEqual, TypeBool(state), last.entry, ConstantU64(state, 0)));
+		        AndCondition(state, last.in_bounds,
+		                     Binary(state, spv::OpIEqual, TypeBool(state), last.entry,
+		                            ConstantU64(state, 0))));
 		    const auto any_unbacked =
 		        Binary(state, spv::OpLogicalOr, TypeBool(state), first_unbacked, last_unbacked);
 		    EmitIfCondition(state, any_unbacked, [&]() {
@@ -1939,6 +1952,8 @@ void DefineGetBdaPointer(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
 	EmitLabel(state, entry_label);
 
+	const auto in_lower = Binary(state, spv::OpULessThan, TypeBool(state), address,
+	                             ConstantU64(state, LOWER_ADDRESS_SIZE));
 	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
 	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
 	const auto packed   = Select(
@@ -1946,8 +1961,22 @@ void DefineGetBdaPointer(EmitterState& state) {
 	    Binary(state, spv::OpISub, type, address,
 	           ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase - LOWER_ADDRESS_SIZE)),
 	    address);
-	const auto page64        = Binary(state, spv::OpShiftRightLogical, type, packed,
-	                                  ConstantU32(state, BufferCache::CACHING_PAGEBITS));
+	const auto page64 = Binary(state, spv::OpShiftRightLogical, type, packed,
+	                           ConstantU32(state, BufferCache::CACHING_PAGEBITS));
+	const auto in_extended = Binary(
+	    state, spv::OpLogicalAnd, TypeBool(state), extended,
+	    Binary(state, spv::OpULessThan, TypeBool(state), page64,
+	           ConstantU64(state, BufferCache::CACHING_NUMPAGES)));
+	const auto in_bounds  = Binary(state, spv::OpLogicalOr, TypeBool(state), in_lower, in_extended);
+	const auto oob_label  = state.builder.AllocateId();
+	const auto ok_label   = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, ok_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, in_bounds, ok_label, oob_label);
+
+	EmitLabel(state, oob_label);
+	state.builder.AddFunction(spv::OpReturnValue, ConstantU64(state, 0));
+
+	EmitLabel(state, ok_label);
 	const auto page          = Unary(state, spv::OpUConvert, TypeU32(state), page64);
 	const auto entry_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),

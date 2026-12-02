@@ -41681,6 +41681,39 @@ TestCase GlobalLoadRecordsUnbackedPage() {
   return test;
 }
 
+// Loads outside valid lower and extended VA space read zero without faulting or OOB table access.
+TestCase GlobalLoadOutOfBoundsAddressReturnsZeroWithoutFault() {
+  using O = ShaderOpcode;
+
+  constexpr uint64_t HoleAddress = LOWER_ADDRESS_SIZE + 0x10000ull;
+  std::vector<u32> code;
+  // 0 + (-4) = 0xfffffffffffffffc (above extended range)
+  AppendSMovLiteral(&code, 0, 0u);
+  AppendSMovLiteral(&code, 1, 0u);
+  AppendVMovU32(&code, 20, 0);
+  code.push_back(EncodeFlat0(0x0c, 2, 0xffcu));
+  code.push_back(EncodeFlat1(0, 0, 0, 20));
+  AppendStoreVgpr(&code, 0, 0);
+  // Hole between lower and extended address space.
+  AppendSMovLiteral(&code, 0, static_cast<u32>(HoleAddress));
+  AppendSMovLiteral(&code, 1, static_cast<u32>(HoleAddress >> 32u));
+  code.push_back(EncodeFlat0(0x0c, 2, 0u));
+  code.push_back(EncodeFlat1(1, 0, 0, 20));
+  AppendStoreVgpr(&code, 1, 1);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "GlobalLoadOutOfBoundsAddressReturnsZeroWithoutFault";
+  test.code = std::move(code);
+  test.initial = {0xdeadbeefu, 0xfeedfaceu};
+  test.expected = {0u, 0u};
+  test.bda_mappings = {{0x0000000110000000ull, 0}};
+  test.faults = {0u, {0u}};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::FLAT_LOAD_DWORD,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
 
@@ -51801,6 +51834,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatVirtualAddressRebasesGuestAllocation);
   AddCase(GlobalSignedImmediateRebasesBeforeSaddr);
   AddCase(GlobalLoadRecordsUnbackedPage);
+  AddCase(GlobalLoadOutOfBoundsAddressReturnsZeroWithoutFault);
   AddCase(FlatSegmentIgnoresSaddrAndMasksOffsetMsb);
   AddCase(ScratchIsPrivatePerInvocation);
   cases.push_back(FlatStackApertures(32));
@@ -60468,6 +60502,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
     RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
     RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, GlobalLoadOutOfBoundsAddressReturnsZeroWithoutFault());
     RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
     RunCase(&vulkan, ScratchIsPrivatePerInvocation());
     return 0;
