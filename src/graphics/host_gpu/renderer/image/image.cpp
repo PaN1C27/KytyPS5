@@ -480,6 +480,14 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	barrier.size          = buffer.Size();
+	command.pipelineBarrier2(dependency);
+	barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
 	for (uint32_t level = 0; level < levels; level++) {
 		const auto width             = std::max(source.backing.extent.width >> level, 1u);
 		const auto height            = std::max(source.backing.extent.height >> level, 1u);
@@ -541,6 +549,12 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 			}
 		}
 	}
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	barrier.size          = buffer.Size();
+	command.pipelineBarrier2(dependency);
 }
 
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {

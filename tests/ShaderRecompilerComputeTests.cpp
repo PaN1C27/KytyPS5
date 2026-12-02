@@ -530,6 +530,26 @@ struct RenderExecutorTestAccess {
     return executor.m_targets.color_count;
   }
 
+  static uint64_t ComputeSyncBarriers(const RenderExecutor &executor) {
+    return executor.m_compute_sync.compute_sync_barriers;
+  }
+
+  static uint64_t ComputeFlushBarriers(const RenderExecutor &executor) {
+    return executor.m_compute_sync.compute_flush_barriers;
+  }
+
+  static uint64_t WriteHazardBarriers(const RenderExecutor &executor) {
+    return executor.m_compute_sync.write_hazard_barriers;
+  }
+
+  static bool HasPendingComputeSync(const RenderExecutor &executor) {
+    return executor.m_compute_sync.sync_pending;
+  }
+
+  static bool NonComputeActive(const RenderExecutor &executor) {
+    return executor.m_compute_sync.non_compute_active;
+  }
+
   static bool TryConsumeComputeFill(RenderExecutor &executor,
       const ShaderComputeInputInfo &input, CommandBuffer &command,
       uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
@@ -14573,9 +14593,13 @@ public:
                   CpOpDispatchIndirect(processor, 0xc0011600u, packet.data(), 0, 0) == 2,
                   "the offset indirect packet was not consumed");
         }
-        // The writers' trailing barriers already cover indirect argument reads.
-        Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
-                "the indirect dispatch recorded its own argument barrier");
+        // Group-dimension dispatches emit no indirect-only barrier; thread-dimension dispatches
+        // emit one scoped eComputeShader -> eDrawIndirect buffer barrier for the converted args.
+        const uint32_t expected_indirect_barriers =
+            (test.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 ? 1u : 0u;
+        Require(name, "scoped indirect barrier",
+                RecordedCommandCounter::indirect_barriers == expected_indirect_barriers,
+                "the indirect dispatch recorded an unexpected indirect-only barrier count");
         Require(name, "asynchronous indirect dispatch",
                 scheduler.CurrentTick() == tick && cache.HasGpuDirtyBytes(args, sizeof(stale)),
                 "indirect dispatch caused a host submission or argument readback");
@@ -15279,6 +15303,248 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "indirect argument allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckComputeBarrierSync() {
+    constexpr const char *name = "ComputeBarrierSync";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    constexpr uint64_t page_size = 0x10000;
+
+    // Writes user SGPR s4 into dst buffer s[0:3] at offset 0.
+    std::vector<u32> write_const{
+        EncodeVop1(0x01u, 1, 4),
+        EncodeMubuf0(0x1cu, 0, false, false),
+        EncodeMubuf1(1, 0, 0),
+    };
+    AppendEnd(&write_const);
+
+    // Loads dword 0 from src buffer s[0:3], adds user SGPR s8, stores to dst buffer s[4:7].
+    std::vector<u32> copy_add{
+        EncodeMubuf0(0x0cu, 0, false, false),
+        EncodeMubuf1(1, 0, 0),
+        EncodeSopp(0x0cu, 0),
+        EncodeVop2(0x25u, 1, 8, 1),
+        EncodeMubuf0(0x1cu, 0, false, false),
+        EncodeMubuf1(1, 1, 0),
+    };
+    AppendEnd(&copy_add);
+
+    // 64-KiB LDS exchange across two waves (spills to shared_memory when host limit is 48 KiB).
+    constexpr u32 lds_words = 8 * 128;
+    std::vector<u32> lds_shader{
+        EncodeSop2(0x1e, 8, 5, InlineU32(1)),
+        EncodeSop2(0x1e, 9, 6, InlineU32(2)),
+        EncodeSop2(0x02, 8, 8, 9), EncodeSop2(0x02, 8, 8, 4)};
+    AppendVop3(&lds_shader, 0x346, 2, 8, InlineU32(7), Vgpr(0));
+    lds_shader.push_back(EncodeVop2(0x1a, 5, InlineU32(2), 2));
+    lds_shader.push_back(EncodeVop2(0x25, 2, InlineU32(1), 2));
+    lds_shader.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+    AppendVMovLiteral(&lds_shader, 7, 64 * 1024 - 128 * 4);
+    lds_shader.insert(lds_shader.end(), {
+        EncodeVop2(0x25, 1, Vgpr(7), 1),
+        EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0a, 0),
+        EncodeVop2(0x1d, 3, InlineU32(64), 0),
+        EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeVop2(0x25, 3, Vgpr(7), 3),
+        EncodeDs0(0x36), EncodeDs1(4, 0, 3),
+        EncodeMubuf0(0x1c), EncodeMubuf1(4, 0, 5)});
+    AppendEnd(&lds_shader);
+
+    for (const auto *code : {&write_const, &copy_add, &lds_shader}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, page_size, 0, &direct_offset) == 0,
+            "compute barrier test direct allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map direct memory",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x33, 0x10, direct_offset, page_size) == 0 &&
+                reinterpret_cast<uintptr_t>(mapped) == base,
+            "compute barrier test mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      context.MapMemory(base, allocation_size);
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &shaders = processor.GetShCtx();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &executor = context.GetRenderExecutor();
+
+      const auto set_buffer = [&](u32 slot, uint64_t address, u32 bytes) {
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(address);
+        descriptor.fields[2] = bytes;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (3u << 28u);
+        for (u32 i = 0; i < 4; ++i) {
+          shaders.SetCsUserSgpr(slot + i, descriptor.fields[i]);
+        }
+      };
+      const auto dispatch_write = [&](uint64_t dst, u32 value) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(write_const.data()),
+                             .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 5});
+        set_buffer(0, dst, sizeof(u32));
+        shaders.SetCsUserSgpr(4, value);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      const auto dispatch_copy_add = [&](uint64_t src, uint64_t dst, u32 addend) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(copy_add.data()),
+                             .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 9});
+        set_buffer(0, src, sizeof(u32));
+        set_buffer(4, dst, sizeof(u32));
+        shaders.SetCsUserSgpr(8, addend);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      const auto read_u32 = [&](uint64_t address) {
+        cache.ReadMemory(address, sizeof(u32));
+        u32 value = 0;
+        Require(name, "read u32 backing",
+                LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+                "could not read back compute barrier test dword");
+        return value;
+      };
+
+      // 1. Two independent dispatches with no PM4 sync emit zero compute sync barriers.
+      constexpr uint64_t buf_a = base + 0x0000;
+      constexpr uint64_t buf_b = base + 0x1000;
+      const auto sync_before_indep = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      dispatch_write(buf_a, 0x11111111u);
+      dispatch_write(buf_b, 0x22222222u);
+      Require(name, "independent dispatches skip compute barrier",
+              RenderExecutorTestAccess::ComputeSyncBarriers(executor) == sync_before_indep &&
+                  RenderExecutorTestAccess::HasPendingComputeSync(executor),
+              "independent compute dispatches emitted an unnecessary sync barrier");
+      Require(name, "independent dispatch values",
+              read_u32(buf_a) == 0x11111111u && read_u32(buf_b) == 0x22222222u,
+              "independent compute dispatches wrote wrong values");
+
+      // 2. CS_PARTIAL_FLUSH emits one compute sync barrier; trailing ACQUIRE_MEM coalesces to 0.
+      constexpr uint64_t buf_raw_src = base + 0x2000;
+      constexpr uint64_t buf_raw_dst = base + 0x3000;
+      const auto sync_before_cs = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      dispatch_write(buf_raw_src, 0xdeadbeefu);
+      processor.TriggerEvent(0x00000007u, 0u);
+      const auto sync_after_cs = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      Require(name, "CsPartialFlush emits one sync barrier",
+              sync_after_cs == sync_before_cs + 1u &&
+                  !RenderExecutorTestAccess::HasPendingComputeSync(executor),
+              "CsPartialFlush did not emit exactly one compute sync barrier");
+      const std::array<u32, 7> acq_payload{0x00000000u, 1u, 0u, 0u, 0u, 25u, 0x20u};
+      Require(name, "redundant ACQUIRE_MEM after CsPartialFlush coalesces",
+              CpOpAcquireMem(processor, 0xc0065800u, acq_payload.data(), 0, 0) == 7u &&
+                  RenderExecutorTestAccess::ComputeSyncBarriers(executor) == sync_after_cs,
+              "redundant ACQUIRE_MEM emitted a duplicate compute sync barrier");
+      dispatch_copy_add(buf_raw_src, buf_raw_dst, 1u);
+      Require(name, "CsPartialFlush RAW value",
+              read_u32(buf_raw_dst) == 0xdeadbef0u,
+              "consumer missed producer write across CsPartialFlush");
+
+      // 3. Standalone ACQUIRE_MEM orders WAR between reader and overwriter.
+      constexpr uint64_t buf_war_src = base + 0x4000;
+      constexpr uint64_t buf_war_dst = base + 0x5000;
+      dispatch_write(buf_war_src, 0x12340000u);
+      processor.TriggerEvent(0x00000007u, 0u);
+      const auto sync_before_acq = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      dispatch_copy_add(buf_war_src, buf_war_dst, 0x5678u);
+      Require(name, "standalone ACQUIRE_MEM emits one sync barrier",
+              CpOpAcquireMem(processor, 0xc0065800u, acq_payload.data(), 0, 0) == 7u &&
+                  RenderExecutorTestAccess::ComputeSyncBarriers(executor) == sync_before_acq + 1u,
+              "standalone ACQUIRE_MEM did not emit one compute sync barrier");
+      dispatch_write(buf_war_src, 0x99999999u);
+      Require(name, "standalone ACQUIRE_MEM WAR values",
+              read_u32(buf_war_dst) == 0x12345678u && read_u32(buf_war_src) == 0x99999999u,
+              "standalone ACQUIRE_MEM failed to order compute WAR hazard");
+
+      // 4. RELEASE_MEM emits one compute sync barrier for cross-queue/label producers.
+      constexpr uint64_t buf_rel_src = base + 0x6000;
+      constexpr uint64_t buf_rel_dst = base + 0x7000;
+      const auto sync_before_rel = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      dispatch_write(buf_rel_src, 0x55550000u);
+      processor.ReleaseMem(0u, 0u, nullptr, 0u, 0u, false);
+      Require(name, "ReleaseMem emits one sync barrier",
+              RenderExecutorTestAccess::ComputeSyncBarriers(executor) == sync_before_rel + 1u &&
+                  !RenderExecutorTestAccess::HasPendingComputeSync(executor),
+              "ReleaseMem did not emit one compute sync barrier");
+      dispatch_copy_add(buf_rel_src, buf_rel_dst, 0x000au);
+      Require(name, "ReleaseMem RAW value",
+              read_u32(buf_rel_dst) == 0x5555000au,
+              "consumer missed producer write across ReleaseMem");
+
+      // 5. Back-to-back LDS-spilling dispatches without PM4 sync auto-isolate shared_memory.
+      constexpr uint64_t lds_out_a = base + 0x10000;
+      constexpr uint64_t lds_out_b = base + 0x20000;
+      auto &host_lds_limit =
+          context.GetGraphics().physical_device_properties.limits.maxComputeSharedMemorySize;
+      const auto saved_lds_limit = host_lds_limit;
+      host_lds_limit = std::min(host_lds_limit, 48u * 1024u);
+      const auto sync_before_lds = RenderExecutorTestAccess::ComputeSyncBarriers(executor);
+      for (const uint64_t dst : {lds_out_a, lds_out_b}) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(lds_shader.data()),
+                             .num_thread_x = 128, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true,
+                             .tgid_y_en = true, .tgid_z_en = true, .lds_size = 128});
+        set_buffer(0, dst, lds_words * sizeof(u32));
+        processor.DispatchDirect(2, 2, 2, 0x41u);
+      }
+      Require(name, "shared_memory reuse emits automatic compute sync barrier",
+              RenderExecutorTestAccess::ComputeSyncBarriers(executor) == sync_before_lds + 1u,
+              "back-to-back LDS-spilling dispatches did not isolate shared_memory");
+      for (const uint64_t dst : {lds_out_a, lds_out_b}) {
+        cache.ReadMemory(dst, lds_words * sizeof(u32));
+        std::array<u32, lds_words> actual{};
+        Require(name, "shared_memory readback",
+                LibKernel::Memory::TryReadBacking(dst, actual.data(), sizeof(actual)),
+                "failed to read back LDS-spilling dispatch output");
+        for (u32 word = 0; word < actual.size(); ++word) {
+          Require(name, "shared_memory isolated values", actual[word] == ((word ^ 64u) + 1u),
+                  "concurrent LDS-spilling dispatches corrupted shared_memory");
+        }
+      }
+      host_lds_limit = saved_lds_limit;
+
+      // 6. CommandBuffer::End() (Flush) flushes pending compute and clears sync state.
+      const auto flush_before = RenderExecutorTestAccess::ComputeFlushBarriers(executor);
+      dispatch_write(buf_a, 0x33333333u);
+      Require(name, "pending compute before flush",
+              RenderExecutorTestAccess::HasPendingComputeSync(executor),
+              "dispatch did not mark pending compute sync");
+      scheduler.Flush();
+      Require(name, "Flush emits compute flush barrier and resets state",
+              RenderExecutorTestAccess::ComputeFlushBarriers(executor) == flush_before + 1u &&
+                  !RenderExecutorTestAccess::HasPendingComputeSync(executor) &&
+                  !RenderExecutorTestAccess::NonComputeActive(executor),
+              "CommandBuffer::End did not flush pending compute and reset sync state");
+      Require(name, "flushed dispatch value", read_u32(buf_a) == 0x33333333u,
+              "flushed compute dispatch did not land in guest memory");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "compute barrier test unmap failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "compute barrier test release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -61794,6 +62060,11 @@ int main(int argc, char **argv) {
     vulkan.CheckNativeIndirectDispatch();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--compute-sync-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckComputeBarrierSync();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckOrderedDispatch();
@@ -62123,6 +62394,7 @@ int main(int argc, char **argv) {
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
+  vulkan.CheckComputeBarrierSync();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckMergedHsTessellationPrepare(vulkan);

@@ -257,14 +257,99 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	bindings.shared_memory = {storage.Handle(), 0, size};
 }
 
-static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
-                             const PreparedBindings&       bindings) {
-	const auto& images = input_info.stage.module->info.info.images;
-	return bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage) ||
-	       std::ranges::any_of(images, [](const auto& image) {
-		       return image.written &&
-			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
-	       });
+static bool HasBufferOrSharedWrites(const ShaderComputeInputInfo& input_info,
+                                    const PreparedBindings&       bindings) {
+	return bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage);
+}
+
+void RenderExecutor::SyncCompute(CommandBuffer& buffer) {
+	if (!m_compute_sync.sync_pending) {
+		return;
+	}
+	buffer.EndRendering();
+	ComputeSyncBarrier(buffer.Handle(), m_compute_sync.read_indirect);
+	++m_compute_sync.compute_sync_barriers;
+	m_compute_sync.ClearBatch();
+}
+
+void RenderExecutor::FlushPendingCompute(vk::CommandBuffer vk_buffer, bool require_all) {
+	if (require_all ? !m_compute_sync.pending_in_cmdbuf : !m_compute_sync.has_buffer_writes) {
+		return;
+	}
+	ComputeFlushBarrier(vk_buffer, m_compute_sync.read_indirect);
+	++m_compute_sync.compute_flush_barriers;
+	m_compute_sync.ClearBatch();
+	m_compute_sync.pending_in_cmdbuf = false;
+	m_compute_sync.has_buffer_writes = false;
+}
+
+void RenderExecutor::EmitComputePreBarrier(vk::CommandBuffer            vk_buffer,
+                                           const ShaderComputeInputInfo& input_info,
+                                           const PreparedBindings&       bindings) {
+	const bool uses_shared_memory = bindings.shared_memory.buffer != nullptr;
+	const bool writes_buffers     = HasBufferOrSharedWrites(input_info, bindings);
+	const bool has_address_writes = input_info.stage.module->info.has_address_writes;
+	if (writes_buffers && m_compute_sync.non_compute_active) {
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		++m_compute_sync.write_hazard_barriers;
+		m_compute_sync.non_compute_active = false;
+		m_compute_sync.ClearBatch();
+	} else if ((uses_shared_memory && m_compute_sync.used_shared_memory) ||
+	           m_compute_sync.untracked_write || has_address_writes) {
+		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
+		++m_compute_sync.compute_sync_barriers;
+		m_compute_sync.ClearBatch();
+	}
+}
+
+void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffer,
+                                           const ShaderComputeInputInfo& input_info,
+                                           const PreparedBindings&       bindings,
+                                           bool                          indirect_dispatch) {
+	m_compute_sync.sync_pending      = true;
+	m_compute_sync.pending_in_cmdbuf = true;
+	m_compute_sync.read_indirect |= indirect_dispatch;
+
+	const auto& program = input_info.stage.module->info;
+	const auto& layout  = program.bindings;
+	const auto& spec    = input_info.stage.specialization != nullptr
+	                          ? *input_info.stage.specialization
+	                          : input_info.stage.module->specialization;
+	const auto total_resources =
+	    layout.dynamic_indirect_buffers ? input_info.stage.resources->buffers.size()
+	                                    : program.info.buffers.size();
+	uint32_t next_child_slot = layout.live_base_buffer_count;
+	for (uint32_t resource = 0; resource < total_resources; ++resource) {
+		const uint32_t meta_index =
+		    (!layout.dynamic_indirect_buffers || resource < layout.base_buffer_count)
+		        ? resource
+		        : spec.buffers[resource].indirect_root;
+		const auto&    metadata = program.info.buffers[meta_index];
+		const uint32_t slot =
+		    (!layout.dynamic_indirect_buffers || resource < layout.base_buffer_count)
+		        ? metadata.descriptor_index
+		        : (metadata.live ? next_child_slot++ : UINT32_MAX);
+		if (slot == UINT32_MAX || !metadata.written) {
+			continue;
+		}
+		EXIT_IF(slot >= bindings.buffer_sources.size());
+		const auto& source = bindings.buffer_sources[slot];
+		if (source.address != 0 && source.size != 0) {
+			m_compute_sync.RecordWriteRange(source.address, source.size);
+			m_compute_sync.has_buffer_writes = true;
+		}
+	}
+	if (bindings.shared_memory.buffer != nullptr) {
+		m_compute_sync.used_shared_memory = true;
+		m_compute_sync.has_buffer_writes  = true;
+	}
+	if (program.has_address_writes) {
+		m_compute_sync.untracked_write   = true;
+		m_compute_sync.has_buffer_writes = true;
+		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
+		++m_compute_sync.compute_sync_barriers;
+		m_compute_sync.ClearBatch();
+	}
 }
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
@@ -378,11 +463,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
-		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
-		// while allowing the queue to execute asynchronously.
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	}
+	EmitComputePreBarrier(vk_buffer, input_info, bindings);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -458,7 +539,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			for (uint32_t y = 0; y < thread_group_y; ++y) {
 				for (uint32_t x = 0; x < thread_group_x; ++x) {
 					if ((x | y | z) != 0u) {
-						ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+						ComputeSyncBarrier(vk_buffer, false);
 					}
 					vk_buffer.dispatchBase(x, y, z, 1, 1, 1);
 				}
@@ -469,8 +550,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
-	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	RecordComputeDispatch(vk_buffer, input_info, bindings, false);
 	ResetBindings();
 }
 
@@ -561,17 +641,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		bindings.shader_data[dword + 3] = 1;
 	}
 	RebindBuffers(bindings);
-	const auto vk_buffer       = buffer.Handle();
-	Buffer*    indirect_buffer = args_buffer;
-	uint64_t   indirect_offset = args_offset;
+	struct DispatchThreadParams {
+		uint64_t src_address;
+		uint64_t dst_address;
+		uint32_t group_size[3];
+		uint32_t reserved;
+	};
+	static_assert(sizeof(DispatchThreadParams) == 32);
+	uint64_t dispatch_offset = 0;
 	if (use_thread_dimensions) {
-		struct DispatchThreadParams {
-			uint64_t src_address;
-			uint64_t dst_address;
-			uint32_t group_size[3];
-			uint32_t reserved;
-		};
-		static_assert(sizeof(DispatchThreadParams) == 32);
 		auto& graphics = m_context.GetGraphics();
 		if (m_dispatch_threads_pipeline == nullptr) {
 			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0,
@@ -590,8 +668,19 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			m_indirect_dispatch_buffer = std::make_unique<StreamBuffer>(
 			    graphics, m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 256 * 1024);
 		}
-		const uint64_t dispatch_offset =
+		// Reserve before capturing vk_buffer in case wrapping submits and starts a new buffer.
+		dispatch_offset =
 		    m_indirect_dispatch_buffer->Reserve(sizeof(vk::DispatchIndirectCommand), 4);
+	}
+	const auto vk_buffer       = buffer.Handle();
+	Buffer*    indirect_buffer = args_buffer;
+	uint64_t   indirect_offset = args_offset;
+	if (m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(vk::DispatchIndirectCommand))) {
+		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
+		++m_compute_sync.compute_sync_barriers;
+		m_compute_sync.ClearBatch();
+	}
+	if (use_thread_dimensions) {
 		const DispatchThreadParams params {
 		    .src_address = args_buffer->BufferDeviceAddress() + args_offset,
 		    .dst_address = m_indirect_dispatch_buffer->BufferDeviceAddress() + dispatch_offset,
@@ -604,19 +693,28 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		vk_buffer.pushConstants(m_dispatch_threads_pipeline_layout,
 		                        vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params);
 		vk_buffer.dispatch(1, 1, 1);
-		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		vk::BufferMemoryBarrier indirect_barrier {};
+		indirect_barrier.srcAccessMask       = vk::AccessFlagBits::eShaderWrite;
+		indirect_barrier.dstAccessMask       = vk::AccessFlagBits::eIndirectCommandRead;
+		indirect_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		indirect_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		indirect_barrier.buffer              = m_indirect_dispatch_buffer->Handle();
+		indirect_barrier.offset              = dispatch_offset;
+		indirect_barrier.size                = sizeof(vk::DispatchIndirectCommand);
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                          vk::PipelineStageFlagBits::eDrawIndirect,
+		                          vk::DependencyFlags {}, 0, nullptr, 1, &indirect_barrier, 0,
+		                          nullptr);
 		indirect_buffer = m_indirect_dispatch_buffer.get();
 		indirect_offset = dispatch_offset;
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	}
+	EmitComputePreBarrier(vk_buffer, input_info, bindings);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(indirect_buffer->Handle(), indirect_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	RecordComputeDispatch(vk_buffer, input_info, bindings, true);
 	ResetBindings();
 }
 

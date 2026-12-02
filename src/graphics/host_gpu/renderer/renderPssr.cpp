@@ -203,6 +203,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
+	FlushPendingCompute(command, true);
 	const auto range   = [](const ImageViewInfo& view) {
 		return ImageSubresourceRange {view.base_level, 1, view.base_layer, 1};
 	};

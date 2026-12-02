@@ -276,6 +276,7 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
 	if (signal) {
+		SyncCompute();
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
 		SuspendPm4();
@@ -996,6 +997,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	// QueuedInterrupt: kNone, kOnly, kAfterWriteConfirm, kDataAfterWriteConfirm, kSendIntCtx.
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
+	SyncCompute();
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
 	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
 	if (address == nullptr || interrupt_selector == 4 ||
@@ -1065,6 +1067,18 @@ void CommandProcessor::WriteBackImages() {
 	}
 }
 
+void CommandProcessor::SyncCompute() {
+	auto& executor = m_renderer.GetRenderExecutor();
+	if (!executor.HasPendingComputeSync()) {
+		return;
+	}
+	auto& scheduler = GetScheduler();
+	if (!scheduler.Active()) {
+		return;
+	}
+	executor.SyncCompute(scheduler.Current());
+}
+
 void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
                                     uint64_t event_address) {
 	if (graphics_debug_dump_enabled()) {
@@ -1076,11 +1090,10 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 	}
 
 	const auto valid_cache_event_index = event_index == 0x00000000 || event_index == 0x00000007;
-	// Partial flushes and cache writebacks only order GPU work, which the renderer's resource
-	// barriers already order.
 	switch (event_type) {
-		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
-		case 0x00000007:
+		// CsPartialFlush orders subsequent compute work after pending compute dispatches.
+		case 0x00000007: SyncCompute(); break;
+		// GsPartialFlush, PsPartialFlush.
 		case 0x0000000f:
 		case 0x00000010: break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,
@@ -1150,6 +1163,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();
+	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
@@ -1158,6 +1172,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
+	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });

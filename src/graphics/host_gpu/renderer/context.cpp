@@ -29,10 +29,13 @@ void CommandBuffer::Begin() {
 	auto result = buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	m_context.GetRenderExecutor().ResetComputeSyncState();
 }
 
 void CommandBuffer::End() const {
 	EndRendering();
+	m_context.GetRenderExecutor().FlushPendingCompute(Handle(), true);
+	m_context.GetRenderExecutor().ResetComputeSyncState();
 	auto buffer = Handle();
 
 	auto result = buffer.end();

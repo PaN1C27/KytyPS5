@@ -10,8 +10,10 @@
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -148,6 +150,13 @@ public:
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
+	[[nodiscard]] bool HasPendingComputeSync() const noexcept {
+		return m_compute_sync.sync_pending;
+	}
+	void SyncCompute(CommandBuffer& buffer);
+	void FlushPendingCompute(vk::CommandBuffer vk_buffer, bool require_all = true);
+	void ResetComputeSyncState() noexcept { m_compute_sync.ResetAll(); }
+	void NoteNonComputeWork() noexcept { m_compute_sync.non_compute_active = true; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
@@ -198,6 +207,82 @@ private:
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
+	void                      EmitComputePreBarrier(vk::CommandBuffer            vk_buffer,
+	                                                const ShaderComputeInputInfo& input_info,
+	                                                const PreparedBindings&       bindings);
+	void                      RecordComputeDispatch(vk::CommandBuffer            vk_buffer,
+	                                                const ShaderComputeInputInfo& input_info,
+	                                                const PreparedBindings&       bindings,
+	                                                bool                          indirect_dispatch);
+
+	struct ComputeSyncState {
+		static constexpr size_t MaxTrackedWriteRanges = 64;
+
+		bool sync_pending            = false;
+		bool pending_in_cmdbuf       = false;
+		bool has_buffer_writes       = false;
+		bool used_shared_memory      = false;
+		bool read_indirect           = false;
+		bool untracked_write         = false;
+		bool non_compute_active      = false;
+		bool written_ranges_overflow = false;
+		std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
+		uint64_t compute_sync_barriers  = 0;
+		uint64_t compute_flush_barriers = 0;
+		uint64_t write_hazard_barriers  = 0;
+
+		void RecordWriteRange(uint64_t address, uint64_t size) {
+			if (address == 0 || size == 0 || written_ranges_overflow) {
+				return;
+			}
+			const uint64_t end = address + size;
+			for (auto& [lo, hi]: written_ranges) {
+				if (address <= hi && lo <= end) {
+					lo = std::min(lo, address);
+					hi = std::max(hi, end);
+					return;
+				}
+			}
+			if (written_ranges.size() >= MaxTrackedWriteRanges) {
+				written_ranges_overflow = true;
+				written_ranges.clear();
+				return;
+			}
+			written_ranges.emplace_back(address, end);
+		}
+
+		[[nodiscard]] bool OverlapsWrittenRange(uint64_t address, uint64_t size) const noexcept {
+			if (size == 0) {
+				return false;
+			}
+			if (written_ranges_overflow || untracked_write) {
+				return true;
+			}
+			const uint64_t end = address + size;
+			for (const auto& [lo, hi]: written_ranges) {
+				if (address < hi && lo < end) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void ClearBatch() noexcept {
+			sync_pending            = false;
+			used_shared_memory      = false;
+			read_indirect           = false;
+			untracked_write         = false;
+			written_ranges_overflow = false;
+			written_ranges.clear();
+		}
+
+		void ResetAll() noexcept {
+			ClearBatch();
+			pending_in_cmdbuf  = false;
+			has_buffer_writes  = false;
+			non_compute_active = false;
+		}
+	};
 
 	// A null feature is one the upscaler refused or failed.
 	struct UpscalerContext {
@@ -231,6 +316,7 @@ private:
 	std::unique_ptr<StreamBuffer>         m_indirect_dispatch_buffer;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
+	ComputeSyncState                      m_compute_sync;
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

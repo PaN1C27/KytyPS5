@@ -384,6 +384,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		        transfer_format != DepthAspectTransferFormat(destination.backing.format) ||
 		        transfer_bytes == 0);
 		auto&          copy_buffer = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+		FlushPendingCompute(command, false);
 		const uint32_t width       = write_desc.info.extent.width;
 		const uint32_t height      = write_desc.info.extent.height;
 		const uint64_t row_size    = static_cast<uint64_t>(width) * transfer_bytes;
@@ -425,6 +426,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 			}
 		}
 	}
+	NoteNonComputeWork();
 	return true;
 }
 

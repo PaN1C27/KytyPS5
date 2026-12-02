@@ -17,6 +17,8 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages);
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages);
+void ComputeSyncBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src);
+void ComputeFlushBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src);
 
 } // namespace Libs::Graphics
 
