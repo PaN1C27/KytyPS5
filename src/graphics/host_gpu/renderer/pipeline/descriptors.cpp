@@ -142,7 +142,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 // mip-stats counter only counts sampling.
 static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
 	constexpr uint32_t field1_reserved_mask = 1u << 29u;
-	constexpr uint32_t field2_reserved_mask = 0xf0003000u;
+	constexpr uint32_t field2_reserved_mask = 0x70003000u;
 	const uint32_t     field3_expected = descriptor.DstSelXYZW() |
 	                                     (static_cast<uint32_t>(descriptor.BaseLevel()) << 12u) |
 	                                     (static_cast<uint32_t>(descriptor.LastLevel()) << 16u) |
@@ -673,8 +673,19 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 bool RenderContext::CanBindSpeculativeSnapshot(
     const ShaderRecompiler::IR::ResourcePlan&           plan,
     const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-    const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-	if (plan.info.ray_query_tlas[0] != plan.info.ray_query_tlas[1]) {
+    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+    bool                                                deferred_control) {
+	const auto is_speculative_source = [&](uint32_t source_index) {
+		if (deferred_control) {
+			return true;
+		}
+		if (source_index >= plan.descriptor_sources.size()) {
+			return true;
+		}
+		const auto& indirect = plan.descriptor_sources[source_index].indirect_descriptor;
+		return indirect.has_value() && indirect->workgroup_axis != UINT32_MAX;
+	};
+	if (deferred_control && plan.info.ray_query_tlas[0] != plan.info.ray_query_tlas[1]) {
 		return false;
 	}
 	const auto max_range =
@@ -688,7 +699,24 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 			return false;
 		}
 		const auto& metadata = plan.info.buffers[meta_index];
-		const auto  descriptor =
+		if (!is_speculative_source(metadata.source)) {
+			if (metadata.written) {
+				const auto descriptor =
+				    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+				if (descriptor.Type() == 0u && descriptor.Base48() != 0u &&
+				    descriptor.NumRecords() == UINT32_MAX) {
+					const auto address = descriptor.Base48();
+					for (const auto [read_address, read_size]: snapshot.specialization_reads) {
+						if (read_size != 0u && address >= read_address &&
+						    address - read_address < read_size) {
+							return false;
+						}
+					}
+				}
+			}
+			continue;
+		}
+		const auto descriptor =
 		    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 		const auto address = descriptor.Type() == 0u ? descriptor.Base48() : 0u;
 		auto       size =
@@ -749,6 +777,9 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 		    spec_idx < plan.info.images.size() ? spec_idx : spec_image.indirect_root;
 		if (meta_index >= plan.info.images.size()) {
 			return false;
+		}
+		if (!is_speculative_source(plan.info.images[meta_index].source)) {
+			continue;
 		}
 		auto resource              = plan.info.images[meta_index];
 		resource.numeric_class     = spec_image.numeric_class;
@@ -929,7 +960,12 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 		if (storage && m_texture_cache.HasDepthImageAtAddress(address)) {
 			return false;
 		}
-		if (m_texture_cache.HasConflictingImageInRegion(info)) {
+		const bool sampled_depth_ok =
+		    !storage && IsSupportedSampledDepthResource(resource) &&
+		    (tile != Prospero::TileMode::kDepth ||
+		     IsSupportedDepthTextureEncoding(descriptor, resource.r128));
+		if (m_texture_cache.HasConflictingImageInRegion(info, sampled_depth_ok,
+		                                                descriptor.DstSelXYZW())) {
 			return false;
 		}
 		if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
@@ -945,8 +981,16 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 		}
 	}
 
-	for (const auto& value: snapshot.samplers) {
-		const auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
+	for (uint32_t resource = 0; resource < snapshot.samplers.size(); ++resource) {
+		const uint32_t meta_index =
+		    resource < plan.info.samplers.size() ? resource : specialization.samplers[resource].indirect_root;
+		if (meta_index >= plan.info.samplers.size()) {
+			return false;
+		}
+		if (!is_speculative_source(plan.info.samplers[meta_index].source)) {
+			continue;
+		}
+		const auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(snapshot.samplers[resource]);
 		if (descriptor.XyMagFilter() > 3u || descriptor.XyMinFilter() > 3u ||
 		    descriptor.MipFilter() > 3u || descriptor.ClampX() > 7u || descriptor.ClampY() > 7u ||
 		    descriptor.ClampZ() > 7u || descriptor.BorderColorType() > 3u) {

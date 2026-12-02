@@ -65,7 +65,8 @@ public:
 	[[nodiscard]] bool CanBindSpeculativeSnapshot(
 	    const ShaderRecompiler::IR::ResourcePlan&           plan,
 	    const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-	    const ShaderRecompiler::IR::ResourceSpecialization& specialization);
+	    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	    bool                                                deferred_control = true);
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();

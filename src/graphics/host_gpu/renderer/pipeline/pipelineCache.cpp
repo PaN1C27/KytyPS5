@@ -161,10 +161,12 @@ bool HasShaderGuestGpuDirtyMemory(void* userdata, uint64_t address, uint64_t siz
 
 bool ValidateSpeculativeResources(void* userdata, const ShaderRecompiler::IR::ResourcePlan& plan,
                                   const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-                                  const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+                                  const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                  bool                                                deferred_control) {
 	auto* state   = static_cast<ShaderGuestReadContext*>(userdata);
 	auto* context = state != nullptr ? state->context : nullptr;
-	return context != nullptr && context->CanBindSpeculativeSnapshot(plan, snapshot, specialization);
+	return context != nullptr &&
+	       context->CanBindSpeculativeSnapshot(plan, snapshot, specialization, deferred_control);
 }
 
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {

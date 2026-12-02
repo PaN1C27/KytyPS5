@@ -2263,9 +2263,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 		if (ok &&
 		    ((!deferred_control && !deferred_indirect) ||
-		     ((program.uniform_fill.fill.kind == UniformFillKind::None ||
+		     ((!deferred_control || program.uniform_fill.fill.kind == UniformFillKind::None ||
 		       snapshot.uniform_fill.kind != UniformFillKind::None) &&
-		      runtime.validate_speculative(runtime.userdata, program, snapshot, specialization)))) {
+		      runtime.validate_speculative(runtime.userdata, program, snapshot, specialization,
+		                                   deferred_control)))) {
 			return true;
 		}
 	}

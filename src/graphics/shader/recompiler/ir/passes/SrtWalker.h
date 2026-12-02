@@ -30,7 +30,8 @@ using SrtMemoryReader    = bool (*)(void* userdata, uint64_t address, std::span<
 using SrtGpuDirtyChecker = bool (*)(void* userdata, uint64_t address, uint64_t size);
 using SrtSpeculativeValidator = bool (*)(void* userdata, const ResourcePlan& plan,
                                          const ResourceSnapshot&       snapshot,
-                                         const ResourceSpecialization& specialization);
+                                         const ResourceSpecialization& specialization,
+                                         bool                          deferred_control);
 
 // Image descriptors at base + first + k * step, k < count, within size bytes that a sampled
 // root selects by GPU-computed byte offset. The host keeps them resident instead of

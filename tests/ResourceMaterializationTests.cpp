@@ -1745,7 +1745,9 @@ void TestSpeculativeControlFlowDefersGpuDirtyPredicate() {
       .userdata = &state,
       .validate_speculative =
           +[](void *data, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) {
+              const ResourceSpecialization &, bool deferred_control) {
+            Check(deferred_control,
+                  "deferred control-flow predicate should pass deferred_control=true");
             return static_cast<State *>(data)->allow_speculative;
           },
   };
@@ -1834,7 +1836,7 @@ void TestSpeculativeControlFlowFallsBackWhenPredicateAlsoFeedsDescriptor() {
       .user_data = user_data,
       .validate_speculative =
           +[](void *, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) { return true; },
+              const ResourceSpecialization &, bool) { return true; },
   };
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -1898,7 +1900,7 @@ void TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate() 
       .user_data = user_data,
       .validate_speculative =
           +[](void *, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) { return true; },
+              const ResourceSpecialization &, bool) { return true; },
   };
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -2053,7 +2055,9 @@ void TestIndirectWorkgroupCountSkippedForSmallBoundedSelectorDomain() {
     return false;
   };
   const auto validator = +[](void *ud, const ResourcePlan &, const ResourceSnapshot &,
-                             const ResourceSpecialization &) -> bool {
+                             const ResourceSpecialization &, bool deferred_control) -> bool {
+    Check(!deferred_control,
+          "indirect-only deferral should pass deferred_control=false");
     return static_cast<State *>(ud)->allow_speculative;
   };
 
@@ -2187,7 +2191,7 @@ void TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer() {
       .indirect_args_address = 0x9000u,
       .validate_speculative =
           +[](void *, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) { return true; },
+              const ResourceSpecialization &, bool) { return true; },
   };
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -2307,7 +2311,7 @@ void TestIndirectWorkgroupCountCleanBoundedTableSingleEntryKeepsNullRoot() {
       .indirect_args_address = 0x9000u,
       .validate_speculative =
           +[](void *, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) { return true; },
+              const ResourceSpecialization &, bool) { return true; },
   };
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -2589,7 +2593,7 @@ void TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap() {
       .indirect_args_address = 0x9000u,
       .validate_speculative =
           +[](void *, const ResourcePlan &, const ResourceSnapshot &,
-              const ResourceSpecialization &) { return true; },
+              const ResourceSpecialization &, bool) { return true; },
   };
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -2817,6 +2821,147 @@ void TestRangeSetFindGapContaining() {
 
 } // namespace
 
+void TestSpeculativeValidatorDeferredControlScope() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+
+  // Build a plan with BOTH non-empty control_flow and a workgroup_axis=0 indirect image table
+  // (SmallBoundedSelectorMax). When the control predicate is CPU-clean, deferred_control must be
+  // false; when it is GPU-dirty, deferred_control must be true.
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  auto &entry = AddValueBlock(program);
+  auto &taken = AddValueBlock(program);
+  auto &untaken = AddValueBlock(program);
+
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+  auto &pred_addr = entry.AppendNewInst(ValueOpcode::GetAddressResource,
+                                        {Value(0x2000u), Value(0u)});
+  auto &pred_val = entry.AppendNewInst(
+      ValueOpcode::LoadAddressU32,
+      {Value(&pred_addr), Value(0u), Value(0u), Value(true)});
+  pred_val.SetFlags(MemoryFlags{.index = 0});
+  auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
+                                   {Value(&pred_val), Value(0u)});
+  entry.condition = Value(&cond);
+  entry.terminator.kind =
+      Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
+  entry.terminator.true_block = &taken;
+  entry.terminator.false_block = &untaken;
+  taken.terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+  untaken.terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(8u << 16u), Value(64u), Value(0u)};
+  program.descriptor_sources.push_back(sel_src);
+
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 2u;
+  tbl_src.dwords = {Value(0x6000u), Value(0u)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  DescriptorSource ind_src;
+  ind_src.dword_count = 8u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 32u;
+  ind.table_immediate = 16u;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 8u, .offset = 4u, .bit_offset = 16u, .bit_mask = 3u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.images.push_back(
+      {.source = 2u,
+       .resource_class = ImageResourceClass::Sampled,
+       .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+       .read = true});
+
+  auto plan = Extract(program);
+
+  struct State {
+    bool pred_dirty = false;
+    uint32_t validator_calls = 0;
+    bool last_deferred_control = false;
+  } state;
+
+  FakeGuestMemory fake(
+      +[](void *, uint64_t address, std::span<uint32_t> words) {
+        if (address == 0x2000u) {
+          words[0] = 1u;
+          return true;
+        }
+        return false;
+      },
+      &state,
+      +[](void *ud, uint64_t address) {
+        return static_cast<State *>(ud)->pred_dirty && address == 0x2000u;
+      });
+
+  const auto reader = +[](void *, uint64_t address, std::span<uint32_t> words) -> bool {
+    if (address >= 0x6010u && address < 0x6010u + 4u * 32u && ((address - 0x6010u) % 32u) == 0u &&
+        words.size() == 8u) {
+      const auto slot = static_cast<uint32_t>((address - 0x6010u) / 32u);
+      words[0] = 0x1000u + slot;
+      words[1] = static_cast<uint32_t>(BufferFormat::k8_8_8_8UNorm) << 20u;
+      words[2] = 0u;
+      words[3] = (static_cast<uint32_t>(ImageType::kColor2D) << 28u) | ShaderImageIdentitySwizzle;
+      words[4] = words[5] = words[6] = words[7] = 0u;
+      return true;
+    }
+    return false;
+  };
+  const auto validator = +[](void *ud, const ResourcePlan &, const ResourceSnapshot &,
+                             const ResourceSpecialization &, bool deferred_control) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    ++s.validator_calls;
+    s.last_deferred_control = deferred_control;
+    return true;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+      .indirect_args_address = 0x9000u,
+      .validate_speculative = validator,
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+
+  // Case A: clean control predicate + deferred indirect args -> deferred_control == false.
+  state.pred_dirty = false;
+  state.validator_calls = 0;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.validator_calls == 1u && !state.last_deferred_control,
+        "clean control flow with deferred indirect args must pass deferred_control=false");
+
+  // Case B: even if plan has a uniform_fill that evaluated to None, !deferred_control still validates.
+  plan.uniform_fill.fill.kind = UniformFillKind::Buffer;
+  plan.uniform_fill.fill.words = 0u;
+  state.validator_calls = 0;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.validator_calls == 1u && !state.last_deferred_control,
+        "exact control flow with deferred indirect args must not be blocked by uniform_fill gate");
+  plan.uniform_fill = {};
+
+  // Case C: GPU-dirty control predicate + deferred indirect args -> deferred_control == true.
+  state.pred_dirty = true;
+  state.validator_calls = 0;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.validator_calls == 1u && state.last_deferred_control,
+        "GPU-dirty control predicate must pass deferred_control=true to validator");
+}
+
 namespace Common {
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }
@@ -2866,6 +3011,7 @@ int main() {
   TestSrtCleanBackingCacheHitAndInvalidation();
   TestIndirectBoundedTableLargeHashIntern();
   TestRangeSetFindGapContaining();
+  TestSpeculativeValidatorDeferredControlScope();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

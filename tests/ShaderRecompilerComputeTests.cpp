@@ -15721,6 +15721,221 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckSpeculativeSnapshotValidation() {
+    constexpr const char *name = "SpeculativeSnapshotValidation";
+    constexpr uintptr_t base = 0x00000002050c0000ull;
+    constexpr uint64_t allocation_size = 0x20000;
+    constexpr uint64_t page_size = 0x10000;
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, page_size, 0, &direct_offset) == 0,
+            "speculative snapshot test direct allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map direct memory",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x33, 0x10, direct_offset, page_size) == 0 &&
+                reinterpret_cast<uintptr_t>(mapped) == base,
+            "speculative snapshot test mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, allocation_size);
+
+    const auto make_tsharp = [](uint64_t addr, uint32_t width, uint32_t height,
+                                Prospero::BufferFormat fmt, Prospero::TileMode tile,
+                                uint32_t swizzle, bool resource_level_bit = false) {
+      ShaderRecompiler::IR::DescriptorValue dv{};
+      dv.dword_count = 8u;
+      const uint32_t w = width - 1u;
+      const uint32_t h = height - 1u;
+      const uint64_t base40 = addr >> 8u;
+      dv.dwords[0] = static_cast<uint32_t>(base40);
+      dv.dwords[1] = static_cast<uint32_t>((base40 >> 32u) & 0xffu) |
+                     (static_cast<uint32_t>(fmt) << 20u) | ((w & 3u) << 30u);
+      dv.dwords[2] = ((w >> 2u) & 0xfffu) | ((h & 0x3fffu) << 14u) |
+                     (resource_level_bit ? 0x80000000u : 0u);
+      dv.dwords[3] = (swizzle & 0xfffu) | (static_cast<uint32_t>(tile) << 20u) |
+                     (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+      return dv;
+    };
+
+    // Test 1: RESOURCE_LEVEL (bit 31 of T# word 2) is accepted even when deferred_control=true.
+    {
+      ShaderRecompiler::IR::ResourcePlan plan;
+      plan.descriptor_sources.push_back({.dword_count = 8u});
+      plan.info.images.push_back({
+          .source = 0u,
+          .resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled,
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_mode = ShaderRecompiler::IR::ImageMipMode::None,
+          .mip_count = 1u,
+          .read = true,
+      });
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      snapshot.images.push_back(make_tsharp(base, 64u, 64u, Prospero::BufferFormat::k8_8_8_8UNorm,
+                                            Prospero::TileMode::kLinear,
+                                            ShaderRecompiler::IR::ShaderImageIdentitySwizzle, true));
+      ShaderRecompiler::IR::ResourceSpecialization spec;
+      spec.images.push_back({
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_count = 1u,
+      });
+      Require(name, "RESOURCE_LEVEL bit 31 accepted",
+              context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+              "valid T# with RESOURCE_LEVEL bit 31 was falsely rejected");
+    }
+
+    // Register a 64x64 D32Sfloat kDepth target at base + 0x10000 for Tests 2 & 3.
+    const uint64_t depth_addr = base + 0x10000u;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      TextureCache::ImageDesc depth_desc{};
+      depth_desc.info.data = {depth_addr, 0u};
+      depth_desc.info.pixel_format = vk::Format::eD32Sfloat;
+      depth_desc.info.guest_format = Prospero::BufferFormat::k32Float;
+      depth_desc.info.type = Prospero::ImageType::kColor2D;
+      depth_desc.info.extent = {64u, 64u, 1u};
+      depth_desc.info.resources = {1u, 1u};
+      depth_desc.info.bytes_per_block = 4u;
+      depth_desc.info.samples = 1u;
+      depth_desc.info.tile_mode = Prospero::TileMode::kDepth;
+      depth_desc.info.UpdateSize();
+      depth_desc.view_info.format = vk::Format::eD32Sfloat;
+      depth_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      depth_desc.view_info.type = vk::ImageViewType::e2D;
+      depth_desc.view_info.base_level = 0u;
+      depth_desc.view_info.level_count = 1u;
+      depth_desc.view_info.base_layer = 0u;
+      depth_desc.view_info.layer_count = 1u;
+      depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      depth_desc.type = TextureCache::BindingType::DepthTarget;
+      const auto id = context.GetTextureCache().FindImage(depth_desc);
+      Require(name, "register depth target", static_cast<bool>(id),
+              "failed to register cached depth image");
+    });
+
+    // Test 2: Sampled k32Float view over cached D32Sfloat depth target is non-conflicting;
+    // storage view over the same depth target is rejected.
+    {
+      ShaderRecompiler::IR::ResourcePlan plan;
+      plan.descriptor_sources.push_back({.dword_count = 8u});
+      plan.info.images.push_back({
+          .source = 0u,
+          .resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled,
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_mode = ShaderRecompiler::IR::ImageMipMode::None,
+          .mip_count = 1u,
+          .read = true,
+      });
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      snapshot.images.push_back(make_tsharp(depth_addr, 64u, 64u, Prospero::BufferFormat::k32Float,
+                                            Prospero::TileMode::kDepth, DstSel(4, 0, 0, 1)));
+      ShaderRecompiler::IR::ResourceSpecialization spec;
+      spec.images.push_back({
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_count = 1u,
+      });
+      Require(name, "sampled depth view accepted",
+              context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+              "non-recreating sampled depth view over cached D32Sfloat target was falsely rejected");
+
+      plan.info.images[0].resource_class = ShaderRecompiler::IR::ImageResourceClass::Storage;
+      plan.info.images[0].read = false;
+      plan.info.images[0].written = true;
+      Require(name, "storage depth view rejected",
+              !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+              "storage view over cached depth target must still be rejected");
+    }
+
+    // Test 3 & 4: Direct conflicting image is skipped when deferred_control=false (indirect-only),
+    // while speculative workgroup_axis!=UINT32_MAX indirect buffer children are still validated.
+    {
+      ShaderRecompiler::IR::ResourcePlan plan;
+      plan.descriptor_sources.push_back({.dword_count = 8u}); // direct image source 0
+      ShaderRecompiler::IR::DescriptorSource ind_buf_src;
+      ind_buf_src.dword_count = 4u;
+      ind_buf_src.indirect_descriptor.emplace().workgroup_axis = 0u;
+      plan.descriptor_sources.push_back(ind_buf_src); // speculative indirect buffer source 1
+
+      plan.info.images.push_back({
+          .source = 0u,
+          .resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled,
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_mode = ShaderRecompiler::IR::ImageMipMode::None,
+          .mip_count = 1u,
+          .read = true,
+      });
+      plan.info.buffers.push_back({.source = 1u, .max_byte_extent = 4u, .read = true});
+
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      // Conflicting direct 128x64 linear RGBA8 image overlapping the 64x64 depth target.
+      snapshot.images.push_back(make_tsharp(depth_addr, 128u, 64u,
+                                            Prospero::BufferFormat::k8_8_8_8UNorm,
+                                            Prospero::TileMode::kLinear,
+                                            ShaderRecompiler::IR::ShaderImageIdentitySwizzle));
+      // Root buffer (null) + mapped child buffer at base.
+      snapshot.buffers.push_back({.dword_count = 4u});
+      ShaderRecompiler::IR::DescriptorValue child_buf{.dword_count = 4u};
+      child_buf.dwords[0] = static_cast<uint32_t>(base);
+      child_buf.dwords[1] = static_cast<uint32_t>((base >> 32u) & 0xffffu) | (4u << 16u);
+      child_buf.dwords[2] = 16u;
+      child_buf.dwords[3] = (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u) | 0x0facu;
+      snapshot.buffers.push_back(child_buf);
+
+      ShaderRecompiler::IR::ResourceSpecialization spec;
+      spec.images.push_back({
+          .numeric_class = Prospero::TextureNumericClass::Float,
+          .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+          .mip_count = 1u,
+      });
+      spec.buffers.push_back({.indirect_root = 0u});
+      spec.buffers.push_back({.indirect_root = 0u});
+
+      Require(name, "conflicting direct image rejected when deferred_control=true",
+              !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+              "conflicting image should be rejected when deferred_control=true");
+      Require(name, "conflicting direct image skipped when deferred_control=false",
+              context.CanBindSpeculativeSnapshot(plan, snapshot, spec, false),
+              "proven-live direct image should not block indirect-only speculative validation");
+
+      // Test 4: unmapped speculative indirect buffer child must STILL be rejected when deferred_control=false.
+      constexpr uint64_t unmapped_addr = 0x00000002dead0000ull;
+      snapshot.buffers[1].dwords[0] = static_cast<uint32_t>(unmapped_addr);
+      snapshot.buffers[1].dwords[1] =
+          static_cast<uint32_t>((unmapped_addr >> 32u) & 0xffffu) | (4u << 16u);
+      Require(name, "unmapped indirect buffer child rejected when deferred_control=false",
+              !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, false),
+              "speculative workgroup_axis indirect buffer must still be validated");
+    }
+
+    context.GetGpu().SendCommandSync([&] {
+      context.UnmapMemory(base, allocation_size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "speculative snapshot test unmap failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "speculative snapshot test release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRenderExecutorColorMetadataClear() {
     constexpr const char *name = "RenderExecutorColorMetadataClear";
     struct PackedCase {
@@ -62243,6 +62458,11 @@ int main(int argc, char **argv) {
     vulkan.CheckSubpageCleanFaults();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--speculative-snapshot-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSpeculativeSnapshotValidation();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckOrderedDispatch();
@@ -62574,6 +62794,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeIndirectDispatch();
   vulkan.CheckComputeBarrierSync();
   vulkan.CheckSubpageCleanFaults();
+  vulkan.CheckSpeculativeSnapshotValidation();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckMergedHsTessellationPrepare(vulkan);

@@ -2439,7 +2439,8 @@ bool TextureCache::HasDepthImageAtAddress(uint64_t address) {
 	return found;
 }
 
-bool TextureCache::HasConflictingImageInRegion(const ImageInfo& requested) {
+bool TextureCache::HasConflictingImageInRegion(const ImageInfo& requested, bool sampled_depth_ok,
+                                               uint32_t swizzle) {
 	std::scoped_lock lock {m_lock};
 	bool             conflict = false;
 	ForEachImageInRegion(requested.data.address, requested.data.size, [&](ImageId, Image& image) {
@@ -2453,6 +2454,19 @@ bool TextureCache::HasConflictingImageInRegion(const ImageInfo& requested) {
 		    image.info.resources.layers >= requested.resources.layers &&
 		    requested.bytes_per_block == 1 &&
 		    requested.guest_format == Prospero::BufferFormat::k8UInt) {
+			return false;
+		}
+		if (sampled_depth_ok && image.info.IsDepth() && !image.depth_id &&
+		    requested.data.address == image.info.data.address &&
+		    requested.data.size <= image.info.data.size && requested.type == image.info.type &&
+		    requested.BlockExtent() == image.info.BlockExtent() &&
+		    requested.bytes_per_block == image.info.bytes_per_block &&
+		    requested.samples == image.info.samples &&
+		    image.info.tile_mode == requested.tile_mode &&
+		    !(image.info.resources < requested.resources) &&
+		    requested.IsVolume() == image.info.IsVolume() &&
+		    Prospero::RemapTextureFormat(requested.guest_format) == requested.guest_format &&
+		    IsSupportedSampledDepthView(image.info.pixel_format, requested.pixel_format, swizzle)) {
 			return false;
 		}
 		if ((image.info.resources.levels == requested.resources.levels &&

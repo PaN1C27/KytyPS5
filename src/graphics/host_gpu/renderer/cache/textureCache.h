@@ -85,7 +85,9 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasGpuModifiedImageInRegion(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasDepthImageAtAddress(uint64_t address);
-	[[nodiscard]] bool HasConflictingImageInRegion(const ImageInfo& requested);
+	[[nodiscard]] bool HasConflictingImageInRegion(const ImageInfo& requested,
+	                                               bool             sampled_depth_ok = false,
+	                                               uint32_t         swizzle          = 0u);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
