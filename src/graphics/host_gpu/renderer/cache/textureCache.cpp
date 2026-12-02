@@ -2553,7 +2553,16 @@ void TextureCache::ProcessDownloadImages() {
 		(void)DownloadQueuedImages();
 		return;
 	}
+	(void)DownloadCpuReadImages();
+}
+
+bool TextureCache::WriteBackImages() {
+	return m_readback_storage_images ? DownloadQueuedImages() : DownloadCpuReadImages();
+}
+
+bool TextureCache::DownloadCpuReadImages() {
 	std::scoped_lock lock {m_lock};
+	bool             downloaded = false;
 	for (auto it = m_download_images.begin(); it != m_download_images.end();) {
 		const auto id    = *it;
 		auto&      image = m_slot_images[id];
@@ -2562,14 +2571,11 @@ void TextureCache::ProcessDownloadImages() {
 			continue;
 		}
 		if (image.IsGpuModified()) {
-			(void)DownloadImageMemory(id);
+			downloaded |= DownloadImageMemory(id);
 		}
 		it = m_download_images.erase(it);
 	}
-}
-
-bool TextureCache::WriteBackImages() {
-	return m_readback_storage_images && DownloadQueuedImages();
+	return downloaded;
 }
 
 bool TextureCache::DownloadQueuedImages() {

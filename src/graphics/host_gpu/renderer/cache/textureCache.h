@@ -270,6 +270,7 @@ private:
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool force_trap = false);
+	[[nodiscard]] bool DownloadCpuReadImages();
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;

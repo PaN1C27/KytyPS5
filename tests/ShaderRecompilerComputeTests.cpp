@@ -4736,6 +4736,19 @@ public:
         release_label(label_beside_address) &&
         buffer_cache.HasGpuDirtyBytes(label_gpu_address,
                                       sizeof(label_gpu_value));
+    uint64_t label_beside_gpu_value = 0;
+    bool label_beside_gpu_still_dirty = false;
+    gpu.SendCommandSync([&] {
+      constexpr uint64_t label_beside_gpu_dst = fault_base + 0xe100;
+      buffer_cache.CopyBuffer(label_beside_gpu_dst, label_beside_address,
+                              sizeof(label_value), false, false);
+      label_beside_gpu_still_dirty = buffer_cache.HasGpuDirtyBytes(
+          label_gpu_address, sizeof(label_gpu_value));
+      buffer_cache.ReadMemory(label_beside_gpu_dst, sizeof(label_value));
+      (void)LibKernel::Memory::TryReadBacking(
+          label_beside_gpu_dst, &label_beside_gpu_value,
+          sizeof(label_beside_gpu_value));
+    });
     const bool label_over_stored =
         release_label(label_gpu_address) &&
         !buffer_cache.HasGpuDirtyBytes(label_gpu_address, sizeof(label_value));
@@ -4745,8 +4758,10 @@ public:
                                          sizeof(label_value));
     LibKernel::Memory::InstallGpuResources(nullptr);
     Require("GpuCommandLane", "RELEASE_MEM label beside GPU-written bytes",
-            label_beside_stored,
-            "a label downloaded the GPU-written bytes beside it");
+            label_beside_stored && label_beside_gpu_still_dirty &&
+                label_beside_gpu_value == label_value,
+            "a label downloaded the GPU-written bytes beside it or left the "
+            "registered GPU buffer stale");
     Require("GpuCommandLane", "RELEASE_MEM label over GPU-written bytes",
             label_over_stored,
             "a label over GPU-written bytes left them to a later download");
@@ -5263,6 +5278,29 @@ public:
                   sizeof(read_second));
       const auto faults_after =
           Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      constexpr std::array<float, 4> texel3{8.0f, 9.0f, 10.0f, 11.0f};
+      constexpr auto written3 = std::bit_cast<std::array<uint32_t, 4>>(texel3);
+      bool writeback_flushed = false;
+      gpu.SendCommandSync([&] {
+        (void)write_linear(auto_linear_address, texel3);
+        writeback_flushed =
+            texture_cache.WriteBackImages() &&
+            !TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
+            texture_cache.WriteBackTick(auto_linear_address,
+                                        sizeof(written3)) != 0 &&
+            !texture_cache.HasReadTrackedImage(auto_linear_address,
+                                               sizeof(written3));
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+      });
+      const auto faults_before_third =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      std::array<uint32_t, 4> read_third{};
+      std::memcpy(read_third.data(),
+                  reinterpret_cast<const void *>(auto_linear_address),
+                  sizeof(read_third));
+      const auto faults_after_third =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
       Common::DebugCounters::SetEnabled(false);
 
       ImageId write_img{};
@@ -5305,6 +5343,11 @@ public:
                   read_second == written2 && faults_after == faults_before,
               "a CPU-read linear image did not promote to zero-fault async "
               "pre-readback");
+      Require("GpuCommandLane", "auto linear WriteBackImages flush",
+              writeback_flushed && read_third == written3 &&
+                  faults_after_third == faults_before_third,
+              "WriteBackImages did not flush a promoted cpu_read linear image "
+              "asynchronously");
       Require("GpuCommandLane", "auto linear adjacent and partial CPU write",
               preserved_after_adjacent == written1 && adjacent_not_promoted &&
                   partial_head == written1 && partial_tail == written2,
