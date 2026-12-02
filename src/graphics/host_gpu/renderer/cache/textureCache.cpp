@@ -24,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cinttypes>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -126,6 +127,73 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	       (binding != TextureCache::BindingType::Storage ||
 	        static_cast<bool>(cached.backing.usage & vk::ImageUsageFlagBits::eStorage)) &&
 	       requested.SubresourceOf(cached.info).mip >= 0;
+}
+
+[[nodiscard]] bool IsFloatColorFormat(vk::Format format) noexcept {
+	switch (format) {
+		case vk::Format::eB10G11R11UfloatPack32:
+		case vk::Format::eR16Sfloat:
+		case vk::Format::eR16G16Sfloat:
+		case vk::Format::eR16G16B16A16Sfloat:
+		case vk::Format::eR32Sfloat:
+		case vk::Format::eR32G32Sfloat:
+		case vk::Format::eR32G32B32A32Sfloat: return true;
+		default: return false;
+	}
+}
+
+[[nodiscard]] bool DecodeBitExactIntegerClear(const GraphicContext&        graphics,
+                                              const Image&                 image,
+                                              const ImageSubresourceRange& subresources,
+                                              uint32_t packed_clear, vk::Format& out_format,
+                                              vk::ClearColorValue& out_clear) {
+	if (subresources.level_count != 1 || image.info.IsVolume() ||
+	    !static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment)) {
+		return false;
+	}
+	vk::Format          alias_format = vk::Format::eUndefined;
+	vk::ClearColorValue clear {};
+	switch (image.info.bytes_per_block) {
+		case 1:
+			if (packed_clear != (packed_clear & 0xffu) * 0x01010101u) {
+				return false;
+			}
+			alias_format    = vk::Format::eR8Uint;
+			clear.uint32[0] = packed_clear & 0xffu;
+			break;
+		case 2:
+			if ((packed_clear & 0xffffu) != (packed_clear >> 16u)) {
+				return false;
+			}
+			alias_format    = vk::Format::eR16Uint;
+			clear.uint32[0] = packed_clear & 0xffffu;
+			break;
+		case 4:
+			alias_format    = vk::Format::eR32Uint;
+			clear.uint32[0] = packed_clear;
+			break;
+		case 8:
+			alias_format    = vk::Format::eR32G32Uint;
+			clear.uint32[0] = packed_clear;
+			clear.uint32[1] = packed_clear;
+			break;
+		case 16:
+			alias_format    = vk::Format::eR32G32B32A32Uint;
+			clear.uint32[0] = packed_clear;
+			clear.uint32[1] = packed_clear;
+			clear.uint32[2] = packed_clear;
+			clear.uint32[3] = packed_clear;
+			break;
+		default: return false;
+	}
+	if (!ImageViewOps::FormatsCompatible(image.backing.format, alias_format) ||
+	    !static_cast<bool>(graphics.GetFormatProperties(alias_format).optimalTilingFeatures &
+	                       vk::FormatFeatureFlagBits::eColorAttachment)) {
+		return false;
+	}
+	out_format = alias_format;
+	out_clear  = clear;
+	return true;
 }
 
 } // namespace
@@ -655,8 +723,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    cached.info.tile_mode != requested.tile_mode) {
 		return {};
 	}
-	const bool stencil_match = requested.HasStencil() == cached.info.HasStencil();
-	const bool bpp_match     = requested.bytes_per_block == cached.info.bytes_per_block;
+	const bool depth_aspect_match =
+	    DepthAspectTransferFormat(cached.info.pixel_format) ==
+	    DepthAspectTransferFormat(requested.pixel_format);
+	const bool stencil_compatible =
+	    requested.HasStencil()
+	        ? cached.info.HasStencil()
+	        : (cached.info.pixel_format != vk::Format::eS8Uint && depth_aspect_match);
+	const bool bpp_match = requested.bytes_per_block == cached.info.bytes_per_block;
 	// PPSA04264, PPSA04288
 	// A depth or storage view can cover a prefix of the same array. HTile describes the
 	// depth view separately from the texel layout preserved in either direction.
@@ -707,7 +781,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		case BindingType::RenderTarget: recreate |= cached.info.IsDepth(); break;
 		case BindingType::DepthTarget:
 			recreate |= !cached.info.IsDepth();
-			recreate |= cached.info.IsDepth() && !(stencil_match && bpp_match);
+			recreate |= cached.info.IsDepth() && !(stencil_compatible && bpp_match);
 			break;
 		case BindingType::VideoOut: recreate |= cached.info.IsDepth(); break;
 	}
@@ -1478,10 +1552,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		if (view_layer >= 0) {
 			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
 		}
-		if (desc.type == BindingType::DepthTarget && image.depth_id) {
-			// The combined attachment already owns this stencil plane.
-			desc.view_info.base_layer += image.stencil_subresources.base_layer;
-			result                = image.depth_id;
+		if (desc.type == BindingType::DepthTarget) {
+			if (image.depth_id) {
+				// The combined attachment already owns this stencil plane.
+				desc.view_info.base_layer += image.stencil_subresources.base_layer;
+				result = image.depth_id;
+			}
 			desc.view_info.format = m_slot_images[result].backing.format;
 		}
 		image.tick_accessed_last = m_gc_tick;
@@ -1609,10 +1685,19 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		                             static_cast<uint32_t>(offset / slice_size),
 		                             desc.info.resources.layers};
 	}
+	const bool preserve_stencil_compressed =
+	    !desc.info.HasStencil() && image.info.HasStencil() &&
+	    image.info.metadata.kind == ImageMetadataKind::Htile &&
+	    desc.info.metadata.kind == ImageMetadataKind::Htile &&
+	    image.info.metadata.range == desc.info.metadata.range &&
+	    image.info.metadata.stencil_compressed;
 	if (desc.info.pixel_format == image.info.pixel_format) {
 		image.info.stencil = desc.info.stencil;
 	}
 	image.info.metadata = desc.info.metadata;
+	if (preserve_stencil_compressed) {
+		image.info.metadata.stencil_compressed = true;
+	}
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {
@@ -1670,17 +1755,22 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	if (command.IsInvalid() || !GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid image clear\n");
 	}
-	std::scoped_lock      lock {m_lock};
-	ImageId               selected {};
-	ImageId               stencil_id {};
-	vk::ImageAspectFlags  aspect {};
-	ImageSubresourceRange subresources;
+	std::scoped_lock lock {m_lock};
+	struct ClearTarget {
+		ImageId               id {};
+		ImageId               stencil_id {};
+		vk::ImageAspectFlags  aspect {};
+		ImageSubresourceRange subresources {};
+		vk::Format            format = vk::Format::eUndefined;
+		vk::ClearValue        clear {};
+	};
+	std::vector<ClearTarget>        targets;
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
 	for (const auto id: image_ids) {
-		const auto&          owner = m_slot_images[id];
-		vk::ImageAspectFlags candidate {};
-		ImageId              candidate_id = id;
+		const auto&           owner = m_slot_images[id];
+		vk::ImageAspectFlags  candidate {};
+		ImageId               candidate_id = id;
 		ImageSubresourceRange candidate_subresources {
 		    0, owner.info.resources.levels, 0, owner.info.TransferLayers()};
 		if (owner.depth_id && owner.info.data.address == address &&
@@ -1699,39 +1789,62 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		if (!candidate) {
 			continue;
 		}
-		if (selected && (selected != candidate_id || subresources != candidate_subresources)) {
-			return false;
+		const ImageId candidate_stencil_id = owner.depth_id ? id : ImageId {};
+		auto existing = std::ranges::find_if(targets, [&](const ClearTarget& entry) {
+			return entry.id == candidate_id && entry.aspect == candidate &&
+			       entry.subresources == candidate_subresources;
+		});
+		if (existing != targets.end()) {
+			if (candidate_stencil_id) {
+				existing->stencil_id = candidate_stencil_id;
+			}
+			continue;
 		}
-		selected     = candidate_id;
-		stencil_id   = owner.depth_id ? id : ImageId {};
-		aspect       = candidate;
-		subresources = candidate_subresources;
+		targets.push_back({candidate_id, candidate_stencil_id, candidate, candidate_subresources});
 	}
-	if (!selected) {
+	if (targets.empty()) {
 		return false;
 	}
-	auto&          image = m_slot_images[selected];
-	vk::ClearValue clear {};
-	if (aspect == vk::ImageAspectFlagBits::eColor) {
-		if (!DecodeColorDwordFill(image.info.pixel_format, packed_clear, clear.color)) {
-			return false;
+	for (auto& target: targets) {
+		const auto& image = m_slot_images[target.id];
+		if (target.aspect == vk::ImageAspectFlagBits::eColor) {
+			const bool decoded =
+			    DecodeColorDwordFill(image.info.pixel_format, packed_clear, target.clear.color);
+			const bool finite_float =
+			    !IsFloatColorFormat(image.info.pixel_format) ||
+			    (std::isfinite(target.clear.color.float32[0]) &&
+			     std::isfinite(target.clear.color.float32[1]) &&
+			     std::isfinite(target.clear.color.float32[2]) &&
+			     std::isfinite(target.clear.color.float32[3]));
+			if (decoded && finite_float) {
+				target.format = image.backing.format;
+			} else if (!DecodeBitExactIntegerClear(m_graphics, image, target.subresources,
+			                                       packed_clear, target.format,
+			                                       target.clear.color)) {
+				return false;
+			}
+		} else {
+			uint8_t stencil_clear = 0;
+			if ((target.aspect == vk::ImageAspectFlagBits::eDepth &&
+			     !DecodePackedDepthClear(image.info.pixel_format, packed_clear,
+			                             target.clear.depthStencil.depth)) ||
+			    (target.aspect == vk::ImageAspectFlagBits::eStencil &&
+			     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
+				return false;
+			}
+			target.clear.depthStencil.stencil = stencil_clear;
+			target.format                     = image.backing.format;
 		}
-	} else {
-		uint8_t stencil_clear = 0;
-		if ((aspect == vk::ImageAspectFlagBits::eDepth &&
-		     !DecodePackedDepthClear(image.info.pixel_format, packed_clear, clear.depthStencil.depth)) ||
-		    (aspect == vk::ImageAspectFlagBits::eStencil &&
-		     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
-			return false;
-		}
-		clear.depthStencil.stencil = stencil_clear;
 	}
-	ClearImage(command, selected, image.backing.format,
-	           {aspect, subresources.base_level, subresources.level_count,
-	            subresources.base_layer, subresources.layer_count}, clear);
-	if (stencil_id) {
-		TrackImage(stencil_id);
-		CommitGpuWrite(stencil_id);
+	for (const auto& target: targets) {
+		ClearImage(command, target.id, target.format,
+		           {target.aspect, target.subresources.base_level, target.subresources.level_count,
+		            target.subresources.base_layer, target.subresources.layer_count},
+		           target.clear);
+		if (target.stencil_id) {
+			TrackImage(target.stencil_id);
+			CommitGpuWrite(target.stencil_id);
+		}
 	}
 	return true;
 }

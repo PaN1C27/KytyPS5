@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -345,7 +346,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	cache.MarkGpuWritten(write_id);
 	auto& source      = cache.GetImage(read_id);
 	auto& destination = cache.GetImage(write_id);
-	EXIT_IF(read_id == write_id || source.backing.format != destination.backing.format);
+	EXIT_IF(read_id == write_id);
 
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
@@ -357,22 +358,73 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	               range, command);
 	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
 	                    range, command);
-	std::array<vk::ImageCopy, 2> regions {};
-	uint32_t                   count = 0;
-	for (const auto aspect: {vk::ImageAspectFlagBits::eDepth, vk::ImageAspectFlagBits::eStencil}) {
-		if ((aspect == vk::ImageAspectFlagBits::eDepth && !depth_copy) ||
-		    (aspect == vk::ImageAspectFlagBits::eStencil && !stencil_copy)) {
-			continue;
+	if (source.backing.format == destination.backing.format) {
+		std::array<vk::ImageCopy, 2> regions {};
+		uint32_t                     count = 0;
+		for (const auto aspect:
+		     {vk::ImageAspectFlagBits::eDepth, vk::ImageAspectFlagBits::eStencil}) {
+			if ((aspect == vk::ImageAspectFlagBits::eDepth && !depth_copy) ||
+			    (aspect == vk::ImageAspectFlagBits::eStencil && !stencil_copy)) {
+				continue;
+			}
+			auto& region          = regions[count++];
+			region.srcSubresource = {aspect, range.base_level, range.base_layer,
+			                         range.layer_count};
+			region.dstSubresource = region.srcSubresource;
+			region.extent         = write_desc.info.extent;
 		}
-		auto& region = regions[count++];
-		region.srcSubresource = {aspect, range.base_level, range.base_layer,
-		                         range.layer_count};
-		region.dstSubresource = region.srcSubresource;
-		region.extent = write_desc.info.extent;
+		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+		                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal, count,
+		                  regions.data());
+	} else {
+		const auto transfer_format = DepthAspectTransferFormat(source.backing.format);
+		const auto transfer_bytes  = DepthStencilTransferBytes(source.backing.format);
+		EXIT_IF(!depth_copy || stencil_copy || source.backing.samples != 1 ||
+		        destination.backing.samples != 1 || transfer_format == vk::Format::eUndefined ||
+		        transfer_format != DepthAspectTransferFormat(destination.backing.format) ||
+		        transfer_bytes == 0);
+		auto&          copy_buffer = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+		const uint32_t width       = write_desc.info.extent.width;
+		const uint32_t height      = write_desc.info.extent.height;
+		const uint64_t row_size    = static_cast<uint64_t>(width) * transfer_bytes;
+		const uint32_t rows_per_copy =
+		    row_size == 0 ? 0u : static_cast<uint32_t>(std::min<uint64_t>(height, copy_buffer.Size() / row_size));
+		EXIT_IF(rows_per_copy == 0);
+		vk::BufferMemoryBarrier2 barrier {};
+		barrier.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+		barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = copy_buffer.Handle();
+		barrier.offset              = 0;
+		vk::DependencyInfo dependency {};
+		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
+		dependency.bufferMemoryBarrierCount = 1;
+		dependency.pBufferMemoryBarriers    = &barrier;
+		for (uint32_t layer = 0; layer < range.layer_count; ++layer) {
+			for (uint32_t y = 0; y < height; y += rows_per_copy) {
+				const uint32_t copy_height = std::min(rows_per_copy, height - y);
+				const uint64_t copy_size   = row_size * copy_height;
+				vk::BufferImageCopy copy {};
+				copy.imageSubresource = {vk::ImageAspectFlagBits::eDepth, range.base_level,
+				                         range.base_layer + layer, 1};
+				copy.imageOffset      = {0, static_cast<int32_t>(y), 0};
+				copy.imageExtent      = {width, copy_height, 1};
+				barrier.size          = copy_size;
+				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+				command.pipelineBarrier2(dependency);
+				command.copyImageToBuffer(source.backing.image,
+				                          vk::ImageLayout::eTransferSrcOptimal,
+				                          copy_buffer.Handle(), copy);
+				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+				command.pipelineBarrier2(dependency);
+				command.copyBufferToImage(copy_buffer.Handle(), destination.backing.image,
+				                          vk::ImageLayout::eTransferDstOptimal, copy);
+			}
+		}
 	}
-	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
-	                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
-	                  count, regions.data());
 	return true;
 }
 

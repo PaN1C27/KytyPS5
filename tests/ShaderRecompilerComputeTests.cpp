@@ -9835,6 +9835,174 @@ public:
         TextureCacheTestAccess::DeleteImage(texture_cache, bc_id);
       }
 
+      // A depth-only DepthTarget bind must retain a cached combined depth+stencil
+      // backing without destroying or re-uploading the stencil plane.
+      {
+        const uint64_t depth_addr = base + 0x1000000;
+        const uint64_t stencil_addr = base + 0x1020000;
+        constexpr uint64_t depth_size = 16 * 16 * sizeof(float);
+        constexpr uint64_t stencil_size = 16 * 16;
+        std::memset(memory + 0x1000000, 0, depth_size);
+        std::memset(memory + 0x1020000, 0x11, stencil_size);
+        auto combined = MakeLinearDesc(
+            depth_addr, depth_size, vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {16, 16, 1}, 1, 4, 1);
+        combined.type = BindingType::DepthTarget;
+        combined.info.stencil = {stencil_addr, stencil_size};
+        combined.view_info.aspect =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        const auto combined_id = texture_cache.FindImage(combined);
+        Require(name, "depth-stencil initial bind",
+                texture_cache.FindDepthTarget(combined_id, combined) != nullptr,
+                "failed to bind initial depth-stencil target");
+        vk::ClearValue clear_val{};
+        clear_val.depthStencil = {0.5f, 0x5au};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), combined_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1},
+            clear_val);
+
+        auto depth_only = MakeLinearDesc(
+            depth_addr, depth_size, vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {16, 16, 1}, 1, 4, 1);
+        depth_only.type = BindingType::DepthTarget;
+        depth_only.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        const auto depth_only_id = texture_cache.FindImage(depth_only);
+        Require(name, "depth-only reuses depth-stencil backing",
+                depth_only_id == combined_id &&
+                    depth_only.view_info.format == vk::Format::eD32SfloatS8Uint &&
+                    depth_only.view_info.aspect == vk::ImageAspectFlagBits::eDepth &&
+                    texture_cache.FindDepthTarget(depth_only_id, depth_only) != nullptr,
+                "depth-only binding recreated depth-stencil image or corrupted view format/aspect");
+
+        const auto rebound_combined = texture_cache.FindImage(combined);
+        Require(name, "combined depth-stencil retained after depth-only bind",
+                rebound_combined == combined_id &&
+                    texture_cache.FindDepthTarget(rebound_combined, combined) != nullptr,
+                "combined depth-stencil target was recreated after depth-only bind");
+
+        vk::BufferImageCopy probe{};
+        probe.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 1};
+        probe.imageExtent = {4, 1, 1};
+        auto readback = CreateHostBuffer(name, 4, vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<uint32_t>{0u});
+        texture_cache.GetImage(combined_id)
+            .Download({&probe, 1}, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        Require(name, "stencil contents preserved across depth-only bind",
+                ReadBuffer(name, readback, 1)[0] == 0x5a5a5a5au,
+                "stencil plane lost GPU contents across depth-only bind");
+        DestroyBuffer(&readback);
+        TextureCacheTestAccess::DeleteImage(texture_cache, combined_id);
+      }
+
+      // ClearImageFromBuffer must clear all exact-range overlapping images (using
+      // bit-exact integer alias clear for non-finite float patterns like 0xffffffff
+      // on B10G11R11UfloatPack32) while ignoring non-exact dynamic-resolution siblings,
+      // and must support SNorm clears including exact -32768 via integer alias.
+      {
+        const uint64_t multi_addr = base + 0x1100000;
+        std::memset(memory + 0x1100000, 0, 0x2d0000);
+        auto b10 = MakeLinearDesc(
+            multi_addr, 0, vk::Format::eB10G11R11UfloatPack32,
+            Prospero::BufferFormat::k10_11_11Float, Prospero::ImageType::kColor2D,
+            {960, 540, 1}, 1, 4, 1);
+        b10.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        b10.info.UpdateSize();
+        auto r8_exact = MakeLinearDesc(
+            multi_addr, 0, vk::Format::eR8Unorm, Prospero::BufferFormat::k8UNorm,
+            Prospero::ImageType::kColor2D, {1920, 1080, 1}, 1, 1, 1);
+        r8_exact.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        r8_exact.info.UpdateSize();
+        auto r8_larger = MakeLinearDesc(
+            multi_addr, 0, vk::Format::eR8Unorm, Prospero::BufferFormat::k8UNorm,
+            Prospero::ImageType::kColor2D, {2176, 1224, 1}, 1, 1, 1);
+        r8_larger.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        r8_larger.info.UpdateSize();
+        Require(name, "multi-match image footprints",
+                b10.info.data.size == 0x280000 && r8_exact.info.data.size == 0x280000 &&
+                    r8_larger.info.data.size > 0x280000,
+                "unexpected tiled footprints for multi-match clear test");
+        const auto b10_id = texture_cache.FindImage(b10);
+        (void)texture_cache.FindTexture(b10_id, b10);
+        const auto r8_exact_id = texture_cache.FindImage(r8_exact);
+        (void)texture_cache.FindTexture(r8_exact_id, r8_exact);
+        const auto r8_larger_id = texture_cache.FindImage(r8_larger);
+        (void)texture_cache.FindTexture(r8_larger_id, r8_larger);
+        Require(name, "multi-match exact clear succeeds",
+                b10_id != r8_exact_id &&
+                    texture_cache.ClearImageFromBuffer(scheduler.Current(), multi_addr,
+                                                       0x280000, 0xffffffffu),
+                "ClearImageFromBuffer failed on multi-match exact images");
+
+        vk::BufferImageCopy b10_probe{};
+        b10_probe.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        b10_probe.imageExtent = {1, 1, 1};
+        auto b10_rb = CreateHostBuffer(name, 4, vk::BufferUsageFlagBits::eTransferDst,
+                                       std::vector<uint32_t>{0u});
+        texture_cache.GetImage(b10_id).Download({&b10_probe, 1}, b10_rb.buffer, 0,
+                                                b10_rb.size);
+        vk::BufferImageCopy r8_probe{};
+        r8_probe.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        r8_probe.imageExtent = {4, 1, 1};
+        auto r8_rb = CreateHostBuffer(name, 4, vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<uint32_t>{0u});
+        texture_cache.GetImage(r8_exact_id).Download({&r8_probe, 1}, r8_rb.buffer, 0,
+                                                     r8_rb.size);
+        HostReadBarrier(b10_rb.buffer, b10_rb.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        HostReadBarrier(r8_rb.buffer, r8_rb.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        Require(name, "multi-match exact clear bits",
+                ReadBuffer(name, b10_rb, 1)[0] == 0xffffffffu &&
+                    ReadBuffer(name, r8_rb, 1)[0] == 0xffffffffu,
+                "multi-match exact clear did not write bit-exact 0xffffffff to both images");
+        DestroyBuffer(&b10_rb);
+        DestroyBuffer(&r8_rb);
+        TextureCacheTestAccess::DeleteImage(texture_cache, r8_larger_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, r8_exact_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, b10_id);
+
+        const uint64_t snorm_addr = base + 0x1400000;
+        std::memset(memory + 0x1400000, 0x33, 0x40000);
+        auto snorm_desc = MakeLinearDesc(
+            snorm_addr, 0, vk::Format::eR16G16Snorm, Prospero::BufferFormat::k16_16SNorm,
+            Prospero::ImageType::kColor2D, {256, 256, 1}, 1, 4, 1);
+        snorm_desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        snorm_desc.info.UpdateSize();
+        const auto snorm_id = texture_cache.FindImage(snorm_desc);
+        (void)texture_cache.FindTexture(snorm_id, snorm_desc);
+        for (const uint32_t word : {0x00000000u, 0x80008000u}) {
+          Require(name, "SNorm ClearImageFromBuffer",
+                  texture_cache.ClearImageFromBuffer(scheduler.Current(), snorm_addr,
+                                                     snorm_desc.info.data.size, word),
+                  "ClearImageFromBuffer rejected R16G16Snorm fill");
+          vk::BufferImageCopy probe{};
+          probe.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+          probe.imageExtent = {1, 1, 1};
+          auto rb = CreateHostBuffer(name, 4, vk::BufferUsageFlagBits::eTransferDst,
+                                     std::vector<uint32_t>{0xdeadbeefu});
+          texture_cache.GetImage(snorm_id).Download({&probe, 1}, rb.buffer, 0, rb.size);
+          HostReadBarrier(rb.buffer, rb.size, vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          Require(name, "SNorm clear raw bits",
+                  ReadBuffer(name, rb, 1)[0] == word,
+                  "R16G16Snorm clear did not produce exact raw bits");
+          DestroyBuffer(&rb);
+        }
+        TextureCacheTestAccess::DeleteImage(texture_cache, snorm_id);
+      }
+
       // A write through a separate buffer must not replace untouched image
       // texels with stale backing bytes. Exact-base writes still refresh it.
       constexpr uint64_t buffer_alias_offset = 0x1a00000;

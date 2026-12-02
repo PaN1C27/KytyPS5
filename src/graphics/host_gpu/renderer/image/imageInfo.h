@@ -422,12 +422,19 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 	vk::ClearColorValue next {};
 	const auto packed = static_cast<uint32_t>(clear_words);
 	const auto unorm8 = [](uint32_t value) { return static_cast<float>(value & 0xffu) / 255.0f; };
+	const auto snorm8 = [](uint32_t value) {
+		return std::max(static_cast<float>(static_cast<int8_t>(value & 0xffu)) / 127.0f, -1.0f);
+	};
 	const auto srgb8  = [](uint32_t value) {
 		const auto encoded = static_cast<float>(value & 0xffu) / 255.0f;
 		return encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
 	};
 	const auto unorm16 = [](uint64_t value) {
 		return static_cast<float>(value & 0xffffu) / 65535.0f;
+	};
+	const auto snorm16 = [](uint64_t value) {
+		return std::max(static_cast<float>(static_cast<int16_t>(value & 0xffffu)) / 32767.0f,
+		                -1.0f);
 	};
 	const auto float16 = [](uint32_t value) {
 		const auto sign = (value & 0x8000u) << 16u;
@@ -462,6 +469,14 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 			next.float32[1] = unorm16(packed >> 16u);
 			[[fallthrough]];
 		case vk::Format::eR16Unorm: next.float32[0] = unorm16(packed); break;
+		case vk::Format::eR16G16B16A16Snorm:
+			next.float32[2] = snorm16(clear_words >> 32u);
+			next.float32[3] = snorm16(clear_words >> 48u);
+			[[fallthrough]];
+		case vk::Format::eR16G16Snorm:
+			next.float32[1] = snorm16(packed >> 16u);
+			[[fallthrough]];
+		case vk::Format::eR16Snorm: next.float32[0] = snorm16(packed); break;
 		case vk::Format::eR16G16B16A16Uint:
 			for (uint32_t i = 0; i < 4; i++) {
 				next.uint32[i] = static_cast<uint16_t>(clear_words >> (16u * i));
@@ -488,6 +503,7 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 		// without these the clear was dropped and old contents piled up.
 		case vk::Format::eR8Uint: next.uint32[0] = packed & 0xffu; break;
 		case vk::Format::eR8Unorm: next.float32[0] = unorm8(packed); break;
+		case vk::Format::eR8Snorm: next.float32[0] = snorm8(packed); break;
 		case vk::Format::eR8G8Uint:
 			next.uint32[0] = packed & 0xffu;
 			next.uint32[1] = (packed >> 8u) & 0xffu;
@@ -495,6 +511,10 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 		case vk::Format::eR8G8Unorm:
 			next.float32[0] = unorm8(packed);
 			next.float32[1] = unorm8(packed >> 8u);
+			break;
+		case vk::Format::eR8G8Snorm:
+			next.float32[0] = snorm8(packed);
+			next.float32[1] = snorm8(packed >> 8u);
 			break;
 		case vk::Format::eR16Uint: next.uint32[0] = packed & 0xffffu; break;
 		case vk::Format::eR8G8B8A8Srgb:
@@ -514,6 +534,12 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 			next.float32[1] = unorm8(packed >> 8u);
 			next.float32[2] = unorm8(packed >> 16u);
 			next.float32[3] = unorm8(packed >> 24u);
+			break;
+		case vk::Format::eR8G8B8A8Snorm:
+			next.float32[0] = snorm8(packed);
+			next.float32[1] = snorm8(packed >> 8u);
+			next.float32[2] = snorm8(packed >> 16u);
+			next.float32[3] = snorm8(packed >> 24u);
 			break;
 		case vk::Format::eB8G8R8A8Unorm:
 			next.float32[0] = unorm8(packed >> 16u);
@@ -544,13 +570,27 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 [[nodiscard]] inline bool DecodeColorDwordFill(vk::Format format, uint32_t packed,
                                                vk::ClearColorValue& clear) {
 	if ((format == vk::Format::eR16Sfloat || format == vk::Format::eR16Unorm ||
-	     format == vk::Format::eR16Uint || format == vk::Format::eR8G8Unorm ||
+	     format == vk::Format::eR16Snorm || format == vk::Format::eR16Uint ||
+	     format == vk::Format::eR8G8Unorm || format == vk::Format::eR8G8Snorm ||
 	     format == vk::Format::eR8G8Uint) &&
 	    (packed & 0xffffu) != (packed >> 16u)) {
 		return false;
 	}
-	if ((format == vk::Format::eR8Unorm || format == vk::Format::eR8Uint) &&
+	if ((format == vk::Format::eR8Unorm || format == vk::Format::eR8Snorm ||
+	     format == vk::Format::eR8Uint) &&
 	    packed != (packed & 0xffu) * 0x01010101u) {
+		return false;
+	}
+	// Vulkan float clears clamp -1.0 to -127/-32767 and cannot produce raw -128/-32768 bits.
+	if ((format == vk::Format::eR8Snorm || format == vk::Format::eR8G8Snorm ||
+	     format == vk::Format::eR8G8B8A8Snorm) &&
+	    (((packed & 0xffu) == 0x80u) || (((packed >> 8u) & 0xffu) == 0x80u) ||
+	     (((packed >> 16u) & 0xffu) == 0x80u) || (((packed >> 24u) & 0xffu) == 0x80u))) {
+		return false;
+	}
+	if ((format == vk::Format::eR16Snorm || format == vk::Format::eR16G16Snorm ||
+	     format == vk::Format::eR16G16B16A16Snorm) &&
+	    ((packed & 0xffffu) == 0x8000u || (packed >> 16u) == 0x8000u)) {
 		return false;
 	}
 	if (format == vk::Format::eR16G16B16A16Sfloat) {

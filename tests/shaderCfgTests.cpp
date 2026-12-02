@@ -1452,6 +1452,33 @@ void TestRebasedTextureMipViews() {
   whole_tail.UpdateSize();
   Check(whole_tail.SubresourceOf(bc6_chain).mip == -1,
         "non-compact whole-tail raw block matched a single BC6H mip");
+
+  vk::ClearColorValue snorm_clear{};
+  Check(DecodeColorDwordFill(vk::Format::eR16G16Snorm, 0x00000000u, snorm_clear) &&
+            snorm_clear.float32[0] == 0.0f && snorm_clear.float32[1] == 0.0f,
+        "R16G16Snorm zero fill did not decode to (0, 0)");
+  Check(DecodeColorDwordFill(vk::Format::eR16G16Snorm, 0x7fff7fffu, snorm_clear) &&
+            snorm_clear.float32[0] == 1.0f && snorm_clear.float32[1] == 1.0f,
+        "R16G16Snorm max positive fill did not decode to (1, 1)");
+  Check(DecodeColorDwordFill(vk::Format::eR16G16Snorm, 0x80018001u, snorm_clear) &&
+            snorm_clear.float32[0] == -1.0f && snorm_clear.float32[1] == -1.0f,
+        "R16G16Snorm -32767 fill did not decode to (-1, -1)");
+  Check(!DecodeColorDwordFill(vk::Format::eR16G16Snorm, 0x80008000u, snorm_clear),
+        "R16G16Snorm -32768 fill was accepted by float clear decoder");
+  Check(DecodeColorDwordFill(vk::Format::eR8Snorm, 0x00000000u, snorm_clear) &&
+            snorm_clear.float32[0] == 0.0f,
+        "R8Snorm zero fill did not decode to 0");
+  Check(DecodeColorDwordFill(vk::Format::eR8Snorm, 0x7f7f7f7fu, snorm_clear) &&
+            snorm_clear.float32[0] == 1.0f,
+        "R8Snorm max positive fill did not decode to 1");
+  Check(!DecodeColorDwordFill(vk::Format::eR8Snorm, 0x80808080u, snorm_clear) &&
+            !DecodeColorDwordFill(vk::Format::eR8Snorm, 0x00010001u, snorm_clear),
+        "R8Snorm invalid or -128 fill was accepted");
+  Check(DecodeColorDwordFill(vk::Format::eR8G8B8A8Snorm, 0x7f81007fu, snorm_clear) &&
+            snorm_clear.float32[0] == 1.0f && snorm_clear.float32[1] == 0.0f &&
+            snorm_clear.float32[2] == -1.0f && snorm_clear.float32[3] == 1.0f &&
+            !DecodeColorDwordFill(vk::Format::eR8G8B8A8Snorm, 0x00800000u, snorm_clear),
+        "R8G8B8A8Snorm fill decode mismatch");
 }
 
 void TestShaderFeatureCollection() {
