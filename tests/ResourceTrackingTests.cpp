@@ -9880,6 +9880,52 @@ void TestDmaAddressMaterialization() {
   ApplyResourceSpecialization(fixture.program, specialization);
 }
 
+void TestGlobalAddressDoesNotHoistBufferRead() {
+  Fixture fixture;
+  const auto base_buf = fixture.Buffer(
+      {fixture.UserData(0), fixture.UserData(1), fixture.UserData(2),
+       fixture.UserData(3)},
+      4);
+  const auto offset_buf = fixture.Buffer(
+      {fixture.UserData(4), fixture.UserData(5), fixture.UserData(6),
+       fixture.UserData(7)},
+      8);
+  std::array<Value, 2> ptr_words;
+  for (uint32_t word = 0; word < ptr_words.size(); ++word) {
+    MemoryInfo scalar;
+    scalar.kind = ResourceKind::ScalarBuffer;
+    scalar.offset = word * 4u;
+    ptr_words[word] = fixture.Emit(ValueOpcode::ReadConstBuffer,
+                                   {base_buf, Value(0u)},
+                                   fixture.AddMemory(scalar, 12 + word * 4u));
+  }
+  MemoryInfo offset_scalar;
+  offset_scalar.kind = ResourceKind::ScalarBuffer;
+  offset_scalar.offset = 0u;
+  const auto offset = fixture.Emit(ValueOpcode::ReadConstBuffer,
+                                   {offset_buf, Value(0u)},
+                                   fixture.AddMemory(offset_scalar, 20));
+  const auto shifted_lo = fixture.Emit(ValueOpcode::IAdd32, {ptr_words[0], offset});
+  MemoryInfo global;
+  global.kind = ResourceKind::Global;
+  fixture.Emit(ValueOpcode::LoadAddressU32,
+               {fixture.Address(shifted_lo, ptr_words[1], 24), Value(0u),
+                Value(0u), Value(true)},
+               fixture.AddMemory(global, 24));
+  fixture.PlanAndTrack();
+  auto resource_plan = ExtractResourcePlan(fixture.program);
+  ShaderComputeInputInfo compute{};
+  CollectShaderInfo(fixture.program, {.compute = &compute});
+  Check(resource_plan.srt_reads.size() == 2u,
+        "global BDA address should hoist only direct base words, not offset buffer reads");
+  Check(fixture.program.info.address_bases.size() == 1u,
+        "direct base buffer read feeding global BDA address was not recorded for CacheDmaBases");
+  Check(fixture.program.info.buffers.size() == 1u,
+        "non-base offset buffer feeding global BDA address was not kept on GPU");
+  Check(fixture.program.info.uses_dma,
+        "global BDA load did not enable DMA");
+}
+
 void TestDynamicFlatAddressesUseDma() {
   Fixture fixture;
   const auto low_root = fixture.UserData(0);
@@ -10935,6 +10981,8 @@ int main() {
     Run("inductive selector ignores unrelated loop EXEC masks",
         TestInductiveSelectorIgnoresUnrelatedLoopExecMasks);
     Run("DMA address materialization", TestDmaAddressMaterialization);
+    Run("global address keeps buffer read on GPU",
+        TestGlobalAddressDoesNotHoistBufferRead);
     Run("dynamic FLAT address", TestDynamicFlatAddressesUseDma);
     Run("buffer swizzle specialization", TestBufferSwizzleSpecialization);
     Run("conditional buffer materialization", TestConditionalBufferMaterialization);

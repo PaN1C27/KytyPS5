@@ -1480,6 +1480,34 @@ private:
 				if ((op == ValueOpcode::LoadAddressU32 && memory.kind == ResourceKind::ScalarBuffer) ||
 				    (op == ValueOpcode::ReadConstBuffer && memory.kind == ResourceKind::ScalarAddress))
 					Fail(flags.pc, "scalar read has incompatible scalar memory metadata");
+				if (AddressOpcodeInfoOf(op).access != AddressAccess::None &&
+				    memory.kind != ResourceKind::ScalarAddress) {
+					// Address-based BDA operations compute their 64-bit pointer on the GPU and have no
+					// host descriptor. Only hoist direct base-pointer scalar reads used by
+					// AddressBaseRead / CacheDmaBases, keeping offset/counter buffer reads on the GPU.
+					const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+					if (handle != nullptr && handle->GetOpcode() == ValueOpcode::GetAddressResource &&
+					    handle->NumArgs() == 2u) {
+						const auto active      = inst.Arg(inst.NumArgs() - 1);
+						const auto direct_base = [&](Value word) -> Inst* {
+							auto* cur = ActiveValue(word, active).TryInstruction();
+							if (cur != nullptr && cur->GetOpcode() == ValueOpcode::IAdd32) {
+								cur = cur->Arg(0).Resolve().TryInstruction();
+							}
+							return cur != nullptr && (cur->GetOpcode() == ValueOpcode::ReadConstBuffer ||
+							                          cur->GetOpcode() == ValueOpcode::LoadAddressU32)
+							           ? cur
+							           : nullptr;
+						};
+						auto* low  = direct_base(handle->Arg(0));
+						auto* high = direct_base(handle->Arg(1));
+						if (low != nullptr && high != nullptr && low->GetOpcode() == high->GetOpcode()) {
+							CollectScalarRead(Value(low), flags.pc);
+							CollectScalarRead(Value(high), flags.pc);
+						}
+					}
+					continue;
+				}
 				for (uint32_t arg = 0; arg < (image.needs_sampler ? 2u : 1u); ++arg) {
 					const auto* handle = inst.Arg(arg).Resolve().TryInstruction();
 					if (handle == nullptr) continue;
