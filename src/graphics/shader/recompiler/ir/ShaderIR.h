@@ -784,7 +784,8 @@ struct UniformFillPlan {
 struct ResourcePlan {
 	struct SelectorKeys {
 		std::vector<uint32_t> values;
-		bool                  resolved = false;
+		bool                  resolved      = false;
+		bool                  bounded_table = false;
 	};
 
 	ResourcePlan();

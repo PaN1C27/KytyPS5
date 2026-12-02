@@ -94,6 +94,12 @@ bool UnpackReadNode(const Inst& node_inst, const Inst*& read_inst, uint32_t& com
 	return true;
 }
 
+bool IsDirectReadInst(const Inst& inst) {
+	const Inst* read_inst = nullptr;
+	uint32_t    component = 0u;
+	return UnpackReadNode(inst, read_inst, component);
+}
+
 bool IsRawRead(const ResourcePlan& values, const Inst& inst) {
 	const auto op     = inst.GetOpcode();
 	const auto dwords = VectorBufferReadDwords(op);
@@ -915,6 +921,7 @@ private:
 		uint32_t             slot = 0, state = 0;
 		Xbyak::Label         label;
 		bool                 pending = true, referenced = false, masked = false, called = false;
+		bool                 depends_on_phi = false;
 	};
 	// An out-of-line thunk call for a walk body reference to a value the body referenced before.
 	struct Stub {
@@ -2056,7 +2063,16 @@ void WalkerCompiler::EmitRead(const Node& node) {
 void WalkerCompiler::EmitStrict(const Node& node) {
 	auto&       c    = m_code;
 	const auto& inst = *node.inst;
-	for (const auto& arg: node.args) Branch(arg, m_ret);
+	const auto  check_first = [&](const Operand& arg) {
+		return arg.kind != Kind::Node ||
+		       (!IsDirectReadInst(*m_nodes[arg.value].inst) && !m_nodes[arg.value].depends_on_phi);
+	};
+	for (const auto& arg: node.args) {
+		if (check_first(arg)) Branch(arg, m_ret);
+	}
+	for (const auto& arg: node.args) {
+		if (!check_first(arg)) Branch(arg, m_ret);
+	}
 	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
 	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
 	// Field ops require offset + width <= 32. Leaves (1 << width) - 1 in r11, the offset in
@@ -2298,6 +2314,28 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		if (m_nodes[index].inst->GetOpcode() == ValueOpcode::Phi &&
+		    m_nodes[index].result == Operand {Kind::Node, index}) {
+			m_nodes[index].depends_on_phi = true;
+		}
+	}
+	bool phi_changed = !m_plan.control_phi_predecessors.empty();
+	while (phi_changed) {
+		phi_changed = false;
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			auto& node = m_nodes[index];
+			if (node.depends_on_phi) continue;
+			const auto uses_phi = [&](const Operand& op) {
+				return op.kind == Kind::Node && m_nodes[op.value].depends_on_phi;
+			};
+			if ((node.result != Operand {Kind::Node, index} && uses_phi(node.result)) ||
+			    std::ranges::any_of(node.args, uses_phi)) {
+				node.depends_on_phi = true;
+				phi_changed         = true;
+			}
+		}
+	}
 	Layout();
 
 	Xbyak::Label pass, fail, reset;

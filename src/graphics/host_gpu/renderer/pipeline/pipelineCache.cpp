@@ -712,7 +712,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		const bool hit_gpu_dirty =
 		    read_context.hit_gpu_dirty ||
 		    ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount() != srt_gpu_dirty_before;
-		if (options.stage == ShaderType::Compute && hit_gpu_dirty &&
+		if (hit_gpu_dirty &&
 		    cached.resource_plan.has_payload_scalar_reads &&
 		    !cached.resource_plan.keep_payload_scalar_reads_on_gpu &&
 		    (module == nullptr ||

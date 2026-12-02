@@ -410,9 +410,59 @@ bool CanReadCleanFullSelector(const ResourcePlan& program,
 	return true;
 }
 
+bool CanEnumerateCleanBoundedTable(const ResourcePlan& program,
+                                   const DescriptorSource::IndirectDescriptor& indirect,
+                                   const SrtRuntime& runtime, uint64_t& out_entries) {
+	constexpr uint64_t MaxSpeculativeBoundedTableEntries = 4096u;
+	constexpr uint64_t MaxSpeculativeBoundedTableBytes   = 2u * 1024u * 1024u;
+	if (!indirect.sources.empty() || indirect.pointer_table.has_value() || !indirect.selector ||
+	    indirect.workgroup_axis == UINT32_MAX || indirect.table_offset != 0u ||
+	    indirect.table_stride < 16u || (indirect.table_stride & 3u) != 0u) {
+		return false;
+	}
+	const auto& sel = *indirect.selector;
+	if (sel.rows || sel.bitset || !sel.byte_ranges.empty() || sel.ranks) {
+		return false;
+	}
+	DescriptorValue      table_value;
+	ShaderBufferResource table;
+	if (!WalkedDescriptor(program, indirect.table_source, table_value) ||
+	    table_value.dword_count != 4u || !DecodeBufferDescriptor(table_value, table) ||
+	    table.Type() != 0u || table.SwizzleEnabled() || table.AddTid() ||
+	    table.Format() == Prospero::BufferFormat::kInvalid) {
+		return false;
+	}
+	const uint64_t table_base = table.Base48();
+	const uint64_t table_size = table.GetSize();
+	const uint64_t imm        = indirect.table_immediate & ~uint64_t {3};
+	if (table_base == 0u || (table_base & 3u) != 0u || table_size < imm + 4u ||
+	    table_size > MaxSpeculativeBoundedTableBytes) {
+		return false;
+	}
+	// Compute table-wide entry count (offset 0) so siblings sharing selector_keys with
+	// different table_immediate offsets (e.g. +48 and +64) get a consistent key domain.
+	uint64_t entries = (table_size - 4u) / indirect.table_stride + 1u;
+	const uint64_t sel_cap =
+	    uint64_t {std::min({sel.bit_mask, sel.zero_above, sel.maximum})} + 1u;
+	entries = std::min(entries, sel_cap);
+	if (entries == 0u || entries > MaxSpeculativeBoundedTableEntries) {
+		return false;
+	}
+	if ((entries - 1u) * indirect.table_stride + imm > UINT32_MAX) {
+		return false;
+	}
+	if (runtime.has_gpu_dirty_memory != nullptr &&
+	    runtime.has_gpu_dirty_memory(runtime.userdata, table_base, table_size)) {
+		return false;
+	}
+	out_entries = entries;
+	return true;
+}
+
 bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                          const DescriptorValue& material_value, const SrtRuntime& runtime,
-                         std::vector<uint32_t>& keys, bool speculative_indirect_args = false) {
+                         std::vector<uint32_t>& keys, bool speculative_indirect_args = false,
+                         bool* used_bounded_table = nullptr) {
 	const auto* selector = &*indirect.selector;
 	keys.clear();
 	const auto read_selector = [&](uint64_t base, uint64_t size, uint64_t offset,
@@ -470,17 +520,26 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		uint32_t first     = 0;
 		uint64_t step      = 0;
 		uint64_t in_bounds = 0;
-		if (!CanReadCleanFullSelector(program, indirect, runtime, first, step, in_bounds)) {
-			return false;
+		if (CanReadCleanFullSelector(program, indirect, runtime, first, step, in_bounds)) {
+			ShaderBufferResource material;
+			if (!DecodeBufferDescriptor(material_value, material)) return false;
+			const uint64_t start = uint64_t {first} * step + selector->offset;
+			if (in_bounds > 0u &&
+			    !read_keys(material.Base48(), material.GetSize(), start, step, in_bounds)) {
+				return false;
+			}
+			keys.push_back(0u); // Out-of-bounds scalar reads return zero.
+		} else {
+			uint64_t entries = 0;
+			if (!CanEnumerateCleanBoundedTable(program, indirect, runtime, entries)) {
+				return false;
+			}
+			keys.resize(entries);
+			std::iota(keys.begin(), keys.end(), 0u);
+			if (selector->excluded) std::erase(keys, *selector->excluded);
+			if (used_bounded_table != nullptr) *used_bounded_table = true;
+			return true;
 		}
-		ShaderBufferResource material;
-		if (!DecodeBufferDescriptor(material_value, material)) return false;
-		const uint64_t start = uint64_t {first} * step + selector->offset;
-		if (in_bounds > 0u &&
-		    !read_keys(material.Base48(), material.GetSize(), start, step, in_bounds)) {
-			return false;
-		}
-		keys.push_back(0u); // Out-of-bounds scalar reads return zero.
 	} else if (selector->rows) {
 		const auto& rows = *selector->rows;
 		DescriptorValue count_value;
@@ -990,7 +1049,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
 			if (!selector_keys->resolved) {
 				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys,
-				                         speculative_indirect_args))
+				                         speculative_indirect_args, &selector_keys->bounded_table))
 					return false;
 				selector_keys->resolved = true;
 			}
@@ -1014,6 +1073,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto selected_keys = absolute_offsets ? std::span<const uint32_t>(byte_offsets)
 	                                           : std::span<const uint32_t>(keys);
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
+	const bool null_root = !byte_keys && selector_keys != nullptr && selector_keys->bounded_table;
+	if (null_root) {
+		descriptors[resource_index] = {.dword_count = dword_count};
+	}
 	snapshot.flattened_srt.resize(mapping_offset + 1u + key_count * 2u);
 	snapshot.flattened_srt[mapping_offset] = static_cast<uint32_t>(key_count);
 	for (uint32_t entry = 0; entry < key_count; ++entry) {
@@ -1036,7 +1099,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if (!normalize(candidate))
 			return normalization_failed(table_offset, key, indirect.table_stride, "key");
 		uint32_t ordinal = 0;
-		if (entry == 0 && !byte_keys) {
+		if (entry == 0 && !byte_keys && !null_root) {
 			descriptors[resource_index] = candidate;
 		} else {
 			ordinal = intern_candidate(candidate);
@@ -1916,7 +1979,10 @@ namespace {
 bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& runtime,
                               ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                               bool* deferred_control_read, bool* deferred_indirect_args = nullptr) {
-	for (auto& keys: program.selector_keys) keys.resolved = false;
+	for (auto& keys: program.selector_keys) {
+		keys.resolved      = false;
+		keys.bounded_table = false;
+	}
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
@@ -1941,11 +2007,13 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 			const auto& indirect = *program.descriptor_sources[source].indirect_descriptor;
 			if (IsEmptyIndirectTable(program, indirect)) continue;
 			if (deferred_indirect_args != nullptr) {
-				uint32_t first     = 0;
-				uint64_t step      = 0;
-				uint64_t in_bounds = 0;
+				uint32_t first         = 0;
+				uint64_t step          = 0;
+				uint64_t in_bounds     = 0;
+				uint64_t table_entries = 0;
 				if (SmallBoundedSelectorMax(indirect).has_value() ||
-				    CanReadCleanFullSelector(program, indirect, observed, first, step, in_bounds)) {
+				    CanReadCleanFullSelector(program, indirect, observed, first, step, in_bounds) ||
+				    CanEnumerateCleanBoundedTable(program, indirect, observed, table_entries)) {
 					*deferred_indirect_args = true;
 					continue;
 				}

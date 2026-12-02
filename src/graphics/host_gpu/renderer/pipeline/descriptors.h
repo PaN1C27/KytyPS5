@@ -16,6 +16,7 @@
 
 namespace Libs::Graphics {
 
+class RenderContext;
 struct ShaderStageRuntime;
 
 struct TextureBinding {
@@ -73,6 +74,7 @@ template <typename T>
                                                    bool r128 = false);
 void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
                             const ShaderTextureResource& descriptor, uint64_t size);
+void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage);
 
 } // namespace Libs::Graphics
 

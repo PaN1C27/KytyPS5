@@ -2134,6 +2134,7 @@ void TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer() {
     uint32_t indirect_args_reads = 0;
     uint32_t selector_reads = 0;
     bool selector_dirty = false;
+    bool table_dirty = false;
   } state;
 
   const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
@@ -2173,6 +2174,7 @@ void TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer() {
     const auto &s = *static_cast<const State *>(ud);
     if (address < 0x900cu && address + size > 0x9000u) return true;
     if (s.selector_dirty && address < 0x4018u && address + size > 0x4000u) return true;
+    if (s.table_dirty && address < 0x6000u + 2u * 196u && address + size > 0x6000u) return true;
     return false;
   };
 
@@ -2194,14 +2196,313 @@ void TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer() {
             snapshot.buffers.size() == 2u && specialization.buffers[0].indirect_root == 0u,
         "clean selector buffer should avoid reading GPU-dirty indirect_args_address");
 
-  // When selector buffer is GPU-dirty, speculative path must not read it and must fall back.
+  // When selector is GPU-dirty but the bounded destination table is clean, enumerate the clean
+  // bounded table without reading either indirect_args_address or the GPU-dirty selector.
   state.indirect_args_reads = 0u;
   state.selector_reads = 0u;
   state.selector_dirty = true;
+  state.table_dirty = false;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 0u && state.selector_reads == 0u &&
+            snapshot.buffers.size() == 3u && specialization.buffers[0].indirect_root == 0u &&
+            snapshot.buffers[0].dwords == std::array<uint32_t, 8>{} &&
+            snapshot.buffers[1].dwords[0] == 0x20000u && snapshot.buffers[2].dwords[0] == 0x21000u,
+        "GPU-dirty selector with clean bounded table should enumerate table with null root");
+  const auto map_off = specialization.buffers[0].indirect_mapping_offset;
+  Check(map_off + 5u <= snapshot.flattened_srt.size() && snapshot.flattened_srt[map_off] == 2u &&
+            snapshot.flattened_srt[map_off + 1u] == 0u &&
+            snapshot.flattened_srt[map_off + 2u] == 1u &&
+            snapshot.flattened_srt[map_off + 3u] == 1u &&
+            snapshot.flattened_srt[map_off + 4u] == 2u,
+        "clean bounded table enumeration produced wrong key-to-ordinal mapping");
+
+  // When both selector and destination table are GPU-dirty, fall back to exact indirect_args read.
+  state.indirect_args_reads = 0u;
+  state.selector_reads = 0u;
+  state.selector_dirty = true;
+  state.table_dirty = true;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
             state.indirect_args_reads == 1u && state.selector_reads == 1u &&
             snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[0] == 0x20000u,
-        "GPU-dirty selector buffer should fall back to exact indirect_args_address read");
+        "GPU-dirty selector and table should fall back to exact indirect_args_address read");
+}
+
+void TestIndirectWorkgroupCountCleanBoundedTableSingleEntryKeepsNullRoot() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  DescriptorSource sel_src;
+  sel_src.dword_count = 4u;
+  sel_src.dwords = {Value(0x4000u), Value(12u << 16u), Value(4u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(sel_src);
+
+  // Single 196-byte record in DS[1] at 0x6000.
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 4u;
+  tbl_src.dwords = {Value(0x6000u), Value(196u << 16u), Value(1u),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  DescriptorSource ind_src;
+  ind_src.dword_count = 4u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 1u;
+  ind.table_stride = 196u;
+  ind.table_immediate = 64u;
+  ind.indexed = true;
+  ind.workgroup_axis = 0u;
+  ind.selector_first = Value(0u);
+  ind.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+      .source = 0u, .stride = 12u, .offset = 0u});
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.buffers.push_back(
+      {.source = 2u, .max_byte_extent = 4u, .read = true, .written = false});
+
+  auto plan = Extract(program);
+  struct State {
+    uint32_t indirect_args_reads = 0;
+    uint32_t selector_reads = 0;
+  } state;
+
+  const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    if (address == 0x9000u) {
+      ++s.indirect_args_reads;
+      return false;
+    }
+    if (address >= 0x4000u && address < 0x4030u) {
+      ++s.selector_reads;
+      return false;
+    }
+    if (address == 0x6040u && words.size() == 4u) {
+      words[0] = 0x25000u;
+      words[1] = 4u << 16u;
+      words[2] = 8u;
+      words[3] = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+      return true;
+    }
+    return false;
+  };
+  const auto dirty_checker = +[](void *, uint64_t address, uint64_t size) -> bool {
+    if (address < 0x900cu && address + size > 0x9000u) return true;
+    if (address < 0x4030u && address + size > 0x4000u) return true;
+    return false;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+      .has_gpu_dirty_memory = dirty_checker,
+      .indirect_args_address = 0x9000u,
+      .validate_speculative =
+          +[](void *, const ResourcePlan &, const ResourceSnapshot &,
+              const ResourceSpecialization &) { return true; },
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            state.indirect_args_reads == 0u && state.selector_reads == 0u &&
+            snapshot.buffers.size() == 2u &&
+            snapshot.buffers[0].dwords == std::array<uint32_t, 8>{} &&
+            snapshot.buffers[1].dwords[0] == 0x25000u &&
+            specialization.buffers[0].indirect_root == 0u,
+        "single-entry clean bounded table must keep null root so OOB keys miss to null");
+  const auto map_off = specialization.buffers[0].indirect_mapping_offset;
+  Check(map_off + 3u <= snapshot.flattened_srt.size() && snapshot.flattened_srt[map_off] == 1u &&
+            snapshot.flattened_srt[map_off + 1u] == 0u &&
+            snapshot.flattened_srt[map_off + 2u] == 1u,
+        "single-entry clean bounded table mapping mismatch");
+}
+
+void TestStrictOpChecksNonReadOperandBeforeMemoryRead() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+
+  // Sub-case 1: cond1 = !ULessThanEqual32(clean_read, UndefU32), sel = SelectU32(cond1, UndefU32, 0),
+  // cond2 = LogicalAnd(cond1, UGreaterThan32(dirty_read, sel)). When clean_read != 0, cond1 is
+  // unknown, so sel is unknown and UGreaterThan32 must short-circuit without touching dirty_read.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 2;
+    for (uint32_t i = 0; i < 4; ++i) AddValueBlock(program);
+    auto &entry = *program.blocks[0];
+    auto &check = *program.blocks[1];
+    auto &use = *program.blocks[2];
+    auto &exit = *program.blocks[3];
+    const auto emit = [](Block &blk, ValueOpcode op, std::initializer_list<Value> args) {
+      return Value(&blk.AppendNewInst(op, args));
+    };
+    const auto branch = [](Block &blk, Block &t, Value cond = {}, Block *f = nullptr) {
+      blk.terminator.kind = f ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
+      blk.terminator.true_block = &t;
+      blk.terminator.false_block = f;
+      blk.condition = cond;
+      blk.AddBranch(&t);
+      if (f) blk.AddBranch(f);
+    };
+
+    const auto lane = emit(entry, ValueOpcode::GetBuiltin,
+                           {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+    const auto base = emit(entry, ValueOpcode::GetAddressResource,
+                           {emit(entry, ValueOpcode::GetUserData, {Value(ScalarReg(0))}),
+                            emit(entry, ValueOpcode::GetUserData, {Value(ScalarReg(1))})});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::ScalarAddress, .offset = 0u, .planning_only = true});
+    const auto clean_read =
+        emit(entry, ValueOpcode::LoadAddressU32, {base, Value(0u), Value(0u), Value(true)});
+    clean_read.Instruction()->SetFlags(MemoryFlags{.index = 0});
+    const auto cond1 =
+        emit(entry, ValueOpcode::LogicalNot, {emit(entry, ValueOpcode::ULessThanEqual32, {clean_read, lane})});
+    branch(entry, check, cond1, &exit);
+
+    program.memory_info.push_back(
+        {.kind = ResourceKind::ScalarAddress, .offset = 64u, .planning_only = true});
+    const auto dirty_read =
+        emit(check, ValueOpcode::LoadAddressU32, {base, Value(0u), Value(0u), Value(true)});
+    dirty_read.Instruction()->SetFlags(MemoryFlags{.index = 1});
+    const auto sel = emit(check, ValueOpcode::SelectU32, {cond1, lane, Value(0u)});
+    const auto cmp = emit(check, ValueOpcode::UGreaterThan32, {dirty_read, sel});
+    const auto cond2 = emit(check, ValueOpcode::LogicalAnd, {cond1, cmp});
+    branch(check, use, cond2, &exit);
+    branch(use, exit);
+    exit.terminator.kind = TerminatorKind::Return;
+
+    DescriptorSource source;
+    source.dwords = {Value(0x8000u), Value(1u << 16u), Value(16u), Value(3u << 28u)};
+    source.dword_count = 4;
+    program.descriptor_sources.push_back(source);
+    program.info.buffers.push_back({.source = 0, .read = true});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+    const auto buf = emit(use, ValueOpcode::GetBufferResource,
+                          {source.dwords[0], source.dwords[1], source.dwords[2], source.dwords[3]});
+    use.AppendNewInst(ValueOpcode::LoadBufferU32, {buf, Value(0u), Value(0u), Value(0u), Value(true)})
+        .SetFlags(MemoryFlags{.index = 2});
+
+    auto plan = Extract(program);
+    struct Reads {
+      uint32_t clean_val = 4u;
+      uint32_t dirty_calls = 0u;
+    } reads;
+    FakeGuestMemory fake(
+        +[](void *data, uint64_t address, std::span<uint32_t> words) {
+          auto &r = *static_cast<Reads *>(data);
+          if (address == 0x1000u && words.size() == 1u) {
+            words[0] = r.clean_val;
+            return true;
+          }
+          if (address == 0x1040u && words.size() == 1u) {
+            ++r.dirty_calls;
+            words[0] = 7u;
+            return true;
+          }
+          return false;
+        },
+        &reads);
+    const std::array<uint32_t, 2> user_data{0x1000u, 0u};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+
+    reads = {.clean_val = 4u, .dirty_calls = 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              reads.dirty_calls == 0u && snapshot.buffers[0].dwords[0] == 0x8000u &&
+              snapshot.specialization_reads ==
+                  std::vector<std::pair<uint64_t, uint64_t>>{{0x1000u, 4u}},
+          "strict op should check unknown non-read sibling before executing memory read");
+
+    reads = {.clean_val = 0u, .dirty_calls = 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              reads.dirty_calls == 0u && snapshot.buffers[0].dwords[0] == 0u,
+          "false condition should short-circuit before memory read and zero inactive descriptor");
+  }
+
+  // Sub-case 2: when the sibling operand IS known (constant 5), the memory read IS executed
+  // and UGreaterThan32 accurately controls reachability.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 2;
+    for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
+    auto &entry = *program.blocks[0];
+    auto &use = *program.blocks[1];
+    auto &exit = *program.blocks[2];
+    const auto emit = [](Block &blk, ValueOpcode op, std::initializer_list<Value> args) {
+      return Value(&blk.AppendNewInst(op, args));
+    };
+    const auto base = emit(entry, ValueOpcode::GetAddressResource,
+                           {emit(entry, ValueOpcode::GetUserData, {Value(ScalarReg(0))}),
+                            emit(entry, ValueOpcode::GetUserData, {Value(ScalarReg(1))})});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::ScalarAddress, .offset = 64u, .planning_only = true});
+    const auto val_read =
+        emit(entry, ValueOpcode::LoadAddressU32, {base, Value(0u), Value(0u), Value(true)});
+    val_read.Instruction()->SetFlags(MemoryFlags{.index = 0});
+    entry.condition = emit(entry, ValueOpcode::UGreaterThan32, {val_read, Value(5u)});
+    entry.terminator = {.kind = TerminatorKind::ConditionalBranch,
+                        .true_block = &use,
+                        .false_block = &exit};
+    entry.AddBranch(&use);
+    entry.AddBranch(&exit);
+    use.terminator = {.kind = TerminatorKind::Branch, .true_block = &exit};
+    use.AddBranch(&exit);
+    exit.terminator.kind = TerminatorKind::Return;
+
+    DescriptorSource source;
+    source.dwords = {Value(0x8000u), Value(1u << 16u), Value(16u), Value(3u << 28u)};
+    source.dword_count = 4;
+    program.descriptor_sources.push_back(source);
+    program.info.buffers.push_back({.source = 0, .read = true});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+    const auto buf = emit(use, ValueOpcode::GetBufferResource,
+                          {source.dwords[0], source.dwords[1], source.dwords[2], source.dwords[3]});
+    use.AppendNewInst(ValueOpcode::LoadBufferU32, {buf, Value(0u), Value(0u), Value(0u), Value(true)})
+        .SetFlags(MemoryFlags{.index = 1});
+
+    auto plan = Extract(program);
+    struct Reads {
+      uint32_t val = 0u;
+      uint32_t calls = 0u;
+    } reads;
+    FakeGuestMemory fake(
+        +[](void *data, uint64_t address, std::span<uint32_t> words) {
+          auto &r = *static_cast<Reads *>(data);
+          if (address == 0x1040u && words.size() == 1u) {
+            ++r.calls;
+            words[0] = r.val;
+            return true;
+          }
+          return false;
+        },
+        &reads);
+    const std::array<uint32_t, 2> user_data{0x1000u, 0u};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+
+    reads = {.val = 3u, .calls = 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              reads.calls == 1u && snapshot.buffers[0].dwords[0] == 0u,
+          "strict op with known sibling should read memory and evaluate 3 > 5 as false");
+
+    reads = {.val = 9u, .calls = 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              reads.calls == 1u && snapshot.buffers[0].dwords[0] == 0x8000u,
+          "strict op with known sibling should read memory and evaluate 9 > 5 as true");
+  }
 }
 
 void TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap() {
@@ -2559,6 +2860,8 @@ int main() {
   TestIndirectWorkgroupCountSkippedForEmptyTable();
   TestIndirectWorkgroupCountSkippedForSmallBoundedSelectorDomain();
   TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer();
+  TestIndirectWorkgroupCountCleanBoundedTableSingleEntryKeepsNullRoot();
+  TestStrictOpChecksNonReadOperandBeforeMemoryRead();
   TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap();
   TestSrtCleanBackingCacheHitAndInvalidation();
   TestIndirectBoundedTableLargeHashIntern();

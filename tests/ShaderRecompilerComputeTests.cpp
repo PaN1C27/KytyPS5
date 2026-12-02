@@ -15192,70 +15192,78 @@ public:
           processor.DispatchDirect(1, 1, 1, 0x41u);
         };
         for (const u32 wave : {32u, 64u}) {
-          Require(name, "thread record fixture reset", context.InvalidateMemory(td_args, 0x8000),
-                  "thread record fixture escaped its mapped allocation");
-          const std::array<u32, 3> stale_args{};
-          std::array<u32, 10> stale_keys;
-          stale_keys.fill(sentinel);
-          LibKernel::Memory::WriteBacking(td_args, stale_args.data(), sizeof(stale_args));
-          LibKernel::Memory::WriteBacking(td_keys, stale_keys.data(), sizeof(stale_keys));
-          std::vector<u32> expected_output(wave * 4u, sentinel);
-          LibKernel::Memory::WriteBacking(td_output, expected_output.data(),
-                                          expected_output.size() * 4u);
-          const std::array<u32, 4> untouched{sentinel, sentinel, sentinel, sentinel};
-          for (u32 row = 0; row < 2u; ++row)
-            LibKernel::Memory::WriteBacking(base + 0x115000 + row * 0x1000, untouched.data(),
-                                            sizeof(untouched));
-          produce(td_args, 4u, std::array{wave + 1u, 1u, 1u});
-          produce(td_keys, 12u, std::array{1u, 0u, 22369622u});
-          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(td_shader.data()),
-                               .num_thread_x = wave, .num_thread_y = 1, .num_thread_z = 1,
-                               .user_sgpr = 13, .tgid_x_en = true});
-          set_buffer(0, td_keys, 3u, 12u);
-          set_buffer(4, td_table, 2u, 192u);
-          set_buffer(8, td_output, wave * 2u, 8u);
-          shaders.SetCsUserSgpr(12, std::countr_zero(wave));
-          const std::array<u32, 3> packet{static_cast<u32>(td_args),
-                                          static_cast<u32>(td_args >> 32u),
-                                          0x61u | (wave == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u)};
-          const auto tick = scheduler.CurrentTick();
-          Require(name, "thread record indirect dispatch",
-                  CpOpDispatchIndirect(processor, 0xc0021600u, packet.data(), 0, 0) == 3 &&
-                      scheduler.CurrentTick() > tick && !cache.HasGpuDirtyBytes(td_args, 12u),
-                  "thread-dimension workgroup-table dispatch failed or skipped materialization");
-          cache.ReadMemory(td_output, expected_output.size() * 4u);
-          std::vector<u32> actual_output(expected_output.size());
-          Require(name, "thread record output readback",
-                  LibKernel::Memory::TryReadBacking(td_output, actual_output.data(),
-                                                    actual_output.size() * 4u),
-                  "thread record output could not be read back");
-          for (u32 g = 0; g < 2u; ++g) {
-            const auto row = 1u - g;
-            const u32 active_lanes = g == 0u ? wave : 1u;
-            for (u32 lane = 0; lane < active_lanes; ++lane) {
-              const auto out = (g * wave + lane) * 2u;
-              expected_output[out] = expected_output[out + 1u] = 0u;
-              if (lane < 4u)
-                Require(name, "unchanged formatted input",
-                        LibKernel::Memory::TryReadBacking(
-                            base + 0x113000 + row * 0x1000 + lane * 8u,
-                            expected_output.data() + out, 8u),
-                        "formatted input escaped allocation");
+          for (const bool dirty_table : {false, true}) {
+            Require(name, "thread record fixture reset", context.InvalidateMemory(td_args, 0x8000),
+                    "thread record fixture escaped its mapped allocation");
+            const std::array<u32, 3> stale_args{};
+            std::array<u32, 10> stale_keys;
+            stale_keys.fill(sentinel);
+            LibKernel::Memory::WriteBacking(td_args, stale_args.data(), sizeof(stale_args));
+            LibKernel::Memory::WriteBacking(td_keys, stale_keys.data(), sizeof(stale_keys));
+            LibKernel::Memory::WriteBacking(td_table, records.data(), sizeof(records));
+            std::vector<u32> expected_output(wave * 4u, sentinel);
+            LibKernel::Memory::WriteBacking(td_output, expected_output.data(),
+                                            expected_output.size() * 4u);
+            const std::array<u32, 4> untouched{sentinel, sentinel, sentinel, sentinel};
+            for (u32 row = 0; row < 2u; ++row)
+              LibKernel::Memory::WriteBacking(base + 0x115000 + row * 0x1000, untouched.data(),
+                                              sizeof(untouched));
+            produce(td_args, 4u, std::array{wave + 1u, 1u, 1u});
+            produce(td_keys, 12u, std::array{1u, 0u, 22369622u});
+            if (dirty_table) {
+              produce(td_table, 4u, std::array{0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu});
             }
-          }
-          Require(name, "thread dimension workgroup table and EXEC mask",
-                  actual_output == expected_output,
-                  "thread-dimension indirect dispatch masked wrong lanes or selected wrong record");
-          for (u32 row = 0; row < 2u; ++row) {
-            const auto target = base + 0x115000 + row * 0x1000;
-            cache.ReadMemory(target, sizeof(untouched));
-            auto expected = untouched;
-            expected[0] = row == 1u ? 0xa55aa55au : 0xa5a5a55au;
-            std::array<u32, 4> actual{};
-            Require(name, "thread record byte store and canaries",
-                    LibKernel::Memory::TryReadBacking(target, actual.data(), sizeof(actual)) &&
-                        actual == expected,
-                    "thread-dimension record store corrupted neighbor bytes");
+            shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(td_shader.data()),
+                                 .num_thread_x = wave, .num_thread_y = 1, .num_thread_z = 1,
+                                 .user_sgpr = 13, .tgid_x_en = true});
+            set_buffer(0, td_keys, 3u, 12u);
+            set_buffer(4, td_table, 2u, 192u);
+            set_buffer(8, td_output, wave * 2u, 8u);
+            shaders.SetCsUserSgpr(12, std::countr_zero(wave));
+            const std::array<u32, 3> packet{static_cast<u32>(td_args),
+                                            static_cast<u32>(td_args >> 32u),
+                                            0x61u | (wave == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u)};
+            const auto tick = scheduler.CurrentTick();
+            const bool dispatched = CpOpDispatchIndirect(processor, 0xc0021600u, packet.data(), 0, 0) == 3;
+            const bool async_ok = scheduler.CurrentTick() == tick && cache.HasGpuDirtyBytes(td_args, 12u);
+            const bool fallback_ok = scheduler.CurrentTick() > tick && !cache.HasGpuDirtyBytes(td_args, 12u);
+            Require(name, "thread record indirect dispatch",
+                    dispatched && (dirty_table ? fallback_ok : async_ok),
+                    "thread-dimension workgroup-table dispatch failed or used unexpected readback mode");
+            cache.ReadMemory(td_output, expected_output.size() * 4u);
+            std::vector<u32> actual_output(expected_output.size());
+            Require(name, "thread record output readback",
+                    LibKernel::Memory::TryReadBacking(td_output, actual_output.data(),
+                                                      actual_output.size() * 4u),
+                    "thread record output could not be read back");
+            for (u32 g = 0; g < 2u; ++g) {
+              const auto row = 1u - g;
+              const u32 active_lanes = g == 0u ? wave : 1u;
+              for (u32 lane = 0; lane < active_lanes; ++lane) {
+                const auto out = (g * wave + lane) * 2u;
+                expected_output[out] = expected_output[out + 1u] = 0u;
+                if (lane < 4u)
+                  Require(name, "unchanged formatted input",
+                          LibKernel::Memory::TryReadBacking(
+                              base + 0x113000 + row * 0x1000 + lane * 8u,
+                              expected_output.data() + out, 8u),
+                          "formatted input escaped allocation");
+              }
+            }
+            Require(name, "thread dimension workgroup table and EXEC mask",
+                    actual_output == expected_output,
+                    "thread-dimension indirect dispatch masked wrong lanes or selected wrong record");
+            for (u32 row = 0; row < 2u; ++row) {
+              const auto target = base + 0x115000 + row * 0x1000;
+              cache.ReadMemory(target, sizeof(untouched));
+              auto expected = untouched;
+              expected[0] = row == 1u ? 0xa55aa55au : 0xa5a5a55au;
+              std::array<u32, 4> actual{};
+              Require(name, "thread record byte store and canaries",
+                      LibKernel::Memory::TryReadBacking(target, actual.data(), sizeof(actual)) &&
+                          actual == expected,
+                      "thread-dimension record store corrupted neighbor bytes");
+            }
           }
         }
       }

@@ -1284,10 +1284,49 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	}
 }
 
+// Global loads read pages without a buffer as zero. Cache the pages after each base the shader
+// takes from user data or scalar loads before the draw or dispatch reads it.
+void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+	const auto& info = stage.module->info.info;
+	if (!info.uses_dma || (info.address_bases.empty() && info.user_address_bases.empty())) {
+		return;
+	}
+	const auto back = [&context](uint32_t low, uint32_t high, uint32_t extent) {
+		const auto     base = low | uint64_t {high} << 32u;
+		const uint64_t last_page =
+		    std::max<uint64_t>(2u, (uint64_t {extent} + BufferCache::CACHING_PAGESIZE - 1u) /
+		                               BufferCache::CACHING_PAGESIZE);
+		for (uint64_t index = 0; index <= last_page; ++index) {
+			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
+			if (context.IsMapped(page, 1)) (void)context.GetBufferCache().FindBuffer(page, 1);
+		}
+	};
+	const auto& flat = stage.resources->flattened_srt;
+	const auto& user = stage.resources->user_data;
+	for (size_t i = 0; i < info.address_bases.size(); ++i) {
+		const auto [low, high] = info.address_bases[i];
+		if (low >= flat.size() || high >= flat.size()) continue;
+		const uint32_t extent = i < info.address_base_extents.size() ? info.address_base_extents[i]
+		                                                             : 32768u;
+		back(flat[low], flat[high], extent);
+	}
+	for (size_t i = 0; i < info.user_address_bases.size(); ++i) {
+		const auto [low, high] = info.user_address_bases[i];
+		if (low >= user.size() || high >= user.size()) continue;
+		const uint32_t extent = i < info.user_address_base_extents.size()
+		                            ? info.user_address_base_extents[i]
+		                            : 32768u;
+		back(user[low], user[high], extent);
+	}
+}
+
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
                                              DrawTargets&                       targets) {
 	bool uses_dma        = false;
 	bool uses_image_heap = false;
+	for (auto* stage: stages) {
+		CacheDmaBases(m_context, *stage->runtime);
+	}
 	FindBuffers(stages);
 	for (auto* stage: stages) {
 		uses_dma |= stage->runtime->module->info.info.uses_dma;

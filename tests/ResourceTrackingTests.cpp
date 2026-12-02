@@ -6362,6 +6362,59 @@ void TestKeepPayloadScalarReadsOnGpu() {
   }
 }
 
+void TestKeepPayloadScalarReadsOnGpuVertexStage() {
+  for (const bool keep_on_gpu : {false, true}) {
+    Fixture fixture(ShaderType::Vertex);
+    fixture.program.user_data_base = 8u;
+    fixture.program.user_data_count = 16u;
+    const auto desc_base = fixture.Address(fixture.UserData(8), fixture.UserData(9), 4);
+    const auto payload_base = fixture.Address(fixture.UserData(10), fixture.UserData(11), 8);
+    MemoryInfo desc_scalar;
+    desc_scalar.kind = ResourceKind::ScalarAddress;
+    desc_scalar.offset = 4u;
+    const auto desc_word0 = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                         {desc_base, Value(0u), Value(0u), Value(true)},
+                                         fixture.AddMemory(desc_scalar, 4));
+    MemoryInfo payload_scalar;
+    payload_scalar.kind = ResourceKind::ScalarAddress;
+    payload_scalar.offset = 0x100u;
+    const auto payload_flags = fixture.AddMemory(payload_scalar, 8);
+    const auto payload = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                      {payload_base, Value(0u), Value(0u), Value(true)},
+                                      payload_flags);
+    const auto in_buf = fixture.Buffer({desc_word0, Value(0u), Value(64u), Value(0u)}, 12);
+    MemoryInfo load;
+    load.kind = ResourceKind::Buffer;
+    const auto elem = fixture.Emit(ValueOpcode::LoadBufferU32,
+                                   {in_buf, payload, Value(0u), Value(0u), Value(true)},
+                                   fixture.AddMemory(load, 12));
+    fixture.Emit(ValueOpcode::ReferenceU32, {elem});
+    Libs::Graphics::ShaderVertexInputInfo vertex_info{};
+    fixture.PlanAndTrack({.vertex = &vertex_info}, keep_on_gpu);
+    Check(fixture.program.has_payload_scalar_reads &&
+              fixture.program.keep_payload_scalar_reads_on_gpu == keep_on_gpu,
+          "Vertex stage did not record payload scalar read flags");
+    if (!keep_on_gpu) {
+      Check(fixture.program.srt_reads.size() == 2u &&
+                fixture.program.memory_info[payload_flags.index].planning_only,
+            "Vertex default mode did not hoist payload scalar read");
+    } else {
+      Check(fixture.program.srt_reads.size() == 1u &&
+                !fixture.program.memory_info[payload_flags.index].planning_only,
+            "Vertex GPU-payload mode did not keep payload read on GPU");
+      Check(fixture.program.info.user_address_bases.size() == 1u &&
+                fixture.program.info.user_address_bases[0] == std::array{2u, 3u},
+            "Vertex GPU-payload mode did not normalize user_address_bases by user_data_base");
+      ResourceSpecialization spec;
+      spec.buffers.resize(fixture.program.info.buffers.size());
+      ApplyResourceSpecialization(fixture.program, spec);
+      CollectShaderInfo(fixture.program, {.vertex = &vertex_info});
+      Check(fixture.program.info.uses_dma,
+            "Vertex GPU-payload mode did not set uses_dma for BDA payload load");
+    }
+  }
+}
+
 void TestPruneUnusedScalarReadFromIndirectDescriptor() {
   uint32_t default_srt_count = 0;
   for (const bool keep_on_gpu : {false, true}) {
@@ -11212,6 +11265,7 @@ int main() {
     Run("scalar data control flow", TestScalarDataReadControlFlow);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
     Run("keep payload scalar reads on GPU", TestKeepPayloadScalarReadsOnGpu);
+    Run("keep payload scalar reads on GPU (vertex stage)", TestKeepPayloadScalarReadsOnGpuVertexStage);
     Run("prune unused scalar read from indirect descriptor",
         TestPruneUnusedScalarReadFromIndirectDescriptor);
     Run("prune unused scalar read with Trinity BVH8",
