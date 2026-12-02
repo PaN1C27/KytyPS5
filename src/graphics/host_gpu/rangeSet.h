@@ -79,6 +79,27 @@ public:
 		return it->first <= address && it->second >= end;
 	}
 
+	// Returns the maximal sub-interval [out_lo, out_hi) of [bound_lo, bound_hi) containing
+	// [address, address + size) that does not intersect any range in this set, or false if intersecting.
+	[[nodiscard]] bool FindGapContaining(uint64_t address, uint64_t size, uint64_t bound_lo,
+	                                     uint64_t bound_hi, uint64_t& out_lo,
+	                                     uint64_t& out_hi) const {
+		const auto end = End(address, size);
+		if (bound_lo > address || end > bound_hi) {
+			return false;
+		}
+		auto it = m_ranges.lower_bound(address);
+		if (it != m_ranges.begin() && std::prev(it)->second > address) {
+			return false;
+		}
+		if (it != m_ranges.end() && it->first < end) {
+			return false;
+		}
+		out_lo = it != m_ranges.begin() ? std::max(bound_lo, std::prev(it)->second) : bound_lo;
+		out_hi = it != m_ranges.end() ? std::min(bound_hi, it->first) : bound_hi;
+		return out_lo <= address && end <= out_hi;
+	}
+
 	template <typename Func>
 	void ForEachInRange(uint64_t address, uint64_t size, Func&& func) const {
 		const auto end = End(address, size);

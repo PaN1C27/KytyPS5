@@ -647,7 +647,19 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
 			// needs no readback. Control-flow predicates hitting GPU-dirty bytes defer to unknown
 			// first; otherwise the load retries once its fault is handled, or reads zero.
-			uint32_t   value     = 0;
+			uint32_t value    = 0;
+			uint64_t clean_lo = 0, clean_hi = 0, backing_lo = 0;
+			if (Libs::LibKernel::Memory::TryGetCleanBufferBackingWindow(
+			        info->r10, sizeof(value), clean_lo, clean_hi, backing_lo)) {
+				std::memcpy(&value,
+				            reinterpret_cast<const void*>(backing_lo + (info->r10 - clean_lo)),
+				            sizeof(value));
+				Libs::Graphics::ShaderRecompiler::IR::PopulateSrtCleanBackingSlot(
+				    clean_lo, clean_hi, backing_lo);
+				Loader::X64InstructionEmulator::CompleteLoad(info->native_context,
+				                                             fault.load_length, value);
+				return true;
+			}
 			const bool gpu_dirty =
 			    Libs::LibKernel::Memory::HasGpuDirtyBufferBytes(info->r10, sizeof(value));
 			if (gpu_dirty) {

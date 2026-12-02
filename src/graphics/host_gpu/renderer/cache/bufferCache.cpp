@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -517,6 +518,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		m_gpu_modified_ranges.Add(vaddr, size);
+		ShaderRecompiler::IR::InvalidateSrtCleanBackingRange(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
@@ -690,6 +692,11 @@ bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Contains(vaddr, size);
 }
 
+bool BufferCache::FindCleanRange(uint64_t vaddr, uint64_t size, uint64_t bound_lo,
+                                 uint64_t bound_hi, uint64_t& out_lo, uint64_t& out_hi) const {
+	return m_gpu_modified_ranges.FindGapContaining(vaddr, size, bound_lo, bound_hi, out_lo, out_hi);
+}
+
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
@@ -753,13 +760,18 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
+	m_bda_sync_pending.store(true, std::memory_order_release);
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
+		m_bda_sync_pending.store(false, std::memory_order_relaxed);
 		return std::exchange(m_bda_sync, {});
 	}();
+	if (queued.Empty()) {
+		return;
+	}
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;

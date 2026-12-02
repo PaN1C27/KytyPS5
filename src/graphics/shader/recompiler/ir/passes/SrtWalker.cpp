@@ -228,10 +228,14 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
-thread_local const Xbyak::CodeGenerator* t_running_walker        = nullptr;
-thread_local const ResourcePlan*         t_running_plan          = nullptr;
-thread_local bool*                       t_deferred_control_read = nullptr;
-thread_local uint64_t                    t_srt_gpu_dirty_reads   = 0;
+thread_local const Xbyak::CodeGenerator* t_running_walker            = nullptr;
+thread_local const ResourcePlan*         t_running_plan              = nullptr;
+thread_local bool*                       t_deferred_control_read     = nullptr;
+thread_local uint64_t                    t_srt_gpu_dirty_reads       = 0;
+thread_local std::array<SrtCleanBackingSlot, SrtCleanBackingSlots> t_srt_clean_backing_cache {};
+thread_local uint64_t                    t_srt_clean_backing_epoch   = 0;
+thread_local bool                        t_srt_clean_backing_enabled = false;
+alignas(32) const std::array<SrtCleanBackingSlot, SrtCleanBackingSlots> kEmptyCleanBackingCache {};
 
 bool MaskImplies(Value mask, Value target) {
 	target = target.Resolve();
@@ -967,8 +971,8 @@ private:
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
 	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
-	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_control_phase = 0,
-	         m_bias = 0;
+	uint32_t m_shader_base = 0, m_clean_cache = 0, m_reach = 0, m_states = 0, m_states_end = 0,
+	         m_control_phase = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
 	bool     m_body = true;
 };
@@ -1629,6 +1633,8 @@ void WalkerCompiler::Layout() {
 	uint32_t offset = OutputOffset(m_plan) + static_cast<uint32_t>(m_outputs.size()) * 8u;
 	m_shader_base = offset;
 	offset += 8u;
+	m_clean_cache = offset;
+	offset += 8u;
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (!Thunk(index)) continue;
 		auto& node = m_nodes[index];
@@ -2018,8 +2024,23 @@ void WalkerCompiler::EmitRead(const Node& node) {
 				c.ja(zero, Near);
 			}
 		}
+		Xbyak::Label slow_load, loaded;
+		c.mov(c.rax, c.r10);
+		c.shr(c.rax, SrtCleanBackingShift);
+		c.and_(c.eax, SrtCleanBackingSlots - 1u);
+		c.shl(c.eax, 5);
+		c.add(c.rax, c.qword[At(m_clean_cache)]);
+		c.mov(c.rcx, c.r10);
+		c.sub(c.rcx, c.qword[c.rax]);
+		c.cmp(c.rcx, c.qword[c.rax + 8]);
+		c.jae(slow_load, Near);
+		c.mov(c.rcx, c.qword[c.rax + 16]);
+		c.mov(c.eax, c.dword[c.r10 + c.rcx]);
+		c.jmp(loaded, Near);
+		c.L(slow_load);
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 		c.mov(c.eax, c.dword[c.r10]);
+		c.L(loaded);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -2284,6 +2305,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	std::deque<Xbyak::Label> exits;
 	c.add(c.rdx, m_bias);
 	c.mov(c.qword[At(m_shader_base)], c.rcx);
+	c.mov(c.qword[At(m_clean_cache)], c.r8);
 	for (const auto& [pair, slot]: m_bases) {
 		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
 		c.mov(c.qword[At(slot)], c.rax);
@@ -2460,7 +2482,20 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
              std::vector<std::pair<uint64_t, uint64_t>>* reads, bool* deferred_control_read) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
-	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t,
+	                                                 const SrtCleanBackingSlot*);
+	const SrtCleanBackingSlot* clean_cache        = kEmptyCleanBackingCache.data();
+	const bool                 prev_clean_enabled = t_srt_clean_backing_enabled;
+	if (runtime.clean_backing_epoch != 0u) {
+		if (t_srt_clean_backing_epoch != runtime.clean_backing_epoch) {
+			t_srt_clean_backing_cache.fill({});
+			t_srt_clean_backing_epoch = runtime.clean_backing_epoch;
+		}
+		clean_cache                 = t_srt_clean_backing_cache.data();
+		t_srt_clean_backing_enabled = true;
+	} else {
+		t_srt_clean_backing_enabled = false;
+	}
 	const auto* prev_walker   = t_running_walker;
 	const auto* prev_plan     = t_running_plan;
 	auto*       prev_deferred = t_deferred_control_read;
@@ -2468,10 +2503,12 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	t_running_plan            = &plan;
 	t_deferred_control_read   = deferred_control_read;
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
-	t_running_walker        = prev_walker;
-	t_running_plan          = prev_plan;
-	t_deferred_control_read = prev_deferred;
+	                                                   plan.srt_scratch.data(), runtime.shader_base,
+	                                                   clean_cache);
+	t_running_walker            = prev_walker;
+	t_running_plan              = prev_plan;
+	t_deferred_control_read     = prev_deferred;
+	t_srt_clean_backing_enabled = prev_clean_enabled;
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
@@ -2553,6 +2590,42 @@ void MarkSrtWalkerDeferredControlRead() {
 void MarkSrtWalkerGpuDirtyRead() { ++t_srt_gpu_dirty_reads; }
 
 uint64_t SrtWalkerGpuDirtyReadCount() { return t_srt_gpu_dirty_reads; }
+
+void InvalidateSrtCleanBackingAll() noexcept {
+	t_srt_clean_backing_cache.fill({});
+}
+
+void InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0u || UINT64_MAX - vaddr < size) {
+		t_srt_clean_backing_cache.fill({});
+		return;
+	}
+	const uint64_t first_page = vaddr >> SrtCleanBackingShift;
+	const uint64_t last_page  = (vaddr + size - 1u) >> SrtCleanBackingShift;
+	if (last_page - first_page + 1u >= SrtCleanBackingSlots) {
+		t_srt_clean_backing_cache.fill({});
+		return;
+	}
+	for (uint64_t page = first_page; page <= last_page; ++page) {
+		t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)].clean_len = 0u;
+	}
+}
+
+void PopulateSrtCleanBackingSlot(uint64_t clean_lo, uint64_t clean_hi,
+                                 uint64_t backing_lo) noexcept {
+	if ((!t_srt_clean_backing_enabled && t_running_walker != nullptr) || clean_hi <= clean_lo ||
+	    clean_hi - clean_lo < 4u) {
+		return;
+	}
+	const uint64_t page = clean_lo >> SrtCleanBackingShift;
+	if (((clean_hi - 1u) >> SrtCleanBackingShift) != page) {
+		return;
+	}
+	auto& slot         = t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)];
+	slot.clean_lo      = clean_lo;
+	slot.clean_len     = (clean_hi - clean_lo) - 3u;
+	slot.backing_delta = backing_lo - clean_lo;
+}
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
 	return SrtWalkerFault(rip).load_length;

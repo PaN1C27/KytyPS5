@@ -825,6 +825,36 @@ bool HasGpuDirtyBufferBytes(uint64_t vaddr, uint64_t size) noexcept {
 	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
 }
 
+uint64_t GetBackingMappingEpoch() noexcept {
+	return g_guest_address_space != nullptr ? g_guest_address_space->GetBackingMappingEpoch() : 0u;
+}
+
+bool TryGetCleanBufferBackingWindow(uint64_t vaddr, uint64_t size, uint64_t& out_lo,
+                                    uint64_t& out_hi, uint64_t& out_backing_lo) {
+	if (size == 0u || UINT64_MAX - vaddr < size || g_guest_address_space == nullptr) {
+		return false;
+	}
+	uint64_t page_lo = 0, page_hi = 0, page_backing = 0;
+	if (!g_guest_address_space->TryGetBackingPage(vaddr, page_lo, page_hi, page_backing) ||
+	    vaddr + size > page_hi) {
+		return false;
+	}
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		if (!Graphics::GuestGpu::IsGpuThread()) {
+			return false;
+		}
+		if (!GetGpuResources().GetBufferCache().FindCleanRange(vaddr, size, page_lo, page_hi,
+		                                                       out_lo, out_hi)) {
+			return false;
+		}
+	} else {
+		out_lo = page_lo;
+		out_hi = page_hi;
+	}
+	out_backing_lo = page_backing + (out_lo - page_lo);
+	return true;
+}
+
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
 	    !Graphics::GuestGpu::IsGpuThread() ||

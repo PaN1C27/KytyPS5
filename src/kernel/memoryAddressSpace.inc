@@ -114,6 +114,26 @@ public:
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 
+	[[nodiscard]] uint64_t GetMappingEpoch() const noexcept {
+		return m_mapping_epoch.load(std::memory_order_acquire);
+	}
+
+	// Lock-free lookup of the 16 KiB guest page's permanent RW backing alias.
+	[[nodiscard]] bool TryGetBackingPage(uint64_t vaddr, uint64_t& out_page_lo,
+	                                     uint64_t& out_page_hi,
+	                                     uint64_t& out_backing_base) const {
+		const auto page  = vaddr >> PageBits;
+		const auto entry = LoadPage(page);
+		if (entry == 0) {
+			return false;
+		}
+		out_page_lo      = page << PageBits;
+		out_page_hi      = out_page_lo + (PageMask + 1u);
+		out_backing_base = reinterpret_cast<uint64_t>(m_backing_base) +
+		                   (static_cast<uint64_t>(entry - 1u) << PageBits);
+		return true;
+	}
+
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::memset(m_backing_base + backing_offset, 0, size);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
@@ -271,6 +291,7 @@ private:
 			}
 			entries[page % BucketPages].store(entry, std::memory_order_relaxed);
 		}
+		m_mapping_epoch.fetch_add(1u, std::memory_order_release);
 	}
 
 	void ClearPages(uint64_t vaddr, uint64_t size) {
@@ -278,6 +299,7 @@ private:
 			m_pages[page / BucketPages].load(std::memory_order_relaxed)[page % BucketPages].store(
 			    0, std::memory_order_relaxed);
 		}
+		m_mapping_epoch.fetch_add(1u, std::memory_order_release);
 	}
 
 	static void SetFailure(FailureReason* out, FailureReason reason) {
@@ -441,6 +463,7 @@ private:
 	uint8_t*                                                     m_backing_base = nullptr;
 	uint64_t                                                     m_size         = 0;
 	std::array<std::atomic<std::atomic<uint32_t>*>, BucketCount> m_pages {};
+	std::atomic<uint64_t>                                        m_mapping_epoch {1u};
 };
 
 // Callers change it with the state lock held exclusively and query it under the operation lock or
@@ -499,6 +522,14 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+	[[nodiscard]] uint64_t GetBackingMappingEpoch() const noexcept {
+		return m_backing->GetMappingEpoch();
+	}
+	[[nodiscard]] bool TryGetBackingPage(uint64_t vaddr, uint64_t& out_page_lo,
+	                                     uint64_t& out_page_hi,
+	                                     uint64_t& out_backing_base) const {
+		return m_backing->TryGetBackingPage(vaddr, out_page_lo, out_page_hi, out_backing_base);
+	}
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		m_backing->ZeroRange(backing_offset, size);

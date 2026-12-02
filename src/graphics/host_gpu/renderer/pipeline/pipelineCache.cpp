@@ -113,6 +113,9 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 struct ShaderGuestReadContext {
 	RenderContext* context       = nullptr;
 	bool           hit_gpu_dirty = false;
+	uint64_t       clean_lo      = 0;
+	uint64_t       clean_hi      = 0;
+	uint64_t       backing_lo    = 0;
 };
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
@@ -121,13 +124,33 @@ bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t>
 	if (values.empty()) {
 		return false;
 	}
-	auto* state = static_cast<ShaderGuestReadContext*>(userdata);
-	if (state != nullptr && state->context != nullptr && !state->hit_gpu_dirty &&
-	    state->context->GetBufferCache().HasGpuDirtyBytes(address, values.size_bytes())) {
-		state->hit_gpu_dirty = true;
+	const auto bytes = values.size_bytes();
+	auto*      state = static_cast<ShaderGuestReadContext*>(userdata);
+	if (state != nullptr) {
+		if (address >= state->clean_lo && bytes <= state->clean_hi - state->clean_lo &&
+		    address - state->clean_lo <= (state->clean_hi - state->clean_lo) - bytes) {
+			std::memcpy(values.data(),
+			            reinterpret_cast<const void*>(state->backing_lo +
+			                                          (address - state->clean_lo)),
+			            bytes);
+			return true;
+		}
+		uint64_t lo = 0, hi = 0, backing = 0;
+		if (Libs::LibKernel::Memory::TryGetCleanBufferBackingWindow(address, bytes, lo, hi,
+		                                                            backing)) {
+			state->clean_lo   = lo;
+			state->clean_hi   = hi;
+			state->backing_lo = backing;
+			std::memcpy(values.data(), reinterpret_cast<const void*>(backing + (address - lo)),
+			            bytes);
+			return true;
+		}
+		if (state->context != nullptr && !state->hit_gpu_dirty &&
+		    state->context->GetBufferCache().HasGpuDirtyBytes(address, bytes)) {
+			state->hit_gpu_dirty = true;
+		}
 	}
-	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(),
-	                                                     values.size_bytes());
+	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), bytes);
 }
 
 bool HasShaderGuestGpuDirtyMemory(void* userdata, uint64_t address, uint64_t size) {
@@ -634,6 +657,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .image_heap                 = m_image_heap,
 	    .validate_speculative =
 	        m_context != nullptr ? ValidateSpeculativeResources : nullptr,
+	    .clean_backing_epoch =
+	        m_context != nullptr ? Libs::LibKernel::Memory::GetBackingMappingEpoch() : 0u,
 	};
 	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {

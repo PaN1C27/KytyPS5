@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -2297,6 +2298,222 @@ void TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap() {
         "speculative indirect-args pass did not reject descriptor-table write overlap");
 }
 
+void TestSrtCleanBackingCacheHitAndInvalidation() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+
+  // Allocate two 16 KiB-aligned pages on heap for portable single-page alignment.
+  std::vector<uint8_t> guest_raw(32768u, 0u);
+  std::vector<uint8_t> backing_raw(32768u, 0u);
+  const auto align16k = [](uint8_t *p) -> uint32_t * {
+    const auto addr = (reinterpret_cast<uintptr_t>(p) + 16383u) & ~uintptr_t{16383u};
+    return reinterpret_cast<uint32_t *>(addr);
+  };
+  auto *guest_page = align16k(guest_raw.data());
+  auto *backing_page = align16k(backing_raw.data());
+  // Distinct values at dword 0 (offset 0), dword 4 (offset 16), dword 8 (offset 32).
+  guest_page[0] = 0x11110001u;
+  guest_page[4] = 0x11110002u;
+  guest_page[8] = 0x11110003u;
+  backing_page[0] = 0x22220001u;
+  backing_page[4] = 0x22220002u;
+  backing_page[8] = 0x22220003u;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 2;
+  auto &block = AddValueBlock(program);
+  const auto emit = [&](ValueOpcode opcode, std::initializer_list<Value> args) {
+    return Value(&block.AppendNewInst(opcode, args));
+  };
+  const auto lo = emit(ValueOpcode::GetUserData, {Value(ScalarReg(0))});
+  const auto hi = emit(ValueOpcode::GetUserData, {Value(ScalarReg(1))});
+  const auto addr = emit(ValueOpcode::GetAddressResource, {lo, hi});
+
+  const auto add_read = [&](uint32_t byte_off, uint32_t flat_off) {
+    const uint32_t mem_idx = static_cast<uint32_t>(program.memory_info.size());
+    program.memory_info.push_back(
+        {.kind = ResourceKind::ScalarAddress, .offset = byte_off, .data_bits = 32u, .data_dwords = 1u});
+    MemoryFlags flags{};
+    flags.index = mem_idx;
+    const auto ld = emit(ValueOpcode::LoadAddressU32, {addr, Value(0u), Value(0u), Value(true)});
+    ld.Instruction()->SetFlags(flags);
+    program.srt_reads.push_back({.value = ld, .flat_offset = flat_off});
+  };
+  add_read(0u, 0u);
+  add_read(16u, 1u);
+  add_read(32u, 2u);
+
+  auto plan = Extract(program);
+  const auto guest_addr = reinterpret_cast<uint64_t>(guest_page);
+  const auto backing_addr = reinterpret_cast<uint64_t>(backing_page);
+  const std::array<uint32_t, 2> user_data{static_cast<uint32_t>(guest_addr),
+                                          static_cast<uint32_t>(guest_addr >> 32u)};
+
+  std::vector<uint32_t> flat;
+  std::vector<std::pair<uint64_t, uint64_t>> reads;
+  SrtRuntime runtime{.user_data = user_data, .clean_backing_epoch = 101u};
+
+  // First walk syncs epoch and reads direct guest_page.
+  Check(WalkSrt(plan, runtime, flat, &reads) && flat.size() == 3u &&
+            flat[0] == 0x11110001u && flat[1] == 0x11110002u && flat[2] == 0x11110003u,
+        "initial walk should read directly from guest page");
+
+  // Populate clean backing window covering [offset 4, offset 24): only dword 4 (offset 16..20)
+  // is inside; offset 0 is before clean_lo and offset 32 is past clean_hi.
+  PopulateSrtCleanBackingSlot(guest_addr + 4u, guest_addr + 24u, backing_addr + 4u);
+  reads.clear();
+  Check(WalkSrt(plan, runtime, flat, &reads) && flat[0] == 0x11110001u &&
+            flat[1] == 0x22220002u && flat[2] == 0x11110003u && reads.size() == 3u &&
+            reads[1].first == guest_addr + 16u,
+        "clean backing slot should redirect in-window loads while preserving guest capture address");
+
+  // Invalidating a non-overlapping page must keep the slot active.
+  InvalidateSrtCleanBackingRange(guest_addr + 16384u, 64u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x22220002u,
+        "invalidating unrelated page should preserve cached clean backing slot");
+
+  // Invalidating the overlapping page must fall back to direct guest_page.
+  InvalidateSrtCleanBackingRange(guest_addr + 16u, 4u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x11110002u,
+        "invalidating overlapping range should clear cached clean backing slot");
+
+  // Re-populate and verify epoch bump clears the entire cache.
+  PopulateSrtCleanBackingSlot(guest_addr, guest_addr + 64u, backing_addr);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[0] == 0x22220001u &&
+            flat[1] == 0x22220002u && flat[2] == 0x22220003u,
+        "re-populated clean backing slot should serve all three loads");
+  runtime.clean_backing_epoch = 102u;
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[0] == 0x11110001u &&
+            flat[1] == 0x11110002u && flat[2] == 0x11110003u,
+        "bumping clean_backing_epoch should invalidate cached clean backing slots");
+  InvalidateSrtCleanBackingAll();
+}
+
+void TestIndirectBoundedTableLargeHashIntern() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+
+  // Bounded strided buffer table: 64 entries, stride 32 bytes (16 bytes descriptor + 16 bytes pad),
+  // 40 distinct descriptors + 23 duplicates + 1 trailing partially OOB entry (table_size = 63*32 + 8).
+  constexpr uint32_t EntryCount = 64u;
+  constexpr uint32_t Stride = 32u;
+  constexpr uint32_t TableSize = (EntryCount - 1u) * Stride + 8u;
+  constexpr uint64_t TableBase = 0x500000u;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 1;
+
+  // DS[0]: table V# (byte-addressed, size = TableSize)
+  DescriptorSource tbl_src;
+  tbl_src.dword_count = 4u;
+  tbl_src.dwords = {Value(static_cast<uint32_t>(TableBase)), Value(0u), Value(TableSize),
+                    Value((static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu)};
+  program.descriptor_sources.push_back(tbl_src);
+
+  // DS[1]: bounded indirect buffer table with table_maximum = 63
+  DescriptorSource ind_src;
+  ind_src.dword_count = 4u;
+  ind_src.dwords.fill(Value(0u));
+  auto &ind = ind_src.indirect_descriptor.emplace();
+  ind.table_source = 0u;
+  ind.table_maximum = EntryCount - 1u;
+  ind.table_stride = Stride;
+  ind.table_scalar = true;
+  ind.indexed = true;
+  program.descriptor_sources.push_back(ind_src);
+
+  program.info.buffers.push_back(
+      {.source = 1u, .max_byte_extent = 4u, .read = true, .written = false});
+
+  auto plan = Extract(program);
+
+  std::vector<uint32_t> table_mem(TableSize / 4u, 0u);
+  const uint32_t fmt_word = (static_cast<uint32_t>(BufferFormat::k32UInt) << 12u) | 0x0facu;
+  for (uint32_t i = 0; i < EntryCount - 1u; ++i) {
+    const uint32_t unique_id = i < 40u ? i : (i - 40u);
+    const uint32_t w = (i * Stride) / 4u;
+    table_mem[w + 0u] = 0x100000u + unique_id * 0x100u;
+    table_mem[w + 1u] = 4u << 16u;
+    table_mem[w + 2u] = 16u;
+    table_mem[w + 3u] = fmt_word;
+  }
+  // Entry 63 has only 2 dwords in-bounds -> word 3 zero-filled -> Format == kInvalid -> null descriptor.
+  table_mem[((EntryCount - 1u) * Stride) / 4u + 0u] = 0x999900u;
+  table_mem[((EntryCount - 1u) * Stride) / 4u + 1u] = 4u << 16u;
+
+  struct State {
+    const std::vector<uint32_t> *mem = nullptr;
+    uint32_t read_calls = 0;
+  } state{&table_mem, 0u};
+
+  const auto reader = +[](void *ud, uint64_t address, std::span<uint32_t> words) -> bool {
+    auto &s = *static_cast<State *>(ud);
+    ++s.read_calls;
+    if (address < TableBase || (address - TableBase) % 4u != 0u) return false;
+    const size_t first = static_cast<size_t>((address - TableBase) / 4u);
+    if (first + words.size() > s.mem->size()) return false;
+    std::copy_n(s.mem->begin() + first, words.size(), words.begin());
+    return true;
+  };
+
+  const std::array<uint32_t, 1> user_data{0u};
+  SrtRuntime runtime{
+      .user_data = user_data,
+      .userdata = &state,
+      .read_specialization_memory = reader,
+  };
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "large bounded table materialization failed");
+  Check(state.read_calls == EntryCount,
+        "strided bounded descriptor table should issue exact per-entry reads without reading padding");
+  // Root is zero descriptor, plus 40 unique non-null child descriptors.
+  Check(snapshot.buffers.size() == 41u && specialization.buffers.size() == 41u,
+        "hash-interned bounded table should deduplicate to 40 unique children + 1 root");
+  const auto map_off = specialization.buffers[0].indirect_mapping_offset;
+  Check(snapshot.flattened_srt[map_off + 1u + 0u] == 1u &&
+            snapshot.flattened_srt[map_off + 1u + 39u] == 40u &&
+            snapshot.flattened_srt[map_off + 1u + 40u] == 1u &&
+            snapshot.flattened_srt[map_off + 1u + 62u] == 23u,
+        "duplicate and unique ordinals mismatch after hash interning");
+}
+
+void TestRangeSetFindGapContaining() {
+  using Libs::Graphics::RangeSet;
+  RangeSet set;
+  uint64_t lo = 0, hi = 0;
+
+  // Empty set returns full [bound_lo, bound_hi).
+  Check(set.FindGapContaining(0x4100u, 4u, 0x4000u, 0x8000u, lo, hi) && lo == 0x4000u &&
+            hi == 0x8000u,
+        "empty RangeSet should return full page bounds");
+
+  // Two dirty ranges inside [0x4000, 0x8000): [0x4000, 0x4100) and [0x5000, 0x5200).
+  set.Add(0x4000u, 0x100u);
+  set.Add(0x5000u, 0x200u);
+  Check(set.FindGapContaining(0x4100u, 4u, 0x4000u, 0x8000u, lo, hi) && lo == 0x4100u &&
+            hi == 0x5000u,
+        "gap starting at exact dirty end should return [0x4100, 0x5000)");
+  Check(set.FindGapContaining(0x4ffcu, 4u, 0x4000u, 0x8000u, lo, hi) && lo == 0x4100u &&
+            hi == 0x5000u,
+        "gap ending at exact next dirty start should return [0x4100, 0x5000)");
+  Check(set.FindGapContaining(0x6000u, 4u, 0x4000u, 0x8000u, lo, hi) && lo == 0x5200u &&
+            hi == 0x8000u,
+        "trailing gap should be clipped to bound_hi");
+  Check(!set.FindGapContaining(0x40fcu, 4u, 0x4000u, 0x8000u, lo, hi),
+        "range intersecting dirty prefix must return false");
+  Check(!set.FindGapContaining(0x4ffeu, 4u, 0x4000u, 0x8000u, lo, hi),
+        "range intersecting next dirty start must return false");
+  Check(!set.FindGapContaining(0x7ffeu, 4u, 0x4000u, 0x8000u, lo, hi),
+        "range crossing bound_hi must return false");
+}
+
 } // namespace
 
 namespace Common {
@@ -2343,6 +2560,9 @@ int main() {
   TestIndirectWorkgroupCountSkippedForSmallBoundedSelectorDomain();
   TestIndirectWorkgroupCountSkippedForCleanSelectorBuffer();
   TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap();
+  TestSrtCleanBackingCacheHitAndInvalidation();
+  TestIndirectBoundedTableLargeHashIntern();
+  TestRangeSetFindGapContaining();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

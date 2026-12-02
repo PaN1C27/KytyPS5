@@ -4,9 +4,24 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <span>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+struct alignas(32) SrtCleanBackingSlot {
+	uint64_t clean_lo      = 0;
+	uint64_t clean_len     = 0;
+	uint64_t backing_delta = 0;
+	uint64_t reserved      = 0;
+};
+static_assert(sizeof(SrtCleanBackingSlot) == 32);
+static_assert(offsetof(SrtCleanBackingSlot, clean_lo) == 0);
+static_assert(offsetof(SrtCleanBackingSlot, clean_len) == 8);
+static_assert(offsetof(SrtCleanBackingSlot, backing_delta) == 16);
+
+inline constexpr uint32_t SrtCleanBackingShift = 14u; // 16 KiB guest page
+inline constexpr uint32_t SrtCleanBackingSlots = 64u; // 2 KiB L1d direct-mapped table
 
 struct ResourceSnapshot;
 struct ResourceSpecialization;
@@ -56,6 +71,7 @@ struct SrtRuntime {
 	bool                      dispatch_thread_dimensions = false;
 	ImageHeapSource*          image_heap                 = nullptr;
 	SrtSpeculativeValidator   validate_speculative       = nullptr;
+	uint64_t                  clean_backing_epoch        = 0;
 };
 
 class SrtReadCapture {
@@ -102,6 +118,10 @@ SrtWalkerFaultInfo SrtWalkerFault(uint64_t rip);
 void               MarkSrtWalkerDeferredControlRead();
 void               MarkSrtWalkerGpuDirtyRead();
 uint64_t           SrtWalkerGpuDirtyReadCount();
+void               InvalidateSrtCleanBackingAll() noexcept;
+void               InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept;
+void               PopulateSrtCleanBackingSlot(uint64_t clean_lo, uint64_t clean_hi,
+                                               uint64_t backing_lo) noexcept;
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

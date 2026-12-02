@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -679,6 +680,17 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+struct DescriptorValueHash {
+	size_t operator()(const DescriptorValue& v) const noexcept {
+		uint64_t h = v.dword_count;
+		for (uint32_t i = 0; i < v.dword_count; ++i) {
+			h = (h ^ v.dwords[i]) * 0x9e3779b97f4a7c15ull;
+			h ^= h >> 32u;
+		}
+		return static_cast<size_t>(h);
+	}
+};
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -701,17 +713,37 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = program.material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
+	std::unordered_map<DescriptorValue, uint32_t, DescriptorValueHash> candidate_map;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
-		const auto found = std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
-		const auto ordinal = static_cast<uint32_t>(found - descriptors.begin() - children_begin + 1u);
-		if (found == descriptors.end()) {
+		if (candidate_map.empty()) {
+			const auto found =
+			    std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
+			const auto ordinal =
+			    static_cast<uint32_t>(found - descriptors.begin() - children_begin + 1u);
+			if (found == descriptors.end()) {
+				descriptors.push_back(candidate);
+				auto child          = root_resource;
+				child.indirect_root = resource_index;
+				specializations.push_back(child);
+				if (descriptors.size() - children_begin == 16u) {
+					candidate_map.reserve(32u);
+					for (uint32_t idx = 0; idx < 16u; ++idx) {
+						candidate_map.emplace(descriptors[children_begin + idx], idx + 1u);
+					}
+				}
+			}
+			return ordinal;
+		}
+		const auto next_ordinal = static_cast<uint32_t>(descriptors.size() - children_begin + 1u);
+		const auto [it, inserted] = candidate_map.try_emplace(candidate, next_ordinal);
+		if (inserted) {
 			descriptors.push_back(candidate);
-			auto child = root_resource;
+			auto child          = root_resource;
 			child.indirect_root = resource_index;
 			specializations.push_back(child);
 		}
-		return ordinal;
+		return it->second;
 	};
 	uint64_t table_base = 0;
 	uint64_t table_size = UINT64_MAX; // Scalar addresses have no buffer descriptor bounds.
@@ -871,9 +903,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (image_heap) {
 				heap_words.resize(table_size / 4u);
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
-					return read_failed("image heap read", 0u, 0u, table_base, 0u, heap_words.size() * sizeof(uint32_t));
+					return read_failed("image heap read", 0u, 0u, table_base, 0u,
+					                   heap_words.size() * sizeof(uint32_t));
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
+			if (count > 0u) {
+				snapshot.flattened_srt.reserve(
+				    mapping_offset + 2u + (image_heap ? table_size / 4u : count * child_count));
+			}
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
 			for (uint32_t word = 0; word < count; ++word) {
 				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
@@ -881,7 +918,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (pointer != nullptr) {
 					std::array<uint32_t, 2> address {};
 					if (!ReadScalarTable(table_base, table_size, table_offset, runtime, address))
-						return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
+						return read_failed("parent pointer read", word, 0u, table_base,
+						                   table_offset, sizeof(address));
 					pointer_base = (uint64_t {address[1]} << 32u) | address[0];
 				}
 				for (uint32_t child = 0; child < child_count; ++child) {
@@ -894,7 +932,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 							    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
 					} else if (!image_heap) {
 						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
-						                     std::span(candidate.dwords).first(read_dwords))) return false;
+						                     std::span(candidate.dwords).first(read_dwords)))
+							return false;
 					} else {
 						const auto table_word = table_offset / 4u;
 						std::copy_n(heap_words.begin() + table_word,
