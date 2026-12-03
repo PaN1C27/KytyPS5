@@ -676,10 +676,11 @@ bool RenderContext::CanBindSpeculativeSnapshot(
     const ShaderRecompiler::IR::ResourceSpecialization& specialization,
     bool                                                deferred_control) {
 	const auto is_speculative_source = [&](uint32_t source_index) {
-		if (deferred_control) {
+		if (source_index >= plan.descriptor_sources.size()) {
 			return true;
 		}
-		if (source_index >= plan.descriptor_sources.size()) {
+		if (deferred_control &&
+		    ShaderRecompiler::IR::WalkedActiveSpeculative(plan, source_index)) {
 			return true;
 		}
 		const auto& indirect = plan.descriptor_sources[source_index].indirect_descriptor;
@@ -778,7 +779,9 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 		if (meta_index >= plan.info.images.size()) {
 			return false;
 		}
-		if (!is_speculative_source(plan.info.images[meta_index].source)) {
+		if (!is_speculative_source(plan.info.images[meta_index].source) &&
+		    (!deferred_control ||
+		     !ShaderRecompiler::IR::WalkedImageActiveSpeculative(plan, meta_index))) {
 			continue;
 		}
 		auto resource              = plan.info.images[meta_index];

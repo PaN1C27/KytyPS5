@@ -210,26 +210,42 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 }
 
 bool ImageHeap::Refresh(Memory& memory) {
-	// GPU writes leave no fault; reading the table downloads them.
-	const bool gpu_dirty = m_context.GetBufferCache().HasGpuDirtyBytes(memory.base, memory.size);
-	const auto pages     = memory.dirty_pages.size();
-	m_runs.clear();
+	// GPU writes leave no fault; download only the exact GPU-dirty tracker pages of the table.
+	auto&      buffers = m_context.GetBufferCache();
+	const auto pages   = memory.dirty_pages.size();
+	const auto origin  = Common::AlignDown(memory.base, TRACKER_PAGE_SIZE);
+	m_refresh_pages.assign(pages, uint8_t {0});
+	bool has_gpu_dirty = false;
+	buffers.ForEachGpuDirtyRange(memory.base, memory.size, [&](uint64_t start, uint64_t end) {
+		has_gpu_dirty         = true;
+		const auto first_page = static_cast<size_t>((start - origin) / TRACKER_PAGE_SIZE);
+		const auto last_page  = static_cast<size_t>((end - 1u - origin) / TRACKER_PAGE_SIZE) + 1u;
+		std::fill(m_refresh_pages.begin() + first_page,
+		          m_refresh_pages.begin() + std::min(last_page, pages), uint8_t {1});
+	});
 	{
 		std::scoped_lock lock {m_mutex};
-		// Watch before reading, so a write during the read faults the page again.
+		// Watch CPU-dirty pages before reading, so a write during the read faults the page again.
 		ForEachRun(
 		    0, pages, [&](size_t page) { return memory.dirty_pages[page] != 0u; },
 		    [&](size_t begin, size_t end) {
 			    std::fill(memory.dirty_pages.begin() + begin, memory.dirty_pages.begin() + end,
 			              uint8_t {0});
 			    Watch<true>(memory, begin, end);
-			    m_runs.emplace_back(begin, end);
+			    std::fill(m_refresh_pages.begin() + begin, m_refresh_pages.begin() + end,
+			              uint8_t {1});
 		    });
 	}
-	if (gpu_dirty) m_runs.assign(1u, {0u, pages});
+	m_runs.clear();
+	ForEachRun(
+	    0, pages, [&](size_t page) { return m_refresh_pages[page] != 0u; },
+	    [&](size_t begin, size_t end) { m_runs.emplace_back(begin, end); });
 	for (size_t run = 0; run < m_runs.size(); ++run) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
+		if (has_gpu_dirty && buffers.HasGpuDirtyBytes(address, end - address)) {
+			buffers.ReadMemoryExactPages(address, end - address);
+		}
 		m_scratch.resize((end - address) / 4u);
 		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
 			std::scoped_lock lock {m_mutex};

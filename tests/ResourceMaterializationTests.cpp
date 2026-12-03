@@ -2962,6 +2962,344 @@ void TestSpeculativeValidatorDeferredControlScope() {
         "GPU-dirty control predicate must pass deferred_control=true to validator");
 }
 
+void TestSpeculativeReachabilityDefiniteVsSpeculative() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+
+  // Subtest A: entry splits on UndefU1 into def_branch and dirty_branch.
+  // dirty_branch branches on GPU-dirty predicate to spec_only (S_spec) and merge.
+  // def_branch unconditionally reaches merge and feeds Phi(UndefU32 from def_branch,
+  // dirty load from dirty_branch), whose comparison reaches def_use (S_def).
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 1;
+
+    auto &entry = AddValueBlock(program);
+    auto &def_branch = AddValueBlock(program);
+    auto &dirty_branch = AddValueBlock(program);
+    auto &spec_only = AddValueBlock(program);
+    auto &merge = AddValueBlock(program);
+    auto &def_use = AddValueBlock(program);
+    auto &exit_blk = AddValueBlock(program);
+
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    auto &undef_u1 = entry.AppendNewInst(ValueOpcode::UndefU1);
+    entry.condition = Value(&undef_u1);
+    entry.terminator.kind = TerminatorKind::ConditionalBranch;
+    entry.terminator.true_block = &def_branch;
+    entry.terminator.false_block = &dirty_branch;
+
+    auto &undef_u32 = def_branch.AppendNewInst(ValueOpcode::UndefU32);
+    def_branch.terminator.kind = TerminatorKind::Branch;
+    def_branch.terminator.true_block = &merge;
+
+    auto &dirty_addr = dirty_branch.AppendNewInst(ValueOpcode::GetAddressResource,
+                                                  {Value(0x3000u), Value(0u)});
+    auto &dirty_val = dirty_branch.AppendNewInst(
+        ValueOpcode::LoadAddressU32, {Value(&dirty_addr), Value(0u), Value(0u), Value(true)});
+    dirty_val.SetFlags(MemoryFlags{.index = 0});
+    auto &dirty_cond =
+        dirty_branch.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
+    dirty_branch.condition = Value(&dirty_cond);
+    dirty_branch.terminator.kind = TerminatorKind::ConditionalBranch;
+    dirty_branch.terminator.true_block = &spec_only;
+    dirty_branch.terminator.false_block = &merge;
+
+    spec_only.terminator.kind = TerminatorKind::Branch;
+    spec_only.terminator.true_block = &exit_blk;
+
+    auto &phi = merge.AppendNewInst(ValueOpcode::Phi);
+    phi.AddPhiOperand(&def_branch, Value(&undef_u32));
+    phi.AddPhiOperand(&dirty_branch, Value(&dirty_val));
+    auto &merge_cond = merge.AppendNewInst(ValueOpcode::IEqual32, {Value(3u), Value(&phi)});
+    merge.condition = Value(&merge_cond);
+    merge.terminator.kind = TerminatorKind::ConditionalBranch;
+    merge.terminator.true_block = &def_use;
+    merge.terminator.false_block = &exit_blk;
+
+    def_use.terminator.kind = TerminatorKind::Branch;
+    def_use.terminator.true_block = &exit_blk;
+    exit_blk.terminator.kind = TerminatorKind::Return;
+
+    // Source 0 = S_spec (used only in spec_only), Source 1 = S_def (used in def_use).
+    for (uint32_t s = 0; s < 2u; ++s) {
+      DescriptorSource ds;
+      ds.dword_count = 4u;
+      ds.dwords = {Value(0x4000u + s * 0x100u), Value(4u << 16u), Value(16u), Value(0u)};
+      program.descriptor_sources.push_back(ds);
+      program.info.buffers.push_back({.source = s, .max_byte_extent = 4u, .written = true});
+    }
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0u});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 1u});
+    auto &h0 = spec_only.AppendNewInst(ValueOpcode::GetBufferResource,
+                                       {Value(0u), Value(0u), Value(0u), Value(0u)}, 0u);
+    auto &st0 = spec_only.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h0), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)});
+    st0.SetFlags(MemoryFlags{.index = 1u});
+    auto &h1 = def_use.AppendNewInst(ValueOpcode::GetBufferResource,
+                                     {Value(0u), Value(0u), Value(0u), Value(0u)}, 1u);
+    auto &st1 = def_use.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h1), Value(0u), Value(0u), Value(0u), Value(2u), Value(true)});
+    st1.SetFlags(MemoryFlags{.index = 2u});
+
+    auto plan = Extract(program);
+
+    struct State {
+      bool dirty = true;
+    } state;
+    FakeGuestMemory fake(
+        +[](void *, uint64_t address, std::span<uint32_t> words) {
+          if (address == 0x3000u) {
+            words[0] = 1u;
+            return true;
+          }
+          return false;
+        },
+        &state,
+        +[](void *ud, uint64_t address) {
+          return static_cast<State *>(ud)->dirty && address == 0x3000u;
+        });
+
+    const std::array<uint32_t, 1> ud{0u};
+    SrtRuntime runtime{.user_data = ud};
+    std::vector<uint32_t> flat;
+    bool deferred = false;
+
+    state.dirty = true;
+    Check(WalkSrt(plan, runtime, flat, nullptr, &deferred) && deferred,
+          "dirty predicate must defer control read");
+    Check(WalkedActive(plan, 1u) && !WalkedActiveSpeculative(plan, 1u),
+          "definitely reachable S_def must not be marked speculative");
+    Check(WalkedActive(plan, 0u) && WalkedActiveSpeculative(plan, 0u),
+          "speculatively reachable S_spec must be marked speculative");
+
+    deferred = false;
+    state.dirty = false;
+    Check(WalkSrt(plan, runtime, flat, nullptr, &deferred) && !deferred,
+          "clean predicate must not defer control read");
+    Check(WalkedActive(plan, 1u) && !WalkedActiveSpeculative(plan, 1u) &&
+              WalkedActive(plan, 0u) && !WalkedActiveSpeculative(plan, 0u),
+          "clean walk must mark all active sources definite");
+  }
+
+  // Subtest B: cached deferred-unknown predicate reused in a second block must still mark
+  // the second block's targets as speculative.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 1;
+
+    auto &entry = AddValueBlock(program);
+    auto &b1 = AddValueBlock(program);
+    auto &s1 = AddValueBlock(program);
+    auto &b2 = AddValueBlock(program);
+    auto &s2 = AddValueBlock(program);
+    auto &end = AddValueBlock(program);
+
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    auto &undef_u1 = entry.AppendNewInst(ValueOpcode::UndefU1);
+    auto &dirty_addr = entry.AppendNewInst(ValueOpcode::GetAddressResource,
+                                           {Value(0x3100u), Value(0u)});
+    auto &dirty_val = entry.AppendNewInst(
+        ValueOpcode::LoadAddressU32, {Value(&dirty_addr), Value(0u), Value(0u), Value(true)});
+    dirty_val.SetFlags(MemoryFlags{.index = 0});
+    auto &shared_cond =
+        entry.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
+    entry.condition = Value(&undef_u1);
+    entry.terminator.kind = TerminatorKind::ConditionalBranch;
+    entry.terminator.true_block = &b1;
+    entry.terminator.false_block = &b2;
+
+    b1.condition = Value(&shared_cond);
+    b1.terminator.kind = TerminatorKind::ConditionalBranch;
+    b1.terminator.true_block = &s1;
+    b1.terminator.false_block = &end;
+    s1.terminator.kind = TerminatorKind::Branch;
+    s1.terminator.true_block = &end;
+
+    b2.condition = Value(&shared_cond);
+    b2.terminator.kind = TerminatorKind::ConditionalBranch;
+    b2.terminator.true_block = &s2;
+    b2.terminator.false_block = &end;
+    s2.terminator.kind = TerminatorKind::Branch;
+    s2.terminator.true_block = &end;
+    end.terminator.kind = TerminatorKind::Return;
+
+    for (uint32_t s = 0; s < 2u; ++s) {
+      DescriptorSource ds;
+      ds.dword_count = 4u;
+      ds.dwords = {Value(0x5000u + s * 0x100u), Value(4u << 16u), Value(16u), Value(0u)};
+      program.descriptor_sources.push_back(ds);
+      program.info.buffers.push_back({.source = s, .max_byte_extent = 4u, .written = true});
+      program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = s});
+    }
+    auto &h0 = s1.AppendNewInst(ValueOpcode::GetBufferResource,
+                                {Value(0u), Value(0u), Value(0u), Value(0u)}, 0u);
+    auto &st0 = s1.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h0), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)});
+    st0.SetFlags(MemoryFlags{.index = 1u});
+    auto &h1 = s2.AppendNewInst(ValueOpcode::GetBufferResource,
+                                {Value(0u), Value(0u), Value(0u), Value(0u)}, 1u);
+    auto &st1 = s2.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h1), Value(0u), Value(0u), Value(0u), Value(2u), Value(true)});
+    st1.SetFlags(MemoryFlags{.index = 2u});
+
+    auto plan = Extract(program);
+    FakeGuestMemory fake(
+        nullptr, nullptr,
+        +[](void *, uint64_t address) { return address == 0x3100u; });
+    const std::array<uint32_t, 1> ud{0u};
+    SrtRuntime runtime{.user_data = ud};
+    std::vector<uint32_t> flat;
+    bool deferred = false;
+    Check(WalkSrt(plan, runtime, flat, nullptr, &deferred) && deferred,
+          "shared dirty predicate must defer");
+    Check(WalkedActiveSpeculative(plan, 0u) && WalkedActiveSpeculative(plan, 1u),
+          "reused cached deferred predicate must still mark second branch speculative");
+  }
+
+  // Subtest C: descriptor dword depending on a control_phi is downgraded to speculative
+  // whenever any control read was deferred.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 1;
+
+    auto &entry = AddValueBlock(program);
+    auto &a = AddValueBlock(program);
+    auto &a1 = AddValueBlock(program);
+    auto &b = AddValueBlock(program);
+    auto &m = AddValueBlock(program);
+
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    auto &undef_u1 = entry.AppendNewInst(ValueOpcode::UndefU1);
+    entry.condition = Value(&undef_u1);
+    entry.terminator.kind = TerminatorKind::ConditionalBranch;
+    entry.terminator.true_block = &a;
+    entry.terminator.false_block = &b;
+
+    auto &dirty_addr = a.AppendNewInst(ValueOpcode::GetAddressResource, {Value(0x3200u), Value(0u)});
+    auto &dirty_val = a.AppendNewInst(
+        ValueOpcode::LoadAddressU32, {Value(&dirty_addr), Value(0u), Value(0u), Value(true)});
+    dirty_val.SetFlags(MemoryFlags{.index = 0});
+    auto &dirty_cond = a.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
+    a.condition = Value(&dirty_cond);
+    a.terminator.kind = TerminatorKind::ConditionalBranch;
+    a.terminator.true_block = &a1;
+    a.terminator.false_block = &m;
+
+    a1.terminator.kind = TerminatorKind::Branch;
+    a1.terminator.true_block = &m;
+
+    b.terminator.kind = TerminatorKind::Branch;
+    b.terminator.true_block = &m;
+
+    m.terminator.kind = TerminatorKind::Return;
+
+    auto &phi_base = m.AppendNewInst(ValueOpcode::Phi);
+    phi_base.AddPhiOperand(&a, Value(0x6000u));
+    phi_base.AddPhiOperand(&a1, Value(0x6000u));
+    phi_base.AddPhiOperand(&b, Value(0x6000u));
+
+    DescriptorSource ds;
+    ds.dword_count = 4u;
+    ds.dwords = {Value(&phi_base), Value(4u << 16u), Value(16u), Value(0u)};
+    program.descriptor_sources.push_back(ds);
+    program.info.buffers.push_back({.source = 0u, .max_byte_extent = 4u, .written = true});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0u});
+    auto &h0 = m.AppendNewInst(ValueOpcode::GetBufferResource,
+                               {Value(0u), Value(0u), Value(0u), Value(0u)}, 0u);
+    auto &st0 = m.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h0), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)});
+    st0.SetFlags(MemoryFlags{.index = 1u});
+
+    // Manually attach control_phi_predecessors on the extracted plan for phi_base.
+    auto plan = Extract(program);
+    const Inst *cloned_phi = plan.descriptor_sources[0].dwords[0].TryInstruction();
+    if (cloned_phi != nullptr && cloned_phi->GetOpcode() == ValueOpcode::Phi) {
+      plan.control_phi_predecessors[cloned_phi] = {1u, 2u, 3u};
+      CompileSrtWalker(plan);
+      FakeGuestMemory fake(
+          nullptr, nullptr,
+          +[](void *, uint64_t address) { return address == 0x3200u; });
+      const std::array<uint32_t, 1> ud{0u};
+      SrtRuntime runtime{.user_data = ud};
+      std::vector<uint32_t> flat;
+      bool deferred = false;
+      Check(WalkSrt(plan, runtime, flat, nullptr, &deferred) && deferred,
+            "control_phi descriptor subtest must defer");
+      Check(WalkedActive(plan, 0u) && WalkedActiveSpeculative(plan, 0u),
+            "descriptor depending on control_phi must be downgraded to speculative when any control read defers");
+    }
+  }
+
+  // Subtest D: no-op diamond on a GPU-dirty predicate skips evaluating the predicate.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 1;
+
+    auto &entry = AddValueBlock(program);
+    auto &empty_pass = AddValueBlock(program);
+    auto &post = AddValueBlock(program);
+
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    auto &dirty_addr =
+        entry.AppendNewInst(ValueOpcode::GetAddressResource, {Value(0x3300u), Value(0u)});
+    auto &dirty_val = entry.AppendNewInst(
+        ValueOpcode::LoadAddressU32, {Value(&dirty_addr), Value(0u), Value(0u), Value(true)});
+    dirty_val.SetFlags(MemoryFlags{.index = 0});
+    auto &dirty_cond =
+        entry.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
+    entry.condition = Value(&dirty_cond);
+    entry.terminator.kind = TerminatorKind::ConditionalBranch;
+    entry.terminator.true_block = &empty_pass;
+    entry.terminator.false_block = &post;
+
+    empty_pass.terminator.kind = TerminatorKind::Branch;
+    empty_pass.terminator.true_block = &post;
+    post.terminator.kind = TerminatorKind::Return;
+
+    DescriptorSource ds;
+    ds.dword_count = 4u;
+    ds.dwords = {Value(0x7000u), Value(4u << 16u), Value(16u), Value(0u)};
+    program.descriptor_sources.push_back(ds);
+    program.info.buffers.push_back({.source = 0u, .max_byte_extent = 4u, .written = true});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0u});
+    auto &h0 = post.AppendNewInst(ValueOpcode::GetBufferResource,
+                                  {Value(0u), Value(0u), Value(0u), Value(0u)}, 0u);
+    auto &st0 = post.AppendNewInst(
+        ValueOpcode::StoreBufferU32, {Value(&h0), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)});
+    st0.SetFlags(MemoryFlags{.index = 1u});
+
+    auto plan = Extract(program);
+    uint32_t dirty_checks = 0;
+    FakeGuestMemory fake(
+        nullptr, &dirty_checks,
+        +[](void *ud, uint64_t address) {
+          if (address == 0x3300u) ++*static_cast<uint32_t *>(ud);
+          return address == 0x3300u;
+        });
+    const std::array<uint32_t, 1> ud{0u};
+    SrtRuntime runtime{.user_data = ud};
+    std::vector<uint32_t> flat;
+    bool deferred = false;
+    Check(WalkSrt(plan, runtime, flat, nullptr, &deferred) && !deferred && dirty_checks == 0u,
+          "no-op diamond must skip evaluating GPU-dirty control predicate");
+    Check(WalkedActive(plan, 0u) && !WalkedActiveSpeculative(plan, 0u),
+          "post-diamond source must be definitely active");
+  }
+}
+
 namespace Common {
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }
@@ -3012,6 +3350,7 @@ int main() {
   TestIndirectBoundedTableLargeHashIntern();
   TestRangeSetFindGapContaining();
   TestSpeculativeValidatorDeferredControlScope();
+  TestSpeculativeReachabilityDefiniteVsSpeculative();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

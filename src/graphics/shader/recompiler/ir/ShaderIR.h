@@ -821,6 +821,8 @@ struct ResourcePlan {
 	uint32_t                              srt_user_data     = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures      = 0; // Scratch offset of loaded addresses.
 	uint32_t                              srt_control_phase = 0; // Scratch byte active during control-flow walk.
+	uint32_t                              srt_cond_deferred = 0; // Scratch byte set when a control predicate defers a GPU-dirty read.
+	uint32_t                              srt_any_deferred  = 0; // Scratch byte set when any control read was deferred in this walk.
 	uint32_t                              srt_ret_offset    = 0; // Code offset of shared thunk return.
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;

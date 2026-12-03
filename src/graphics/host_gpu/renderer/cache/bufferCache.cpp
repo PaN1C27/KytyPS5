@@ -322,6 +322,32 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	});
 }
 
+void BufferCache::ReadMemoryExactPages(uint64_t vaddr, uint64_t size) {
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
+		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     vaddr, size);
+	}
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size] {
+		auto&      buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+		const auto start =
+		    std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer.CpuAddress());
+		const auto end = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE),
+		                          buffer.CpuAddress() + buffer.Size());
+		if (IsRegionGpuModified(start, end - start)) {
+			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
+				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+			}
+		}
+		if (HasGpuDirtyBytes(vaddr, size)) {
+			const auto tick = m_scheduler.CurrentTick();
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+		}
+	});
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;

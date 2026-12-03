@@ -2711,8 +2711,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
 	       keep_payload_scalar_reads_on_gpu, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_ret_offset, srt_scratch,
-	       material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_cond_deferred, srt_any_deferred,
+	       srt_ret_offset, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

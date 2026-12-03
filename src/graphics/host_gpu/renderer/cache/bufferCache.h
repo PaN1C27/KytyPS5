@@ -56,6 +56,7 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	void                   ReadMemoryExactPages(uint64_t vaddr, uint64_t size);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -87,6 +88,14 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	template <typename Func>
+	void ForEachGpuDirtyRange(uint64_t vaddr, uint64_t size, Func&& func) const {
+		std::shared_lock lock(m_gpu_modified_mutex);
+		m_gpu_modified_ranges.ForEachInRange(vaddr, size, func);
+		if (!m_gpu_downloading_ranges.Empty()) {
+			m_gpu_downloading_ranges.ForEachInRange(vaddr, size, func);
+		}
+	}
 	[[nodiscard]] bool FindCleanRange(uint64_t vaddr, uint64_t size, uint64_t bound_lo,
 	                                  uint64_t bound_hi, uint64_t& out_lo,
 	                                  uint64_t& out_hi) const;

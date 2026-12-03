@@ -15867,7 +15867,7 @@ public:
   void CheckSpeculativeSnapshotValidation() {
     constexpr const char *name = "SpeculativeSnapshotValidation";
     constexpr uintptr_t base = 0x00000002050c0000ull;
-    constexpr uint64_t allocation_size = 0x20000;
+    constexpr uint64_t allocation_size = 0x60000;
     constexpr uint64_t page_size = 0x10000;
 
     EnsureRuntimeContext();
@@ -16061,6 +16061,206 @@ public:
       Require(name, "unmapped indirect buffer child rejected when deferred_control=false",
               !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, false),
               "speculative workgroup_axis indirect buffer must still be validated");
+    }
+
+    // Test 5: Definite vs speculative written buffer overlapping a GPU-modified TextureCache image.
+    {
+      namespace IR = ShaderRecompiler::IR;
+      using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+      const uint64_t gpu_img_addr = base + 0x10000u;
+      // Mark the cached depth image at depth_addr (base + 0x10000) GPU-modified.
+      context.GetGpu().SendCommandSync([&] {
+        auto &tc = context.GetTextureCache();
+        const auto ids = TextureCacheTestAccess::FindImages(tc, gpu_img_addr, 64u * 64u * 4u);
+        Require(name, "find depth image for gpu-mod mark", !ids.empty(),
+                "expected cached depth image at gpu_img_addr");
+        tc.GetImage(ids[0]).MarkGpuModified();
+        Require(name, "depth image is gpu-modified",
+                tc.HasGpuModifiedImageInRegion(gpu_img_addr, 0x4000u),
+                "expected HasGpuModifiedImageInRegion to return true");
+      });
+
+      // Build a plan with S_def (definitely reached) and S_spec (reached only via deferred branch).
+      IR::Program program;
+      program.stage = ShaderType::Compute;
+      program.srt_plan_complete = true;
+      program.resource_tracking_complete = true;
+      program.user_data_count = 1u;
+
+      auto &entry = program.blocks.emplace_back(
+          program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+      entry->id = 0u;
+      auto &def_blk = program.blocks.emplace_back(
+          program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+      def_blk->id = 1u;
+      auto &dirty_blk = program.blocks.emplace_back(
+          program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+      dirty_blk->id = 2u;
+      auto &spec_blk = program.blocks.emplace_back(
+          program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+      spec_blk->id = 3u;
+      auto &end_blk = program.blocks.emplace_back(
+          program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+      end_blk->id = 4u;
+
+      program.memory_info.push_back({.kind = IR::ResourceKind::ScalarAddress});
+      auto &undef_u1 = entry->AppendNewInst(IR::ValueOpcode::UndefU1);
+      entry->condition = IR::Value(&undef_u1);
+      entry->terminator.kind = TerminatorKind::ConditionalBranch;
+      entry->terminator.true_block = def_blk;
+      entry->terminator.false_block = dirty_blk;
+
+      def_blk->terminator.kind = TerminatorKind::Branch;
+      def_blk->terminator.true_block = end_blk;
+
+      // GPU-dirty control read at base + 0x20000 (which we mark GPU-modified below).
+      const uint64_t ctrl_addr = base + 0x20000u;
+      auto &c_addr = dirty_blk->AppendNewInst(
+          IR::ValueOpcode::GetAddressResource,
+          {IR::Value(static_cast<uint32_t>(ctrl_addr)),
+           IR::Value(static_cast<uint32_t>(ctrl_addr >> 32u))});
+      auto &c_val = dirty_blk->AppendNewInst(
+          IR::ValueOpcode::LoadAddressU32,
+          {IR::Value(&c_addr), IR::Value(0u), IR::Value(0u), IR::Value(true)});
+      c_val.SetFlags(IR::MemoryFlags{.index = 0u});
+      auto &c_cond = dirty_blk->AppendNewInst(IR::ValueOpcode::INotEqual32,
+                                              {IR::Value(&c_val), IR::Value(0u)});
+      dirty_blk->condition = IR::Value(&c_cond);
+      dirty_blk->terminator.kind = TerminatorKind::ConditionalBranch;
+      dirty_blk->terminator.true_block = spec_blk;
+      dirty_blk->terminator.false_block = end_blk;
+      spec_blk->terminator.kind = TerminatorKind::Branch;
+      spec_blk->terminator.true_block = end_blk;
+      end_blk->terminator.kind = TerminatorKind::Return;
+
+      const auto make_vsharp_src = [](uint64_t addr, uint32_t records) {
+        IR::DescriptorSource ds;
+        ds.dword_count = 4u;
+        ds.dwords = {
+            IR::Value(static_cast<uint32_t>(addr)),
+            IR::Value(static_cast<uint32_t>((addr >> 32u) & 0xffffu) | (4u << 16u)),
+            IR::Value(records),
+            IR::Value((static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u) | 0x0facu),
+        };
+        return ds;
+      };
+      // Source 0 (def_blk) points at gpu_img_addr; Source 1 (spec_blk) points at base (clean).
+      program.descriptor_sources.push_back(make_vsharp_src(gpu_img_addr, 0x1000u));
+      program.descriptor_sources.push_back(make_vsharp_src(base, 0x100u));
+      program.info.buffers.push_back({.source = 0u, .max_byte_extent = 4u, .written = true});
+      program.info.buffers.push_back({.source = 1u, .max_byte_extent = 4u, .written = true});
+      program.memory_info.push_back({.kind = IR::ResourceKind::Buffer, .resource = 0u});
+      program.memory_info.push_back({.kind = IR::ResourceKind::Buffer, .resource = 1u});
+      auto &hd = def_blk->AppendNewInst(IR::ValueOpcode::GetBufferResource,
+                                        {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)}, 0u);
+      auto &sd = def_blk->AppendNewInst(
+          IR::ValueOpcode::StoreBufferU32,
+          {IR::Value(&hd), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(1u), IR::Value(true)});
+      sd.SetFlags(IR::MemoryFlags{.index = 1u});
+      auto &hs = spec_blk->AppendNewInst(IR::ValueOpcode::GetBufferResource,
+                                         {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)}, 1u);
+      auto &ss = spec_blk->AppendNewInst(
+          IR::ValueOpcode::StoreBufferU32,
+          {IR::Value(&hs), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(2u), IR::Value(true)});
+      ss.SetFlags(IR::MemoryFlags{.index = 2u});
+
+      auto plan = IR::ExtractResourcePlan(program);
+      context.GetGpu().SendCommandSync([&] {
+        // Mark ctrl_addr GPU-modified so WalkSrt defers the control read.
+        const uint32_t marker = 1u;
+        context.GetBufferCache().WriteData(ctrl_addr, &marker, sizeof(marker));
+        const std::array<uint32_t, 1> ud{0u};
+        IR::SrtRuntime runtime{.user_data = ud};
+        std::vector<uint32_t> flat;
+        bool deferred = false;
+        Require(name, "walk definite vs speculative buffer",
+                IR::WalkSrt(plan, runtime, flat, nullptr, &deferred) && deferred &&
+                    !IR::WalkedActiveSpeculative(plan, 0u) &&
+                    IR::WalkedActiveSpeculative(plan, 1u),
+                "expected S0 definite and S1 speculative after deferred control read");
+
+        IR::ResourceSnapshot snapshot;
+        snapshot.buffers.resize(2u);
+        Require(name, "walked buffer descriptors",
+                IR::WalkedDescriptor(plan, 0u, snapshot.buffers[0]) &&
+                    IR::WalkedDescriptor(plan, 1u, snapshot.buffers[1]),
+                "failed to extract walked buffer descriptors");
+        IR::ResourceSpecialization spec;
+        spec.buffers.resize(2u);
+
+        // S0 (definite) overlaps GPU-modified image, S1 (speculative) does not -> accepted!
+        Require(name, "definite written buffer over gpu-mod image accepted",
+                context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+                "definitely-active written buffer overlapping GPU-modified image should be accepted");
+
+        // Now point S1 (speculative) at gpu_img_addr -> must be rejected!
+        snapshot.buffers[1] = snapshot.buffers[0];
+        Require(name, "speculative written buffer over gpu-mod image rejected",
+                !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
+                "speculative written buffer overlapping GPU-modified image must be rejected");
+      });
+    }
+
+    // Test 6: Exact-page GPU-dirty ImageHeap::Refresh downloads only the dirty table page and
+    // does NOT widen to DownloadWindowSize (leaving neighbor GPU-dirty range untouched).
+    {
+      namespace IR = ShaderRecompiler::IR;
+      constexpr uint64_t heap_table = base + 0x20000u;
+      constexpr uint64_t heap_size = 0xe800u; // 15 tracker pages
+      constexpr uint64_t neighbor_addr = base + 0x40000u; // same buffer, inside 8 MiB window
+      constexpr uint64_t neighbor_size = 0x4000u;
+
+      context.GetGpu().SendCommandSync([&] {
+        auto &buffers = context.GetBufferCache();
+        auto &heap = context.GetImageHeap();
+        // Ensure one BufferCache buffer spans both heap_table and neighbor_addr.
+        (void)buffers.FindBuffer(heap_table, (neighbor_addr + neighbor_size) - heap_table);
+
+        IR::ImageResource sampled{};
+        sampled.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        IR::ImageHeapView view{};
+        const IR::ImageHeapRequest req{heap_table, heap_size, 32u, 0u, heap_size / 32u, &sampled};
+
+        heap.BeginDraw();
+        Require(name, "initial exact-page heap acquire", heap.Acquire(req, view),
+                "initial ImageHeap::Acquire failed");
+
+        // GPU-write a valid 32-byte T# at offset 0 of heap_table AND GPU-write neighbor_addr.
+        const auto tsharp = make_tsharp(base, 64u, 64u, Prospero::BufferFormat::k8_8_8_8UNorm,
+                                        Prospero::TileMode::kLinear,
+                                        IR::ShaderImageIdentitySwizzle);
+        buffers.WriteData(heap_table, tsharp.dwords.data(), sizeof(uint32_t) * 8u);
+        const std::array<uint32_t, 4> neighbor_data{0x11223344u, 0x55667788u, 0x99aabbcdu, 0xdeadbeefu};
+        buffers.WriteData(neighbor_addr, neighbor_data.data(), sizeof(neighbor_data));
+        Require(name, "both ranges gpu-dirty before refresh",
+                buffers.HasGpuDirtyBytes(heap_table, 32u) &&
+                    buffers.HasGpuDirtyBytes(neighbor_addr, sizeof(neighbor_data)),
+                "expected both table page 0 and neighbor to be GPU-dirty");
+
+        heap.BeginDraw();
+        Require(name, "gpu-dirty exact-page heap acquire",
+                heap.Acquire(req, view) && view.kinds.size() == 1u,
+                "ImageHeap::Refresh missed GPU-written T# at offset 0");
+        Require(name, "table page 0 downloaded without widening to neighbor",
+                !buffers.HasGpuDirtyBytes(heap_table, 32u) &&
+                    buffers.HasGpuDirtyBytes(neighbor_addr, sizeof(neighbor_data)),
+                "ImageHeap::Refresh widened download to neighbor outside dirty table page");
+
+        // Verify CPU write to a later page of the table (page 2) still triggers refresh cleanly.
+        const uint64_t later_offset = 0x8000u;
+        const auto tsharp2 = make_tsharp(base, 32u, 32u, Prospero::BufferFormat::k8_8_8_8UInt,
+                                         Prospero::TileMode::kLinear,
+                                         IR::ShaderImageIdentitySwizzle);
+        Libs::LibKernel::Memory::WriteBacking(heap_table + later_offset, tsharp2.dwords.data(),
+                                              sizeof(uint32_t) * 8u);
+        Require(name, "cpu invalidate later table page",
+                context.InvalidateMemory(heap_table + later_offset, sizeof(uint32_t) * 8u),
+                "InvalidateMemory failed on later table page");
+        heap.BeginDraw();
+        Require(name, "later table page refreshed",
+                heap.Acquire(req, view) && view.kinds.size() == 2u,
+                "CPU write to later page was not detected after GPU-dirty exact-page refresh");
+      });
     }
 
     context.GetGpu().SendCommandSync([&] {

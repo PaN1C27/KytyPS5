@@ -108,7 +108,9 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
+bool WalkedActiveSpeculative(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+bool WalkedImageActiveSpeculative(const ResourcePlan& plan, uint32_t image);
 struct SrtWalkerFaultInfo {
 	uint32_t load_length = 0;
 	uint64_t abort_rip   = 0;

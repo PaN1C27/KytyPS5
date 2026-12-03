@@ -964,8 +964,8 @@ private:
 	void Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
 	void Store(const Node& node);
 	void EmitNode(uint32_t index);
-	void EmitRead(const Node& node);
-	void EmitStrict(const Node& node);
+	void EmitRead(const Node& node, const Xbyak::Label& unknown);
+	void EmitStrict(const Node& node, const Xbyak::Label& unknown);
 
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
@@ -979,7 +979,7 @@ private:
 	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
 	uint32_t m_shader_base = 0, m_clean_cache = 0, m_reach = 0, m_states = 0, m_states_end = 0,
-	         m_control_phase = 0, m_bias = 0;
+	         m_control_phase = 0, m_cond_deferred = 0, m_any_deferred = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
 	bool     m_body = true;
 };
@@ -1665,6 +1665,10 @@ void WalkerCompiler::Layout() {
 	m_states_end             = offset;
 	m_control_phase          = offset++;
 	m_plan.srt_control_phase = m_control_phase;
+	m_cond_deferred          = offset++;
+	m_plan.srt_cond_deferred = m_cond_deferred;
+	m_any_deferred           = offset++;
+	m_plan.srt_any_deferred  = m_any_deferred;
 	offset                   = (offset + 7u) & ~7u;
 	for (auto& [pair, slot]: m_bases) {
 		slot = offset;
@@ -1772,132 +1776,179 @@ void WalkerCompiler::Store(const Node& node) {
 }
 
 void WalkerCompiler::EmitNode(uint32_t index) {
-	auto&       c     = m_code;
-	auto&       node  = m_nodes[index];
-	const auto& args  = node.args;
-	const auto  state = c.byte[At(node.state)];
+	auto&        c     = m_code;
+	auto&        node  = m_nodes[index];
+	const auto&  args  = node.args;
+	const auto   state = c.byte[At(node.state)];
+	Xbyak::Label compute, node_unknown;
 	c.L(node.label);
 	c.cmp(state, 0);
+	c.je(compute, Near);
+	c.cmp(state, 4);
 	c.jne(m_ret, Near);
+	c.mov(c.byte[At(m_cond_deferred)], 1);
+	c.jmp(m_ret, Near);
+	c.L(compute);
 	c.mov(state, 1);
 	if (node.result != Operand {Kind::Node, index}) {
 		// A cycle referenced this value before it folded to another operand.
-		Fetch(node.result, m_ret);
+		Fetch(node.result, node_unknown);
 		Store(node);
-		return;
-	}
-	switch (node.inst->GetOpcode()) {
-		case ValueOpcode::Phi: {
-			// Only predecessors reached by this walk contribute, and they must agree. The state is 3
-			// once one of them has stored the value; callers read it like 1, as unknown.
-			const auto& blocks = m_plan.control_phi_predecessors.at(node.inst);
-			for (size_t i = 0; i < args.size(); ++i) {
-				Xbyak::Label next, first;
-				c.cmp(c.byte[At(m_reach + blocks[i])], 0);
-				c.je(next, Near);
-				Fetch(args[i], m_ret);
-				c.cmp(state, 1);
-				c.je(first, Near);
-				c.cmp(c.rax, c.qword[At(node.slot)]);
-				c.jne(m_ret, Near);
-				c.jmp(next, Near);
-				c.L(first);
-				c.mov(c.qword[At(node.slot)], c.rax);
-				c.mov(state, 3);
-				c.L(next);
-			}
-			c.cmp(state, 3);
-			c.jne(m_ret, Near);
-			c.mov(state, 2);
-			c.ret();
-			return;
-		}
-		case ValueOpcode::LoadAddressU32:
-		case ValueOpcode::ReadConstBuffer:
-		case ValueOpcode::LoadBufferU32:
-		case ValueOpcode::CompositeExtractU32x2:
-		case ValueOpcode::CompositeExtractU32x3:
-		case ValueOpcode::CompositeExtractU32x4: EmitRead(node); return;
-		case ValueOpcode::SelectU1:
-		case ValueOpcode::SelectU32:
-		case ValueOpcode::SelectF32: {
-			Xbyak::Label other;
-			Fetch(args[0], m_ret);
-			c.test(c.rax, c.rax);
-			c.jz(other, Near);
-			Fetch(args[1], m_ret);
-			Store(node);
-			c.L(other);
-			Fetch(args[2], m_ret);
-			Store(node);
-			return;
-		}
-		case ValueOpcode::ULessThan32:
-		case ValueOpcode::ULessThanEqual32:
-		case ValueOpcode::UGreaterThanEqual32: {
-			const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
-			Xbyak::Label bound_zero;
-			Fetch(args[0], m_ret);
-			c.test(c.eax, c.eax);
-			c.jz(bound_zero, Near);
-			Branch(args[1], m_ret);
-			Load(c.rax, args[0]);
-			Load(c.rcx, args[1]);
-			// ULT tests other < bound; ULE (bound <= other) and UGE (other >= bound) share setae.
-			c.cmp(c.ecx, c.eax);
-			Set(less ? &Xbyak::CodeGenerator::setb : &Xbyak::CodeGenerator::setae);
-			Store(node);
-			c.L(bound_zero);
-			c.mov(c.eax, uint32_t {!less});
-			Store(node);
-			return;
-		}
-		case ValueOpcode::LogicalOr:
-		case ValueOpcode::LogicalAnd: {
-			const bool conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
-			Xbyak::Label unknown_left, refine, decided;
-			const auto decide = [&] {
-				if (conjunction) {
-					c.jz(decided, Near);
-				} else {
-					c.jnz(decided, Near);
+	} else {
+		switch (node.inst->GetOpcode()) {
+			case ValueOpcode::Phi: {
+				// Only predecessors reached by this walk contribute, and they must agree. The state is 3
+				// once one of them has stored the value; callers read it like 1, as unknown.
+				const auto& blocks = m_plan.control_phi_predecessors.at(node.inst);
+				// Pass 1: a definitely-reached Unknown predecessor makes the Phi definitely unknown
+				// without setting m_cond_deferred or evaluating speculative predecessors.
+				for (size_t i = 0; i < args.size(); ++i) {
+					if (args[i].kind != Kind::Unknown) continue;
+					c.cmp(c.byte[At(m_reach + blocks[i])], 2);
+					c.je(m_ret, Near);
 				}
-			};
-			Branch(args[0], unknown_left);
-			if (args[0].kind != Kind::Unknown) {
-				Load(c.rax, args[0]);
-				c.test(c.rax, c.rax);
-				decide();
-				Fetch(args[1], m_ret);
-				c.test(c.rax, c.rax);
-				Set(&Xbyak::CodeGenerator::setne);
-				Store(node);
+				// Pass 2: evaluate definitely-reached predecessors (m_reach == 2) first.
+				for (size_t i = 0; i < args.size(); ++i) {
+					if (args[i].kind == Kind::Unknown) continue;
+					Xbyak::Label next, first;
+					c.cmp(c.byte[At(m_reach + blocks[i])], 2);
+					c.jne(next, Near);
+					Fetch(args[i], node_unknown);
+					c.cmp(state, 1);
+					c.je(first, Near);
+					c.cmp(c.rax, c.qword[At(node.slot)]);
+					c.jne(node_unknown, Near);
+					c.jmp(next, Near);
+					c.L(first);
+					c.mov(c.qword[At(node.slot)], c.rax);
+					c.mov(state, 3);
+					c.L(next);
+				}
+				// Pass 3: evaluate speculatively-reached predecessors (m_reach == 1).
+				// Any unknown or disagreement from a speculative predecessor marks m_cond_deferred = 1.
+				Xbyak::Label spec_unknown;
+				for (size_t i = 0; i < args.size(); ++i) {
+					Xbyak::Label next, first;
+					c.cmp(c.byte[At(m_reach + blocks[i])], 1);
+					c.jne(next, Near);
+					if (args[i].kind == Kind::Unknown) {
+						c.jmp(spec_unknown, Near);
+					} else {
+						Fetch(args[i], spec_unknown);
+						c.cmp(state, 1);
+						c.je(first, Near);
+						c.cmp(c.rax, c.qword[At(node.slot)]);
+						c.jne(spec_unknown, Near);
+						c.jmp(next, Near);
+						c.L(first);
+						c.mov(c.qword[At(node.slot)], c.rax);
+						c.mov(state, 3);
+					}
+					c.L(next);
+				}
+				c.cmp(state, 3);
+				c.jne(node_unknown, Near);
+				c.mov(state, 2);
+				c.ret();
+				if (!args.empty()) {
+					c.L(spec_unknown);
+					c.mov(c.byte[At(m_cond_deferred)], 1);
+					c.jmp(node_unknown, Near);
+				}
+				break;
 			}
-			c.L(unknown_left);
-			if (MayBeUnknown(args[0])) {
-				// Without the left side only a deciding right side, or a conjunction's zero
-				// refined right side, is known.
-				if (args[1].kind != Kind::Unknown) {
-					Fetch(args[1], refine);
+			case ValueOpcode::LoadAddressU32:
+			case ValueOpcode::ReadConstBuffer:
+			case ValueOpcode::LoadBufferU32:
+			case ValueOpcode::CompositeExtractU32x2:
+			case ValueOpcode::CompositeExtractU32x3:
+			case ValueOpcode::CompositeExtractU32x4: EmitRead(node, node_unknown); break;
+			case ValueOpcode::SelectU1:
+			case ValueOpcode::SelectU32:
+			case ValueOpcode::SelectF32: {
+				Xbyak::Label other;
+				Fetch(args[0], node_unknown);
+				c.test(c.rax, c.rax);
+				c.jz(other, Near);
+				Fetch(args[1], node_unknown);
+				Store(node);
+				c.L(other);
+				Fetch(args[2], node_unknown);
+				Store(node);
+				break;
+			}
+			case ValueOpcode::ULessThan32:
+			case ValueOpcode::ULessThanEqual32:
+			case ValueOpcode::UGreaterThanEqual32: {
+				const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
+				Xbyak::Label bound_zero;
+				Fetch(args[0], node_unknown);
+				c.test(c.eax, c.eax);
+				c.jz(bound_zero, Near);
+				Branch(args[1], node_unknown);
+				Load(c.rax, args[0]);
+				Load(c.rcx, args[1]);
+				// ULT tests other < bound; ULE (bound <= other) and UGE (other >= bound) share setae.
+				c.cmp(c.ecx, c.eax);
+				Set(less ? &Xbyak::CodeGenerator::setb : &Xbyak::CodeGenerator::setae);
+				Store(node);
+				c.L(bound_zero);
+				c.mov(c.eax, uint32_t {!less});
+				Store(node);
+				break;
+			}
+			case ValueOpcode::LogicalOr:
+			case ValueOpcode::LogicalAnd: {
+				const bool conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
+				Xbyak::Label unknown_left, refine, decided;
+				const auto decide = [&] {
+					if (conjunction) {
+						c.jz(decided, Near);
+					} else {
+						c.jnz(decided, Near);
+					}
+				};
+				Branch(args[0], unknown_left);
+				if (args[0].kind != Kind::Unknown) {
+					Load(c.rax, args[0]);
 					c.test(c.rax, c.rax);
 					decide();
+					Fetch(args[1], node_unknown);
+					c.test(c.rax, c.rax);
+					Set(&Xbyak::CodeGenerator::setne);
+					Store(node);
 				}
-				c.L(refine);
-				Fetch(args[2], m_ret);
-				c.test(c.rax, c.rax);
-				c.jnz(m_ret, Near);
+				c.L(unknown_left);
+				if (MayBeUnknown(args[0])) {
+					// Without the left side only a deciding right side, or a conjunction's zero
+					// refined right side, is known.
+					if (args[1].kind != Kind::Unknown) {
+						Fetch(args[1], refine);
+						c.test(c.rax, c.rax);
+						decide();
+					}
+					c.L(refine);
+					Fetch(args[2], node_unknown);
+					c.test(c.rax, c.rax);
+					c.jnz(node_unknown, Near);
+				}
+				c.L(decided);
+				c.mov(c.eax, uint32_t {!conjunction});
+				Store(node);
+				break;
 			}
-			c.L(decided);
-			c.mov(c.eax, uint32_t {!conjunction});
-			Store(node);
-			return;
+			default: EmitStrict(node, node_unknown); break;
 		}
-		default: EmitStrict(node); return;
 	}
+	c.L(node_unknown);
+	c.cmp(c.byte[At(m_cond_deferred)], 0);
+	c.je(m_ret, Near);
+	c.mov(state, 4);
+	c.jmp(m_ret, Near);
 }
 
 // Raw scalar and uniform DWORD buffer loads; out-of-bounds reads are zero.
-void WalkerCompiler::EmitRead(const Node& node) {
+void WalkerCompiler::EmitRead(const Node& node, const Xbyak::Label& unknown) {
 	auto&       c         = m_code;
 	const Inst* read_inst = nullptr;
 	uint32_t    component = 0u;
@@ -1907,14 +1958,14 @@ void WalkerCompiler::EmitRead(const Node& node) {
 	auto        args   = std::span(node.args);
 	Xbyak::Label zero;
 	if (vector) {
-		Fetch(args[0], m_ret);
+		Fetch(args[0], unknown);
 		c.test(c.rax, c.rax);
 		c.jz(zero, Near);
 		args = args.subspan(1);
-		if (args.empty()) c.jmp(m_ret, Near);
+		if (args.empty()) c.jmp(unknown, Near);
 	}
 	if (!args.empty()) {
-		for (const auto& arg: args) Branch(arg, m_ret);
+		for (const auto& arg: args) Branch(arg, unknown);
 		const auto mem_offset = m_plan.memory_info[read_inst->Flags<MemoryFlags>().index].offset;
 		if (vector) {
 			// args: [0]=word0, [1]=word1, [2]=records, [3]=word3, [4]=index, [5]=voffset, [6]=soffset
@@ -1926,12 +1977,12 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.test(c.r11d, c.r11d);
 			c.jz(unswizzled, Near);
 			c.test(c.r9d, 1u << 15u);
-			c.jnz(m_ret, Near);
+			c.jnz(unknown, Near);
 			c.L(unswizzled);
 
 			Load(c.rcx, args[3]);
 			c.test(c.ecx, 1u << 23u); // ADD_TID_ENABLE
-			c.jnz(m_ret, Near);
+			c.jnz(unknown, Near);
 			c.test(c.ecx, 0xc0000000u); // TYPE != 0
 			c.jnz(zero, Near);
 			c.test(c.ecx, 0x7fu << 12u); // data_format == 0
@@ -1995,7 +2046,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			}
 			c.mov(c.rcx, c.r10);
 			c.shr(c.rcx, 48);
-			c.jnz(m_ret, Near);
+			c.jnz(unknown, Near);
 		} else {
 			const auto immediate = static_cast<int64_t>(static_cast<int32_t>(mem_offset)) & ~int64_t {3};
 			// A constant offset folds into the displacement; r10 = the address.
@@ -2016,7 +2067,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			if (op == ValueOpcode::LoadAddressU32) {
 				c.mov(c.rcx, c.r10);
 				c.shr(c.rcx, 48);
-				c.jnz(m_ret, Near);
+				c.jnz(unknown, Near);
 			} else {
 				Load(c.r11, args[1]);
 				c.shr(c.r11d, 16);
@@ -2046,6 +2097,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		c.mov(c.eax, c.dword[c.r10 + c.rcx]);
 		c.jmp(loaded, Near);
 		c.L(slow_load);
+		c.mov(c.byte[At(node.state)], 4);
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 		c.mov(c.eax, c.dword[c.r10]);
 		c.L(loaded);
@@ -2061,7 +2113,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 	Store(node);
 }
 
-void WalkerCompiler::EmitStrict(const Node& node) {
+void WalkerCompiler::EmitStrict(const Node& node, const Xbyak::Label& unknown) {
 	auto&       c    = m_code;
 	const auto& inst = *node.inst;
 	const auto  check_first = [&](const Operand& arg) {
@@ -2069,10 +2121,10 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 		       (!IsDirectReadInst(*m_nodes[arg.value].inst) && !m_nodes[arg.value].depends_on_phi);
 	};
 	for (const auto& arg: node.args) {
-		if (check_first(arg)) Branch(arg, m_ret);
+		if (check_first(arg)) Branch(arg, unknown);
 	}
 	for (const auto& arg: node.args) {
-		if (!check_first(arg)) Branch(arg, m_ret);
+		if (!check_first(arg)) Branch(arg, unknown);
 	}
 	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
 	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
@@ -2081,7 +2133,7 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 	const auto field = [&](const Xbyak::Reg32& offset, const Xbyak::Reg32& width) {
 		c.lea(c.r10, c.ptr[offset.cvt64() + width.cvt64()]);
 		c.cmp(c.r10, 32);
-		c.ja(m_ret, Near);
+		c.ja(unknown, Near);
 		c.mov(c.r10, c.rcx);
 		c.mov(c.ecx, width);
 		c.mov(c.r11d, 1);
@@ -2175,11 +2227,11 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 		case ValueOpcode::FPRecipIFlag32:
 			// Normal positive powers of two have exact normal reciprocals in every FP mode.
 			c.test(c.eax, 0x807fffffu);
-			c.jnz(m_ret, Near);
+			c.jnz(unknown, Near);
 			c.shr(c.eax, 23);
-			c.jz(m_ret, Near);
+			c.jz(unknown, Near);
 			c.cmp(c.eax, 254);
-			c.jae(m_ret, Near);
+			c.jae(unknown, Near);
 			c.neg(c.eax);
 			c.add(c.eax, 254);
 			c.shl(c.eax, 23);
@@ -2351,36 +2403,50 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	Zero(m_reach, m_states_end - m_reach);
 	c.mov(c.byte[At(m_control_phase)], 0);
+	c.mov(c.byte[At(m_cond_deferred)], 0);
+	c.mov(c.byte[At(m_any_deferred)], 0);
 	c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
 	if (!resources) {
 		for (uint32_t block = 0; block < blocks.size(); ++block)
-			c.mov(c.byte[At(m_reach + block)], 1);
+			c.mov(c.byte[At(m_reach + block)], 2);
 	} else if (!blocks.empty()) {
-		// Reachability grows monotonically. A newly reached predecessor of an evaluated
-		// control Phi restarts the walk with fresh values; a retreating edge resumes at its target.
+		// Reachability grows monotonically (0 unreached, 1 speculative, 2 definite). A newly
+		// reached or upgraded predecessor of an evaluated control Phi restarts the walk with
+		// fresh values; a retreating edge resumes at its target.
 		std::vector<std::vector<uint32_t>> rechecks(blocks.size());
+		std::vector<bool>                  is_phi_pred(blocks.size(), false);
+		for (const auto& [phi_inst, preds]: m_plan.control_phi_predecessors) {
+			(void)phi_inst;
+			for (const auto pred: preds) {
+				if (pred < blocks.size()) is_phi_pred[pred] = true;
+			}
+		}
 		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 			const auto& node = m_nodes[index];
 			if (node.inst->GetOpcode() != ValueOpcode::Phi || node.result != Operand {Kind::Node, index}) continue;
 			for (const auto block: m_plan.control_phi_predecessors.at(node.inst)) rechecks[block].push_back(node.state);
 		}
+		const auto is_empty_passthrough = [&](uint32_t candidate, uint32_t other) {
+			return candidate != other && candidate < blocks.size() &&
+			       !is_phi_pred[candidate] &&
+			       blocks[candidate].sources.empty() &&
+			       blocks[candidate].images.empty() &&
+			       blocks[candidate].srt_reads.empty() &&
+			       blocks[candidate].successors.size() == 1u &&
+			       blocks[candidate].successors[0] == other;
+		};
 		std::vector<Xbyak::Label> starts(blocks.size());
 		c.mov(c.byte[At(m_control_phase)], 1);
-		c.mov(c.byte[At(m_reach)], 1);
+		c.mov(c.byte[At(m_reach)], 2);
 		c.L(pass);
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			Xbyak::Label next;
-			const auto mark = [&](uint32_t target) {
+			const auto mark = [&](uint32_t target, const Xbyak::Reg8& level) {
 				const auto reach = c.byte[At(m_reach + target)];
-				// Reaching a later block without control Phis to recheck only sets its byte.
-				if (target > block && rechecks[target].empty()) {
-					c.mov(reach, 1);
-					return;
-				}
 				Xbyak::Label reached;
-				c.cmp(reach, 0);
-				c.jne(reached, Near);
-				c.mov(reach, 1);
+				c.cmp(reach, level);
+				c.jae(reached, Near);
+				c.mov(reach, level);
 				for (const auto state: rechecks[target]) {
 					c.cmp(c.byte[At(state)], 0);
 					c.jne(reset, Near);
@@ -2391,25 +2457,38 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			const auto& successors = blocks[block].successors;
 			const auto  condition  = conditions[block];
 			c.L(starts[block]);
-			c.cmp(c.byte[At(m_reach + block)], 0);
-			c.je(next, Near);
-			if (condition.kind == Kind::Constant) {
-				mark(successors[condition.value != 0u ? 0 : 1]);
+			c.mov(c.r11b, c.byte[At(m_reach + block)]);
+			c.test(c.r11b, c.r11b);
+			c.jz(next, Near);
+			if (successors.size() == 2u && is_empty_passthrough(successors[0], successors[1])) {
+				mark(successors[1], c.r11b);
+			} else if (successors.size() == 2u && is_empty_passthrough(successors[1], successors[0])) {
+				mark(successors[0], c.r11b);
+			} else if (condition.kind == Kind::Constant) {
+				mark(successors[condition.value != 0u ? 0 : 1], c.r11b);
 			} else {
 				if (condition.kind != Kind::Unknown) {
 					auto&        both = exits.emplace_back();
 					Xbyak::Label other;
+					c.mov(c.byte[At(m_cond_deferred)], 0);
 					Fetch(condition, both);
+					c.mov(c.r11b, c.byte[At(m_reach + block)]);
 					c.test(c.rax, c.rax);
 					c.jz(other, Near);
-					mark(successors[0]);
+					mark(successors[0], c.r11b);
 					c.jmp(next, Near);
 					c.L(other);
-					mark(successors[1]);
+					mark(successors[1], c.r11b);
 					c.jmp(next, Near);
 					c.L(both);
+					c.mov(c.r11b, c.byte[At(m_reach + block)]);
+					Xbyak::Label keep_level;
+					c.cmp(c.byte[At(m_cond_deferred)], 0);
+					c.je(keep_level, Near);
+					c.mov(c.r11b, 1);
+					c.L(keep_level);
 				}
-				for (const auto successor: successors) mark(successor);
+				for (const auto successor: successors) mark(successor, c.r11b);
 			}
 			c.L(next);
 		}
@@ -2436,7 +2515,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			for (const auto slot: blocks[block].srt_reads) flat(slot);
 			c.L(skip);
 		}
-		// A source or image no block lists is always active.
+		// A source or image no block lists is always definitely active (2).
 		for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
 			const bool     image = index >= sources.size();
 			const uint32_t id    = image ? index - static_cast<uint32_t>(sources.size()) : index;
@@ -2445,18 +2524,33 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 				const auto& list = image ? blocks[block].images : blocks[block].sources;
 				if (std::ranges::find(list, id) == list.end()) continue;
 				if (listed) {
-					c.or_(c.al, c.byte[At(m_reach + block)]);
+					c.movzx(c.ecx, c.byte[At(m_reach + block)]);
+					c.cmp(c.eax, c.ecx);
+					c.cmovb(c.eax, c.ecx);
 				} else {
-					c.mov(c.al, c.byte[At(m_reach + block)]);
+					c.movzx(c.eax, c.byte[At(m_reach + block)]);
 				}
 				listed = true;
 			}
 			const auto active = c.byte[At(ActiveOffset(m_plan) + index)];
-			if (listed) {
-				c.mov(active, c.al);
-			} else {
-				c.mov(active, 1);
+			if (!listed) {
+				c.mov(c.eax, 2);
 			}
+			if (!image && !blocks.empty()) {
+				const bool desc_phi = std::ranges::any_of(descriptors[id], [&](const Operand& op) {
+					return op.kind == Kind::Node && m_nodes[op.value].depends_on_phi;
+				});
+				if (desc_phi) {
+					Xbyak::Label keep;
+					c.cmp(c.byte[At(m_any_deferred)], 0);
+					c.je(keep, Near);
+					c.cmp(c.al, 2);
+					c.jne(keep, Near);
+					c.mov(c.al, 1);
+					c.L(keep);
+				}
+			}
+			c.mov(active, c.al);
 		}
 		for (uint32_t source = 0; source < sources.size(); ++source) {
 			if (gates[source].empty()) continue;
@@ -2492,6 +2586,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	if (resources && !blocks.empty()) {
 		c.L(reset);
 		Zero(m_states, m_states_end - m_states);
+		c.mov(c.byte[At(m_cond_deferred)], 0);
 		c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
 		c.jmp(pass, Near);
 	}
@@ -2592,8 +2687,20 @@ bool WalkedActive(const ResourcePlan& plan, uint32_t source) {
 	return Scratch(plan)[ActiveOffset(plan) + source] != 0u;
 }
 
+bool WalkedActiveSpeculative(const ResourcePlan& plan, uint32_t source) {
+	const auto offset = ActiveOffset(plan) + source;
+	if (offset >= plan.srt_scratch.size() * sizeof(uint64_t)) return true;
+	return Scratch(plan)[offset] == 1u;
+}
+
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 	return Scratch(plan)[ActiveOffset(plan) + plan.descriptor_sources.size() + image] != 0u;
+}
+
+bool WalkedImageActiveSpeculative(const ResourcePlan& plan, uint32_t image) {
+	const auto offset = ActiveOffset(plan) + plan.descriptor_sources.size() + image;
+	if (offset >= plan.srt_scratch.size() * sizeof(uint64_t)) return true;
+	return Scratch(plan)[offset] == 1u;
 }
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
@@ -2623,6 +2730,11 @@ SrtWalkerFaultInfo SrtWalkerFault(uint64_t rip) {
 void MarkSrtWalkerDeferredControlRead() {
 	if (t_deferred_control_read != nullptr) {
 		*t_deferred_control_read = true;
+	}
+	if (t_running_plan != nullptr) {
+		auto* scratch = reinterpret_cast<uint8_t*>(t_running_plan->srt_scratch.data());
+		scratch[t_running_plan->srt_cond_deferred] = 1u;
+		scratch[t_running_plan->srt_any_deferred]  = 1u;
 	}
 }
 
