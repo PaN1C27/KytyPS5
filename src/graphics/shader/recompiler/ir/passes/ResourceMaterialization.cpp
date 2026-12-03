@@ -1571,15 +1571,22 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		block = term.true_block;
 	}
 	if (store == nullptr || visited.size() != program.blocks.size()) return {};
-	for (const auto& buffer: program.info.buffers) {
+	const auto& memory = program.memory_info.at(store->Flags<MemoryFlags>().index);
+	const bool  is_image_store = store->GetOpcode() == ValueOpcode::ImageWrite;
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& buffer = program.info.buffers[i];
+		if (!is_image_store && i == memory.resource) {
+			if (buffer.read && buffer.scalar) return {};
+			continue;
+		}
 		if (buffer.read && (!buffer.scalar || buffer.written)) return {};
 	}
-	const auto& memory = program.memory_info.at(store->Flags<MemoryFlags>().index);
 	UniformFillPlan result;
 	result.fill.resource = memory.resource;
 	Value data;
 	Value guard(true);
-	if (store->GetOpcode() == ValueOpcode::ImageWrite) {
+	std::optional<std::array<uint64_t, 3>> buffer_address;
+	if (is_image_store) {
 		if (program.info.images.size() != 1 || memory.dmask != 1 || memory.data_bits != 32 ||
 		    memory.image_has_mip || memory.image_sample_flags != 0 || memory.image_r128 ||
 		    memory.image_dimension != Decoder::ImageDimension::Dim2DArray ||
@@ -1619,10 +1626,12 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		    memory.data_bits != 32 ||
 		    memory.data_dwords != static_cast<uint32_t>(store_op - stores.begin() + 1))
 			return {};
-		const auto address = FillIndex(store->Arg(1), 0, guard);
-		if (!address || (*address)[0] != 0 || (*address)[1] != 1 || (*address)[2] == 0) return {};
+		buffer_address = FillIndex(store->Arg(1), 0, guard);
+		if (!buffer_address || (*buffer_address)[0] != 0 || (*buffer_address)[1] != 1 ||
+		    (*buffer_address)[2] == 0)
+			return {};
 		result.fill.kind = UniformFillKind::Buffer;
-		result.fill.group_stride[0] = static_cast<uint32_t>((*address)[2]);
+		result.fill.group_stride[0] = static_cast<uint32_t>((*buffer_address)[2]);
 		result.fill.words = memory.data_dwords;
 		data = store->Arg(4);
 	}
@@ -1634,12 +1643,86 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	if (result.fill.words > 1 &&
 	    (vector == nullptr || vector->GetOpcode() != composites[result.fill.words - 2]))
 		return {};
+	const auto is_uniform_u32 = [&](Value v) {
+		return v.GetType() == Type::U32 &&
+		       ValidateRuntimeValue(program, v, RuntimeValueType::Integer);
+	};
+	const auto matches_target_load = [&](const Inst* load) {
+		if (is_image_store || load == nullptr || !buffer_address) return false;
+		constexpr std::array loads {ValueOpcode::LoadBufferU32, ValueOpcode::LoadBufferU32x2,
+		                            ValueOpcode::LoadBufferU32x3, ValueOpcode::LoadBufferU32x4};
+		if (load->GetOpcode() != loads[result.fill.words - 1]) return false;
+		const auto& load_mem = program.memory_info.at(load->Flags<MemoryFlags>().index);
+		if (load_mem.resource != memory.resource || !load_mem.formatted || load_mem.typed ||
+		    !load_mem.idxen || load_mem.offen || load_mem.offset != 0 ||
+		    load_mem.data_bits != 32 || load_mem.data_dwords != result.fill.words)
+			return false;
+		if (load->Arg(2).Resolve() != Value(0u) || load->Arg(3).Resolve() != Value(0u))
+			return false;
+		const auto load_guard = load->Arg(4).Resolve();
+		if (load_guard != guard && !IsFullDispatchPredicate(load_guard)) return false;
+		auto load_address = FillIndex(load->Arg(1), 0, guard);
+		if (load_address != buffer_address && load_guard != guard) {
+			load_address = FillIndex(load->Arg(1), 0, load_guard);
+		}
+		return load_address == buffer_address;
+	};
+	const auto matches_loaded_component = [&](Value v, uint32_t component) {
+		v = ResolveActiveU32(v, guard);
+		if (result.fill.words == 1) return matches_target_load(v.TryInstruction());
+		constexpr std::array extracts {ValueOpcode::CompositeExtractU32x2,
+		                               ValueOpcode::CompositeExtractU32x3,
+		                               ValueOpcode::CompositeExtractU32x4};
+		const auto* ext = v.TryInstruction();
+		if (ext == nullptr || ext->GetOpcode() != extracts[result.fill.words - 2] ||
+		    ext->Arg(1).Resolve() != Value(component))
+			return false;
+		return matches_target_load(ext->Arg(0).Resolve().TryInstruction());
+	};
 	for (uint32_t i = 0; i < result.fill.words; ++i) {
 		const auto word = ResolveActiveU32(result.fill.words == 1 ? data : vector->Arg(i), guard);
-		if (word.GetType() != Type::U32 ||
-		    !ValidateRuntimeValue(program, word, RuntimeValueType::Integer))
-			return {};
-		result.values[i] = word;
+		if (is_uniform_u32(word)) {
+			result.values[i]     = word;
+			result.keep_masks[i] = Value(0u);
+			continue;
+		}
+		if (is_image_store) return {};
+		const auto* inst    = word.TryInstruction();
+		bool        matched = false;
+		if (inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseOr32) {
+			for (uint32_t order = 0; order < 2 && !matched; ++order) {
+				const auto set_val = ResolveActiveU32(inst->Arg(order), guard);
+				if (!is_uniform_u32(set_val)) continue;
+				const auto  other      = ResolveActiveU32(inst->Arg(1u - order), guard);
+				const auto* other_inst = other.TryInstruction();
+				if (other_inst != nullptr && other_inst->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+					for (uint32_t ao = 0; ao < 2 && !matched; ++ao) {
+						const auto keep_val = ResolveActiveU32(other_inst->Arg(ao), guard);
+						if (is_uniform_u32(keep_val) &&
+						    matches_loaded_component(other_inst->Arg(1u - ao), i)) {
+							result.values[i]     = set_val;
+							result.keep_masks[i] = keep_val;
+							matched              = true;
+						}
+					}
+				} else if (matches_loaded_component(other, i)) {
+					result.values[i]     = set_val;
+					result.keep_masks[i] = Value(UINT32_MAX);
+					matched              = true;
+				}
+			}
+		} else if (inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+			for (uint32_t ao = 0; ao < 2 && !matched; ++ao) {
+				const auto keep_val = ResolveActiveU32(inst->Arg(ao), guard);
+				if (is_uniform_u32(keep_val) &&
+				    matches_loaded_component(inst->Arg(1u - ao), i)) {
+					result.values[i]     = Value(0u);
+					result.keep_masks[i] = keep_val;
+					matched              = true;
+				}
+			}
+		}
+		if (!matched) return {};
 	}
 	return result;
 }
@@ -1964,6 +2047,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.uniform_fill = program.uniform_fill.fill.kind != UniformFillKind::None
 	    ? program.uniform_fill : AnalyzeUniformFill(program);
 	for (auto& value: plan.uniform_fill.values) value = Clone(value);
+	for (auto& mask: plan.uniform_fill.keep_masks) mask = Clone(mask);
 	plan.uniform_fill.pattern_size = Clone(plan.uniform_fill.pattern_size);
 	plan.uniform_fill.element_count = Clone(plan.uniform_fill.element_count);
 	plan.capture_specialization_reads |=
@@ -2046,6 +2130,7 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 	const auto& fill = program.uniform_fill;
 	auto words = fill.fill.words;
 	std::array<uint32_t, 4> stored {};
+	std::array<uint32_t, 4> kept {};
 	bool uniform_fill = words != 0;
 	if (uniform_fill && !fill.pattern_size.IsEmpty())
 		uniform_fill = WalkedValue(program, fill.pattern_size, words) && words >= 1 && words <= 4;
@@ -2054,10 +2139,17 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 		uniform_fill = WalkedValue(program, fill.element_count, elements) && elements != 0;
 	for (uint32_t i = 0; i < words && uniform_fill; ++i) {
 		uniform_fill = WalkedValue(program, fill.values[i], stored[i]) && stored[i] == stored[0];
+		if (uniform_fill && !fill.keep_masks[i].IsEmpty()) {
+			uniform_fill = WalkedValue(program, fill.keep_masks[i], kept[i]);
+		}
+		if (uniform_fill && (kept[i] & ~stored[i]) != (kept[0] & ~stored[0])) {
+			uniform_fill = false;
+		}
 	}
 	if (uniform_fill) {
-		snapshot.uniform_fill = fill.fill;
-		snapshot.uniform_fill.value = stored[0];
+		snapshot.uniform_fill                  = fill.fill;
+		snapshot.uniform_fill.value            = stored[0];
+		snapshot.uniform_fill.keep_mask        = kept[0] & ~stored[0];
 		snapshot.uniform_fill.bounded_elements = elements;
 	}
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {

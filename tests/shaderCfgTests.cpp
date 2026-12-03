@@ -11689,6 +11689,130 @@ void TestPatternFill() {
   }
 }
 
+void TestMaskedBufferUniformFill() {
+  using namespace ShaderRecompiler::IR;
+  constexpr uint32_t kVAndB32 = 0x1bu;
+  constexpr uint32_t kVOrB32 = 0x1cu;
+  constexpr uint32_t kLoadFormatXyzw = 0x03u;
+  constexpr uint32_t kStoreFormatXyzw = 0x07u;
+
+  std::array<uint32_t, 12> userdata = {
+      0x00200000u, 16u << 16u, 64u, 0x4b204u,
+      0x000003f0u, 0x000003f0u, 0x000003f0u, 0x000003f0u,
+      0xfffc0000u, 0xfffc0000u, 0xfffc0000u, 0xfffc0000u,
+  };
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = 64;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  compute.workgroup_register = 12;
+  compute.thread_ids_num = 1;
+  compute.group_id[0] = true;
+  compute.dispatch_thread_dimensions = true;
+  compute.wave_size = 64;
+
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.wave_size = 64;
+  options.input_info.compute = &compute;
+  options.user_data = userdata;
+
+  const auto Build = [&](const std::vector<uint32_t> &code) {
+    auto translated = ShaderRecompiler::TranslateProgram(code, options);
+    return ExtractResourcePlan(translated.program);
+  };
+
+  // Masked RMW: out[k] = (old[k] & keep[k]) | set[k]
+  const std::vector<uint32_t> masked_rmw = {
+      EncodeVop3Word0(0x346u, 0), EncodeVop3Word1(12, 128 + 6, 256 + 0),
+      EncodeMubuf0(kLoadFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeVop2(kVAndB32, 1, 4, 1), EncodeVop2(kVAndB32, 2, 5, 2),
+      EncodeVop2(kVAndB32, 3, 6, 3), EncodeVop2(kVAndB32, 4, 7, 4),
+      EncodeVop2(kVOrB32, 1, 8, 1), EncodeVop2(kVOrB32, 2, 9, 2),
+      EncodeVop2(kVOrB32, 3, 10, 3), EncodeVop2(kVOrB32, 4, 11, 4),
+      EncodeMubuf0(kStoreFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeSopp(0x01u),
+  };
+  const auto rmw_plan = Build(masked_rmw);
+  Check(rmw_plan.uniform_fill.fill.kind == UniformFillKind::Buffer &&
+            rmw_plan.uniform_fill.fill.words == 4 &&
+            rmw_plan.uniform_fill.fill.group_stride ==
+                std::array<uint32_t, 3>{64, 0, 0},
+        "masked buffer RMW shader was not recognized as UniformFillKind::Buffer");
+
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto CheckMaterialize = [&](const ResourcePlan &plan, bool expected,
+                                    uint32_t expected_value = 0,
+                                    uint32_t expected_keep = 0) {
+    Check(MaterializeResources(plan, {.user_data = userdata}, snapshot,
+                               specialization),
+          "masked buffer RMW resources failed to materialize");
+    const auto &fill = snapshot.uniform_fill;
+    Check((fill.kind == UniformFillKind::Buffer) == expected,
+          "masked buffer RMW materialization mismatch");
+    if (expected) {
+      Check(fill.value == expected_value && fill.keep_mask == expected_keep &&
+                fill.words == 4 &&
+                fill.group_stride == std::array<uint32_t, 3>{64, 0, 0},
+            "masked buffer RMW materialized wrong value or keep_mask");
+    }
+  };
+
+  CheckMaterialize(rmw_plan, true, 0xfffc0000u, 0x000003f0u);
+  // keep = 0 => full overwrite
+  userdata[4] = userdata[5] = userdata[6] = userdata[7] = 0u;
+  userdata[8] = userdata[9] = userdata[10] = userdata[11] = 0x12345678u;
+  CheckMaterialize(rmw_plan, true, 0x12345678u, 0u);
+  // keep = 0xffffffff, set = 0xffffffff => effective keep_mask == 0
+  userdata[4] = userdata[5] = userdata[6] = userdata[7] = 0xffffffffu;
+  userdata[8] = userdata[9] = userdata[10] = userdata[11] = 0xffffffffu;
+  CheckMaterialize(rmw_plan, true, 0xffffffffu, 0u);
+  // Non-uniform keep_mask rejected
+  userdata[4] = userdata[5] = userdata[6] = userdata[7] = 0x000003f0u;
+  userdata[8] = userdata[9] = userdata[10] = userdata[11] = 0xfffc0000u;
+  userdata[5] = 0x000003f1u;
+  CheckMaterialize(rmw_plan, false);
+  // Non-uniform set value rejected
+  userdata[5] = 0x000003f0u;
+  userdata[9] = 0xfffc0001u;
+  CheckMaterialize(rmw_plan, false);
+  userdata[9] = 0xfffc0000u;
+
+  // Pure AND: out[k] = old[k] & keep[k]
+  const std::vector<uint32_t> pure_and = {
+      EncodeVop3Word0(0x346u, 0), EncodeVop3Word1(12, 128 + 6, 256 + 0),
+      EncodeMubuf0(kLoadFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeVop2(kVAndB32, 1, 4, 1), EncodeVop2(kVAndB32, 2, 5, 2),
+      EncodeVop2(kVAndB32, 3, 6, 3), EncodeVop2(kVAndB32, 4, 7, 4),
+      EncodeMubuf0(kStoreFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeSopp(0x01u),
+  };
+  CheckMaterialize(Build(pure_and), true, 0u, 0x000003f0u);
+
+  // Pure OR: out[k] = old[k] | set[k]
+  const std::vector<uint32_t> pure_or = {
+      EncodeVop3Word0(0x346u, 0), EncodeVop3Word1(12, 128 + 6, 256 + 0),
+      EncodeMubuf0(kLoadFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeVop2(kVOrB32, 1, 8, 1), EncodeVop2(kVOrB32, 2, 9, 2),
+      EncodeVop2(kVOrB32, 3, 10, 3), EncodeVop2(kVOrB32, 4, 11, 4),
+      EncodeMubuf0(kStoreFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeSopp(0x01u),
+  };
+  CheckMaterialize(Build(pure_or), true, 0xfffc0000u, 0x0003ffffu);
+
+  // Mismatched load index vs store index must be rejected
+  const std::vector<uint32_t> mismatched_idx = {
+      EncodeVop3Word0(0x346u, 0), EncodeVop3Word1(12, 128 + 6, 256 + 0),
+      EncodeVop2(0x25u, 5, 129, 0), // v_add_nc_u32 v5, 1, v0
+      EncodeMubuf0(kLoadFormatXyzw, 0, true), EncodeMubuf1(1, 0, 5),
+      EncodeVop2(kVAndB32, 1, 4, 1), EncodeVop2(kVAndB32, 2, 5, 2),
+      EncodeVop2(kVAndB32, 3, 6, 3), EncodeVop2(kVAndB32, 4, 7, 4),
+      EncodeMubuf0(kStoreFormatXyzw, 0, true), EncodeMubuf1(1, 0, 0),
+      EncodeSopp(0x01u),
+  };
+  Check(Build(mismatched_idx).uniform_fill.fill.kind == UniformFillKind::None,
+        "masked buffer RMW with mismatched load/store index was not rejected");
+}
+
 void TestGpuProducedWritableDescriptor() {
   using namespace ShaderRecompiler::IR;
   // Reduced from 994af59d50bedca8: the GPU-built BVH header supplies a relative
@@ -14908,6 +15032,7 @@ int main() {
   TestTypedDescriptorRealWideMoveTranslation();
   TestComputeImageFill();
   TestPatternFill();
+  TestMaskedBufferUniformFill();
   TestGpuProducedWritableDescriptor();
   TestUniformSelectedWritableDescriptor();
   TestDominatedBranchAndNestedDiamondDescriptor();

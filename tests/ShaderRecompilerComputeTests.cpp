@@ -506,10 +506,14 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  static void RegisterHtileMeta(TextureCache &cache, uint64_t address,
+                                uint64_t slice_size = 0, uint32_t layers = 1) {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
-    metadata.clear_mask.reset();
+    metadata.depth_clear_mask.reset();
+    metadata.stencil_clear_mask.reset();
+    metadata.slice_size = slice_size;
+    metadata.layers = layers;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -558,8 +562,10 @@ struct RenderExecutorTestAccess {
 
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
                                          const ShaderComputeInputInfo &input,
-                                         const CommandBuffer &buffer) {
-    return executor.TryConsumeComputeMetaClear(input, buffer);
+                                         const CommandBuffer &buffer,
+                                         uint32_t x = 0, uint32_t y = 0,
+                                         uint32_t z = 0, uint32_t mode = 0) {
+    return executor.TryConsumeComputeMetaClear(input, buffer, x, y, z, mode);
   }
 
   static TextureBinding
@@ -7453,6 +7459,143 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    // Proven masked RMW HTile clears and rejections.
+    constexpr uint64_t masked_meta = 0x0000000204203000ull;
+    constexpr uint64_t non_meta_addr = 0x0000000204209000ull;
+    const auto MakeMaskedInput = [&](uint64_t address, uint32_t records,
+                                     uint32_t keep_mask, uint32_t value,
+                                     ShaderModule &module,
+                                     ShaderRecompiler::IR::ResourceSnapshot &snapshot) {
+      auto input = MakeInput(address, true, true, module, snapshot);
+      auto desc = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[0]);
+      desc.fields[2] = records;
+      std::copy_n(desc.fields, 4, snapshot.buffers[0].dwords.begin());
+      snapshot.uniform_fill.kind = ShaderRecompiler::IR::UniformFillKind::Buffer;
+      snapshot.uniform_fill.resource = 0;
+      snapshot.uniform_fill.words = 4;
+      snapshot.uniform_fill.value = value;
+      snapshot.uniform_fill.keep_mask = keep_mask;
+      snapshot.uniform_fill.group_stride = {64, 0, 0};
+      input.threads_num[0] = 64;
+      input.threads_num[1] = 1;
+      input.threads_num[2] = 1;
+      input.dispatch_thread_dimensions = true;
+      input.dispatch_threads_num[0] = records;
+      input.dispatch_threads_num[1] = 1;
+      input.dispatch_threads_num[2] = 1;
+      return input;
+    };
+
+    // Depth-only masked clear (keep stencil bits 0x3f0, clear depth).
+    {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x400, 1);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 64, 0x000003f0u, 0x00000000u, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 64, 1, 1, 0x61u);
+      Require(name, "masked depth-only HTile clear",
+              consumed &&
+                  texture_cache.MetaClearedAspects(masked_meta, 0) ==
+                      vk::ImageAspectFlagBits::eDepth,
+              "masked depth-only HTile clear did not set only depth aspect");
+    }
+    // Stencil-only masked clear (keep depth bits 0xfffffc0f, clear stencil).
+    {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x400, 1);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 64, 0xfffffc0fu, 0x00000000u, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 64, 1, 1, 0x61u);
+      Require(name, "masked stencil-only HTile clear",
+              consumed &&
+                  texture_cache.MetaClearedAspects(masked_meta, 0) ==
+                      vk::ImageAspectFlagBits::eStencil,
+              "masked stencil-only HTile clear did not set only stencil aspect");
+    }
+    // Full clear (keep = 0, value = 0) clears both depth and stencil.
+    {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x400, 1);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 64, 0x00000000u, 0x00000000u, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 64, 1, 1, 0x61u);
+      Require(name, "masked full HTile clear",
+              consumed &&
+                  texture_cache.MetaClearedAspects(masked_meta, 0) ==
+                      (vk::ImageAspectFlagBits::eDepth |
+                       vk::ImageAspectFlagBits::eStencil),
+              "masked full HTile clear did not set both depth and stencil aspects");
+    }
+    // HTile decompress (0xfffff30f and 0xfffc000f) and VRS-only update must be rejected.
+    for (const auto [keep_mask, value] : std::array<std::pair<uint32_t, uint32_t>, 3>{
+             {{0x00000000u, 0xfffff30fu},
+              {0x00000000u, 0xfffc000fu},
+              {0xfffff33fu, 0x00000440u}}}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x400, 1);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 64, keep_mask, value, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 64, 1, 1, 0x61u);
+      Require(name, "non-clear HTile RMW rejected",
+              !consumed && !texture_cache.IsMetaCleared(masked_meta, 0),
+              "HTile decompress or VRS update was mistakenly consumed as a clear");
+    }
+    // Partial sub-slice size (< slice_size) must be rejected.
+    {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x800, 1);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 64, 0x000003f0u, 0x00000000u, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 64, 1, 1, 0x61u);
+      Require(name, "partial sub-slice HTile clear rejected",
+              !consumed && !texture_cache.IsMetaCleared(masked_meta, 0),
+              "partial sub-slice HTile clear was not rejected");
+    }
+    // Multi-slice prefix clear clears only covered slices.
+    {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, masked_meta, 0x400, 4);
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(masked_meta, 128, 0x000003f0u, 0x00000000u, mod, snap);
+      const bool consumed = RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+          executor, input, command, 128, 1, 1, 0x61u);
+      Require(name, "multi-slice prefix HTile clear",
+              consumed &&
+                  texture_cache.MetaClearedAspects(masked_meta, 0) ==
+                      vk::ImageAspectFlagBits::eDepth &&
+                  texture_cache.MetaClearedAspects(masked_meta, 1) ==
+                      vk::ImageAspectFlagBits::eDepth &&
+                  !texture_cache.IsMetaCleared(masked_meta, 2) &&
+                  !texture_cache.IsMetaCleared(masked_meta, 3),
+              "multi-slice HTile clear did not mark exact slice prefix");
+    }
+    // Non-meta masked RMW must be rejected by ResolveComputeBufferFill(..., nullptr)
+    // and TryConsumeComputeFill when keep_mask & ~value != 0.
+    {
+      ShaderModule mod;
+      ShaderRecompiler::IR::ResourceSnapshot snap;
+      const auto input = MakeMaskedInput(non_meta_addr, 64, 0x000003f0u, 0x00000000u, mod, snap);
+      ShaderBufferResource resolved_desc{};
+      uint32_t resolved_clear = 0;
+      uint64_t resolved_size = 0;
+      uint32_t resolved_keep = 0;
+      Require(name, "non-meta masked RMW fill rejected",
+              !ResolveComputeBufferFill(input, 64, 1, 1, 0x61u, resolved_desc,
+                                        resolved_clear, resolved_size) &&
+                  ResolveComputeBufferFill(input, 64, 1, 1, 0x61u, resolved_desc,
+                                           resolved_clear, resolved_size, &resolved_keep) &&
+                  resolved_keep == 0x000003f0u &&
+                  !RenderExecutorTestAccess::TryConsumeComputeFill(
+                      executor, input, command, 64, 1, 1, 0x61u),
+              "masked non-meta RMW was mistakenly accepted as a full buffer fill");
+    }
+
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }
@@ -23704,6 +23847,51 @@ public:
             Require(name, "consumed HTile clear preserves later stencil",
                     std::ranges::all_of(read_stencil(), [](u32 v) { return v == 0x09090909u; }),
                     "a consumed metadata clear ran again on the next draw");
+
+            // Per-aspect HTile clear: depth-only clear preserves compressed stencil,
+            // and stencil-only clear preserves depth.
+            vk::ClearValue seed{};
+            seed.depthStencil.depth = 0.25f;
+            seed.depthStencil.stencil = 9;
+            TextureCacheTestAccess::ClearImage(
+                cache, scheduler.Current(), depth.image_id,
+                {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+                 0, 1, 0, 1}, seed);
+            Require(name, "per-aspect depth-only HTile clear",
+                    cache.ClearMeta(stencil_target.htile_data_base_addr,
+                                    vk::ImageAspectFlagBits::eDepth),
+                    "depth-only ClearMeta failed");
+            RenderExecutorTestAccess::DrawAuto(
+                executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+            const auto depth_after_depth_clear = ReadCachedTexel(
+                name, context, depth.image_id, {}, {extent, extent, 1});
+            Require(name, "depth-only HTile clear preserves stencil",
+                    std::ranges::all_of(depth_after_depth_clear,
+                                        [](u32 v) { return v == 0x3f800000u; }) &&
+                        std::ranges::all_of(read_stencil(),
+                                            [](u32 v) { return v == 0x09090909u; }) &&
+                        !cache.IsMetaCleared(stencil_target.htile_data_base_addr, 0),
+                    "depth-only HTile clear corrupted compressed stencil or missed depth");
+
+            TextureCacheTestAccess::ClearImage(
+                cache, scheduler.Current(), depth.image_id,
+                {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+                 0, 1, 0, 1}, seed);
+            Require(name, "per-aspect stencil-only HTile clear",
+                    cache.ClearMeta(stencil_target.htile_data_base_addr,
+                                    vk::ImageAspectFlagBits::eStencil),
+                    "stencil-only ClearMeta failed");
+            RenderExecutorTestAccess::DrawAuto(
+                executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+            const auto depth_after_stencil_clear = ReadCachedTexel(
+                name, context, depth.image_id, {}, {extent, extent, 1});
+            Require(name, "stencil-only HTile clear preserves depth",
+                    std::ranges::all_of(depth_after_stencil_clear,
+                                        [](u32 v) { return v == 0x3e800000u; }) &&
+                        std::ranges::all_of(read_stencil(),
+                                            [](u32 v) { return v == 0x05050505u; }) &&
+                        !cache.IsMetaCleared(stencil_target.htile_data_base_addr, 0),
+                    "stencil-only HTile clear corrupted depth or missed compressed stencil");
           }
         }
       }

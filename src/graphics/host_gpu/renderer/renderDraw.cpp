@@ -480,17 +480,22 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
 		const auto& metadata   = depth.desc.info.metadata;
 		const auto  aspects    = depth.desc.view_info.aspect;
-		const bool meta_clear =
-		    metadata.kind == ImageMetadataKind::Htile &&
-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
+		const auto  meta_clear =
+		    metadata.kind == ImageMetadataKind::Htile
+		        ? cache.MetaClearedAspects(metadata.range.address, depth.desc.view_info.base_layer)
+		        : vk::ImageAspectFlags {};
 		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
+		if (depth.depth_clear_enable ||
+		    ((meta_clear & vk::ImageAspectFlagBits::eDepth) &&
+		     (aspects & vk::ImageAspectFlagBits::eDepth)))
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
 		// Apply pending clears to compressed stencil as well as depth.
-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+		if (depth.stencil_clear_enable ||
+		    ((meta_clear & vk::ImageAspectFlagBits::eStencil) && metadata.stencil_compressed))
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
+		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false,
+		                     meta_clear)) {
 			EXIT("failed to consume HTile clear state\n");
 		}
 		auto& image = cache.GetImage(depth.image_id);

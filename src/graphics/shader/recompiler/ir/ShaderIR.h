@@ -775,6 +775,7 @@ struct CompiledShaderInfo {
 struct UniformFillPlan {
 	UniformFill          fill;
 	std::array<Value, 4> values;
+	std::array<Value, 4> keep_masks;
 	Value                pattern_size;
 	Value                element_count;
 };

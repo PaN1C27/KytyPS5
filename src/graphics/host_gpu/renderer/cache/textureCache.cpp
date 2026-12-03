@@ -1704,9 +1704,13 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			m_resolve_cache.Invalidate();
 		}
 		if (inserted && image.info.htile_initial_clear) {
-			metadata->second.clear_mask.set();
+			metadata->second.depth_clear_mask.set();
+			metadata->second.stencil_clear_mask.set();
 		}
-		metadata->second.owner = id;
+		const uint32_t desc_layers  = std::max(desc.info.resources.layers, 1u);
+		metadata->second.layers     = std::max(image.info.resources.layers, desc_layers);
+		metadata->second.slice_size = desc.info.metadata.range.size / desc_layers;
+		metadata->second.owner      = id;
 	}
 	RefreshImage(id);
 	CommitGpuWrite(id);
@@ -2376,32 +2380,73 @@ bool TextureCache::IsMeta(uint64_t address) {
 	return found != m_surface_metas.end();
 }
 
-bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
+vk::ImageAspectFlags TextureCache::MetaClearedAspects(uint64_t address, uint32_t slice) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end() || slice >= found->second.clear_mask.size()) {
-		return false;
+	if (found == m_surface_metas.end() || slice >= found->second.depth_clear_mask.size()) {
+		return {};
 	}
-	return found->second.clear_mask.test(slice);
+	vk::ImageAspectFlags aspects {};
+	if (found->second.depth_clear_mask.test(slice)) {
+		aspects |= vk::ImageAspectFlagBits::eDepth;
+	}
+	if (found->second.stencil_clear_mask.test(slice)) {
+		aspects |= vk::ImageAspectFlagBits::eStencil;
+	}
+	return aspects;
 }
 
-bool TextureCache::ClearMeta(uint64_t address) {
+bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
+	return static_cast<bool>(MetaClearedAspects(address, slice));
+}
+
+bool TextureCache::ClearMeta(uint64_t address, vk::ImageAspectFlags aspects, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end()) {
+	if (found == m_surface_metas.end() || !aspects) {
 		return false;
 	}
-	found->second.clear_mask.set();
+	auto&          meta       = found->second;
+	const uint64_t slice_size = meta.slice_size;
+	const uint32_t layers     = std::max(meta.layers, 1u);
+	if (size == 0 || slice_size == 0 || size >= slice_size * layers) {
+		if (aspects & vk::ImageAspectFlagBits::eDepth) {
+			meta.depth_clear_mask.set();
+		}
+		if (aspects & vk::ImageAspectFlagBits::eStencil) {
+			meta.stencil_clear_mask.set();
+		}
+		return true;
+	}
+	if (size < slice_size) {
+		return false;
+	}
+	const uint32_t cleared_slices = static_cast<uint32_t>(
+	    std::min<uint64_t>({layers, size / slice_size, meta.depth_clear_mask.size()}));
+	for (uint32_t slice = 0; slice < cleared_slices; ++slice) {
+		if (aspects & vk::ImageAspectFlagBits::eDepth) {
+			meta.depth_clear_mask.set(slice);
+		}
+		if (aspects & vk::ImageAspectFlagBits::eStencil) {
+			meta.stencil_clear_mask.set(slice);
+		}
+	}
 	return true;
 }
 
-bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
+bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear,
+                             vk::ImageAspectFlags aspects) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end() || slice >= found->second.clear_mask.size()) {
+	if (found == m_surface_metas.end() || slice >= found->second.depth_clear_mask.size()) {
 		return false;
 	}
-	found->second.clear_mask.set(slice, is_clear);
+	if (aspects & vk::ImageAspectFlagBits::eDepth) {
+		found->second.depth_clear_mask.set(slice, is_clear);
+	}
+	if (aspects & vk::ImageAspectFlagBits::eStencil) {
+		found->second.stencil_clear_mask.set(slice, is_clear);
+	}
 	return true;
 }
 

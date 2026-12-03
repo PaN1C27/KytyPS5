@@ -89,10 +89,18 @@ public:
 	                                               bool             sampled_depth_ok = false,
 	                                               uint32_t         swizzle          = 0u);
 
-	[[nodiscard]] bool IsMeta(uint64_t address);
-	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
-	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	[[nodiscard]] bool                 IsMeta(uint64_t address);
+	[[nodiscard]] vk::ImageAspectFlags MetaClearedAspects(uint64_t address, uint32_t slice);
+	[[nodiscard]] bool                 IsMetaCleared(uint64_t address, uint32_t slice);
+	[[nodiscard]] bool                 ClearMeta(
+	                    uint64_t             address,
+	                    vk::ImageAspectFlags aspects = vk::ImageAspectFlagBits::eDepth |
+	                                                   vk::ImageAspectFlagBits::eStencil,
+	                    uint64_t             size    = 0);
+	[[nodiscard]] bool TouchMeta(
+	    uint64_t address, uint32_t slice, bool is_clear,
+	    vk::ImageAspectFlags aspects = vk::ImageAspectFlagBits::eDepth |
+	                                   vk::ImageAspectFlagBits::eStencil);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -106,7 +114,10 @@ public:
 private:
 	struct MetaDataInfo {
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
-		std::bitset<8192> clear_mask;
+		std::bitset<8192> depth_clear_mask;
+		std::bitset<8192> stencil_clear_mask;
+		uint64_t          slice_size = 0;
+		uint32_t          layers     = 1;
 		// The depth image that last acquired this HTile range.
 		ImageId owner;
 	};

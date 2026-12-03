@@ -201,7 +201,9 @@ private:
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-	                                                     const CommandBuffer&          buffer);
+	                                                     const CommandBuffer&          buffer,
+	                                                     uint32_t group_x = 0, uint32_t group_y = 0,
+	                                                     uint32_t group_z = 0, uint32_t mode = 0);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
@@ -325,7 +327,8 @@ private:
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,
                                             ShaderBufferResource& descriptor,
-                                            uint32_t& packed_clear, uint64_t& size);
+                                            uint32_t& packed_clear, uint64_t& size,
+                                            uint32_t* keep_mask = nullptr);
 
 } // namespace Libs::Graphics
 

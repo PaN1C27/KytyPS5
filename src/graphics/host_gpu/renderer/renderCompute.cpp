@@ -52,14 +52,65 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
+static vk::ImageAspectFlags DecodeHtileClearAspects(uint32_t keep_mask, uint32_t packed_clear) {
+	// AMD GFX10 / PS5 HTile 32-bit dword layout:
+	//   bits [31:12] (0xfffff000): ZMAX/ZBASE + ZMIN/ZDELTA
+	//   bits [3:0]   (0x0000000f): ZMASK (0 = fast-cleared to DB_DEPTH_CLEAR, 0xf = expanded)
+	//   bits [9:8]   (0x00000300): SMEM (0 = fast-cleared stencil, 0x3 = uncompressed stencil)
+	//   bits [5:4]   (0x00000030): SR0 stencil metadata (VRS uses bits [11:10] and [7:6])
+	constexpr uint32_t HtileDepthBits   = 0xfffff00fu;
+	constexpr uint32_t HtileZMaskBits   = 0x0000000fu;
+	constexpr uint32_t HtileStencilBits = 0x00000330u;
+	constexpr uint32_t HtileSMemBits    = 0x00000300u;
+	const uint32_t     effective_keep   = keep_mask & ~packed_clear;
+	const bool         zmask_nonzero =
+	    (effective_keep & HtileZMaskBits) == 0u && (packed_clear & HtileZMaskBits) != 0u;
+	vk::ImageAspectFlags aspects {};
+	if ((effective_keep & HtileDepthBits) == 0u && (packed_clear & HtileZMaskBits) == 0u) {
+		aspects |= vk::ImageAspectFlagBits::eDepth;
+	}
+	if (!zmask_nonzero && (effective_keep & HtileStencilBits) == 0u &&
+	    (packed_clear & HtileSMemBits) == 0u) {
+		aspects |= vk::ImageAspectFlagBits::eStencil;
+	}
+	return aspects;
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-                                                const CommandBuffer&          buffer) {
+                                                const CommandBuffer&          buffer,
+                                                uint32_t group_x, uint32_t group_y,
+                                                uint32_t group_z, uint32_t mode) {
 	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
 	auto& cache = buffer.GetContext().GetTextureCache();
+	if (group_x != 0 &&
+	    resources.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer) {
+		ShaderBufferResource descriptor;
+		uint32_t             packed_clear = 0;
+		uint32_t             keep_mask    = 0;
+		uint64_t             size         = 0;
+		if (ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor,
+		                             packed_clear, size, &keep_mask) &&
+		    cache.IsMeta(descriptor.Base48())) {
+			const auto aspects = DecodeHtileClearAspects(keep_mask, packed_clear);
+			if (aspects && cache.ClearMeta(descriptor.Base48(), aspects, size)) {
+				static std::atomic<uint32_t> logged_htile_clears {0};
+				if (logged_htile_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
+					LOGF("GraphicsRenderDispatchDirect: compute htile clear "
+					     "shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+					     " size=0x%016" PRIx64 " keep=0x%08" PRIx32 " value=0x%08" PRIx32
+					     " aspects=0x%x\n",
+					     program.shader_hash, descriptor.Base48(), size, keep_mask,
+					     packed_clear, static_cast<uint32_t>(aspects));
+				}
+				return true;
+			}
+			return false;
+		}
+	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
@@ -88,10 +139,13 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                               uint32_t group_y, uint32_t group_z, uint32_t mode,
                               ShaderBufferResource& resolved_descriptor, uint32_t& resolved_clear,
-                              uint64_t& resolved_size) {
+                              uint64_t& resolved_size, uint32_t* resolved_keep_mask) {
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
 	if (fill.kind != ShaderRecompiler::IR::UniformFillKind::Buffer) {
+		return false;
+	}
+	if (resolved_keep_mask == nullptr && (fill.keep_mask & ~fill.value) != 0u) {
 		return false;
 	}
 	const auto element_size = fill.words * sizeof(uint32_t);
@@ -130,6 +184,9 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 	resolved_descriptor = descriptor;
 	resolved_clear      = fill.value;
 	resolved_size       = size;
+	if (resolved_keep_mask != nullptr) {
+		*resolved_keep_mask = fill.keep_mask;
+	}
 	return true;
 }
 
@@ -186,9 +243,11 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	ShaderBufferResource descriptor;
 	uint32_t             packed_clear = 0;
+	uint32_t             keep_mask    = 0;
 	uint64_t             size         = 0;
 	if (!ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor, packed_clear,
-	                              size)) {
+	                              size, &keep_mask) ||
+	    (keep_mask & ~packed_clear) != 0u) {
 		return false;
 	}
 	const bool image_clear =
@@ -424,7 +483,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
+	    (TryConsumeComputeMetaClear(input_info, buffer, thread_group_x, thread_group_y,
+	                                thread_group_z, mode) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
@@ -605,7 +665,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 			}
 			if (resources.specialization_reads.empty() &&
-			    (TryConsumeComputeMetaClear(input_info, buffer) ||
+			    (TryConsumeComputeMetaClear(input_info, buffer, args.x, args.y, args.z, mode) ||
 			     TryConsumeComputeFill(input_info, buffer, args.x, args.y, args.z, mode))) {
 				ResetBindings();
 				return;
