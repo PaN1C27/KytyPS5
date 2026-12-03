@@ -405,6 +405,7 @@ void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffe
 	if (program.has_address_writes) {
 		m_compute_sync.untracked_write   = true;
 		m_compute_sync.has_buffer_writes = true;
+		m_context.NotifyRayTracingUntrackedWrite();
 		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
 		++m_compute_sync.compute_sync_barriers;
 		m_compute_sync.ClearBatch();

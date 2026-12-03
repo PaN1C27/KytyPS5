@@ -1241,13 +1241,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
 	vk::PipelineStageFlags shader_write_stages = {};
+	bool                   has_address_writes  = false;
 	for (const auto& stage: vertex_stages) {
+		if (stage.stage.module->info.has_address_writes) {
+			has_address_writes = true;
+		}
 		if (HasShaderBufferWrites(stage.stage)) {
 			shader_write_stages |= ShaderPipelineStages(NativeShaderStage(stage.logical_stage));
 		}
 	}
-	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
-		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+	if (state.ps_active) {
+		if (state.ps_input_info.stage.module->info.has_address_writes) {
+			has_address_writes = true;
+		}
+		if (HasShaderBufferWrites(state.ps_input_info.stage)) {
+			shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+		}
+	}
+	if (has_address_writes) {
+		m_context.NotifyRayTracingUntrackedWrite();
 	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.

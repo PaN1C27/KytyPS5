@@ -635,6 +635,47 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	auto& ir = translated.program;
 	const auto* stage = StageName(ir.stage);
 	IR::ApplyResourceSpecialization(ir, specialization);
+	if (options.profile->ray_query) {
+		const auto read_srt_slot = [](IR::Value value) -> std::optional<uint32_t> {
+			const auto* inst = value.Resolve().TryInstruction();
+			if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::ReadConst ||
+			    inst->NumArgs() != 2u) {
+				return std::nullopt;
+			}
+			const auto* res = inst->Arg(0).Resolve().TryInstruction();
+			const auto  arg = inst->Arg(1).Resolve();
+			if (res == nullptr || res->GetOpcode() != IR::ValueOpcode::GetSrtResource ||
+			    !arg.IsImmediate() || arg.GetType() != IR::Type::U32) {
+				return std::nullopt;
+			}
+			return arg.U32();
+		};
+		for (uint32_t slot = 0; slot < ir.srt_reads.size(); ++slot) {
+			const auto* read = ir.srt_reads[slot].value.Resolve().TryInstruction();
+			if (read == nullptr || read->GetOpcode() != IR::ValueOpcode::LoadAddressU32 ||
+			    read->NumArgs() < 2u) {
+				continue;
+			}
+			const auto* addr = read->Arg(0).Resolve().TryInstruction();
+			if (addr == nullptr || addr->GetOpcode() != IR::ValueOpcode::GetAddressResource ||
+			    addr->NumArgs() < 2u) {
+				continue;
+			}
+			const auto base_lo = read_srt_slot(addr->Arg(0));
+			const auto base_hi = read_srt_slot(addr->Arg(1));
+			if (!base_lo || !base_hi) {
+				continue;
+			}
+			uint32_t offset = ir.memory_info[read->Flags<IR::MemoryFlags>().index].offset;
+			const auto arg1 = read->Arg(1).Resolve();
+			if (arg1.IsImmediate() && arg1.GetType() == IR::Type::U32) {
+				offset += arg1.U32();
+			} else if (!arg1.IsEmpty()) {
+				continue;
+			}
+			ir.srt_pointer_loads[ir.srt_reads[slot].flat_offset] = {{*base_lo, *base_hi}, offset};
+		}
+	}
 	// The resource plan owns host descriptor evaluation now. Keep only dependencies consumed
 	// by GPU memory operations; bound descriptor dwords must not retain shader instructions.
 	for (auto& inst: ir.value_storage) {

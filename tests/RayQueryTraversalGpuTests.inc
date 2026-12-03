@@ -490,6 +490,404 @@
 
     CheckRayQueryTraversal(name, program, false);
     CheckRayQueryTraversal("RayQueryTraversal wave64", RayQueryTraversalProgram64(), true);
+    CheckRayQueryTraversalTrinity();
+  }
+
+  // Builds a wave32 Format 10 Trinity BVH8 traversal compute shader using image_bvh8_intersect_ray
+  // and ds_bvh_stack_rtn_b32. s[0:3] is the output buffer ({t, u, v, tri_node, inst_node, iters}
+  // at 32 * lane), s[4:5] is {u64 tlas_hdr, u64 rays}. Closest-hit mode enables ray-level
+  // cull_back (0x4000000 in enc_hi) and tightens extent; terminate-on-first-hit uses constant
+  // extent 100.0 and clears a U1 alive mask on the first accepted hit. Non-opaque hits (u < 0)
+  // require |u| >= 0.25.
+  static std::vector<u32> TrinityTraversalProgram(bool terminate_on_first_hit) {
+    std::vector<u32> c;
+    const auto emit = [&](std::initializer_list<u32> words) { c.insert(c.end(), words); };
+    const auto patch_branch = [&](size_t at, size_t target) {
+      const auto delta = static_cast<int32_t>(target) - static_cast<int32_t>(at) - 1;
+      c[at] = (c[at] & 0xffff0000u) | (static_cast<u32>(delta) & 0xffffu);
+    };
+
+    // Load {tlas_hdr, rays} from s[4:5], then nbo (+0x20) and root (+0xc4) from tlas_hdr.
+    emit({0xf4080802u, 0xfa000000u}); // s_load_dwordx4 s[32:35], s[4:5], 0x0
+    emit({0xbf8cc07fu});              // s_waitcnt lgkmcnt(0)
+    emit({0xbe820320u, 0xbe830321u}); // s_mov_b32 s2, s32; s_mov_b32 s3, s33
+    emit({0xf4040201u, 0xfa000020u}); // s_load_dwordx2 s[8:9], s[2:3], 0x20 (nbo)
+    emit({0xf4000281u, 0xfa0000c4u}); // s_load_dword s10, s[2:3], 0xc4 (tlas root)
+    // Load lane ray into v[50:56] from rays + 32 * v0.
+    emit({0x34020085u});                         // v_lshlrev_b32 v1, 5, v0
+    emit({0x7e060223u});                         // v_mov_b32 v3, s35
+    emit({0xd70f6a02u, 0x02020222u});            // v_add_co_u32 v2, vcc_lo, s34, v1
+    emit({0x50060680u});                         // v_add_co_ci_u32 v3, vcc_lo, 0, v3, vcc_lo
+    emit({0xdc388000u, 0x327d0002u});            // global_load_dwordx4 v[50:53], v[2:3], off
+    emit({0xdc388010u, 0x367d0002u});            // global_load_dwordx4 v[54:57], v[2:3], off offset:16
+    emit({0xbf8c0070u});                         // s_waitcnt vmcnt(0) lgkmcnt(0)
+    // tlas_node_base = tlas_hdr + nbo; encoded_tlas = tlas_node_base >> 3 in v[2:3].
+    emit({0x80060802u, 0x82070903u});            // s_add_u32 s6, s2, s8; s_addc_u32 s7, s3, s9
+    emit({0x7e040206u, 0x7e060207u});            // v_mov_b32 v2, s6; v_mov_b32 v3, s7
+    emit({0xd7000002u, 0x02020483u});            // v_lshrrev_b64 v[2:3], 3, v[2:3]
+    if (!terminate_on_first_hit) {
+      emit({0x380606ffu, 0x04000000u});          // v_or_b32 v3, 0x4000000, v3 (cull_back)
+    }
+    // Trinity BVH8 T# in s[12:15]: base 0, sorted, max size, bary+pointer_flags+inst+compressed.
+    AppendSMovLiteral(&c, 12, 0u);
+    AppendSMovLiteral(&c, 13, 0x80000000u);
+    AppendSMovLiteral(&c, 14, 0xffffffffu);
+    AppendSMovLiteral(&c, 15, 0x81f003ffu);
+    emit({0xbe90037eu});                         // s_mov_b32 s16, exec_lo
+    if (terminate_on_first_hit) {
+      emit({0xbe91037eu});                       // s_mov_b32 s17, exec_lo (alive mask)
+    }
+    // Initialize traversal state: v[4:5]=enc, v6=extent, v7=mask, v[8:13]=ray, v14=node.
+    emit({0x7e080302u, 0x7e0a0303u});            // v_mov_b32 v4, v2; v_mov_b32 v5, v3
+    if (terminate_on_first_hit) {
+      AppendVMovLiteral(&c, 6, std::bit_cast<u32>(100.0f));
+    } else {
+      emit({0x7e0c0335u});                       // v_mov_b32 v6, v53 (ray t_max)
+    }
+    AppendVMovLiteral(&c, 7, 0xffu);             // v7 = cull_mask
+    emit({0x7e100332u, 0x7e120333u, 0x7e140334u}); // v[8:10] = origin v[50:52]
+    emit({0x7e160336u, 0x7e180337u, 0x7e1a0338u}); // v[11:13] = dir v[54:56]
+    emit({0x7e1c020au});                         // v_mov_b32 v14, s10 (tlas root)
+    emit({0x341e008fu});                         // v_lshlrev_b32 v15, 15, v0 (stack ctrl)
+    AppendVMovLiteral(&c, 16, 0xffffffffu);      // v16 = inst_node
+    AppendVMovU32(&c, 17, 0u);                   // v17 = best_u
+    AppendVMovU32(&c, 18, 0u);                   // v18 = best_v
+    AppendVMovLiteral(&c, 19, 0xffffffffu);      // v19 = best_tri
+    AppendVMovLiteral(&c, 20, 0xffffffffu);      // v20 = best_inst
+    AppendVMovU32(&c, 21, 0u);                   // v21 = iterations
+    emit({0x7e2c0306u});                         // v_mov_b32 v22, v6 (best_t)
+    AppendVMovLiteral(&c, 23, 0xffffffffu);      // v23 = stack walkback sentinel (-1)
+
+    const size_t loop_pc = c.size();
+    emit({0x4a2a2a81u});                         // v_add_nc_u32 v21, 1, v21
+    emit({0x363c1c87u});                         // v_and_b32 v30, 7, v14 (kind = node & 7)
+    // image_bvh8_intersect_ray v[32:41], v[4:14], s[12:15] (r128=1, dmask=0xf, nsa=0)
+    emit({EncodeMimg0(0xe5, 15, 0, false, 0, true), EncodeMimg1(32, 4, 3)});
+    emit({0xbf8c3f70u});                         // s_waitcnt vmcnt(0)
+
+    // Triangle handler: if (kind <= 1)
+    emit({0x7d8c3c81u});                         // v_cmp_ge_u32 vcc_lo, 1, v30 (1 >= kind)
+    emit({0xbe943c6au});                         // s_and_saveexec_b32 s20, vcc_lo
+    const size_t br_after_tri = c.size();
+    emit({EncodeSopp(0x08, 0)});                 // s_cbranch_execz after_tri
+    const auto test_slot = [&](u32 slot, u32 tnum, u32 tden, u32 uv_u, u32 uv_v) {
+      emit({EncodeVop1(0x2a, 24, 256 + tden)});          // v_rcp_f32 v24, tden
+      emit({EncodeVop2(0x08, 25, 256 + tnum, 24)});      // v_mul_f32 v25, tnum, v24 (t)
+      emit({EncodeVopc(0x04, 256 + 6, 25)});             // v_cmp_gt_f32 vcc_lo, v6, v25 (extent > t)
+      // Non-opaque if sign bit of uv_u is set (uv_u < 0 signed).
+      AppendVop3(&c, 0x081, 22, 256 + uv_u, InlineU32(0), 0); // v_cmp_lt_i32 s22, uv_u, 0
+      emit({EncodeVop2(0x1b, 24, 255, 24), 0x7fffffffu});     // v_and_b32 v24, 0x7fffffff, |rcp(tden)|
+      emit({EncodeVop2(0x1b, 26, 255, uv_u), 0x7fffffffu});   // v_and_b32 v26, 0x7fffffff, |u_num|
+      emit({EncodeVop2(0x1b, 27, 255, uv_v), 0x7fffffffu});   // v_and_b32 v27, 0x7fffffff, |v_num|
+      emit({EncodeVop2(0x08, 26, 256 + 26, 24)});             // v_mul_f32 v26, |u_num|, |rcp(tden)|
+      emit({EncodeVop2(0x08, 27, 256 + 27, 24)});             // v_mul_f32 v27, |v_num|, |rcp(tden)|
+      // Alpha test: |u| >= 0.25f (0x3e800000).
+      AppendVMovLiteral(&c, 28, 0x3e800000u);
+      AppendVop3(&c, 0x003, 23, 256 + 28, 256 + 26, 0);  // v_cmp_le_f32 s23, 0.25f, |u|
+      emit({EncodeSop2(0x14, 24, 22, 23)});              // s_andn2_b32 s24, s22, s23 (rejected)
+      emit({EncodeSop2(0x14, 106, 106, 24)});            // s_andn2_b32 vcc_lo, vcc_lo, s24
+      emit({EncodeSop1(0x3c, 25, 106)});                 // s_and_saveexec_b32 s25, vcc_lo
+      if (terminate_on_first_hit) {
+        emit({EncodeSop2(0x14, 17, 17, 126)});           // s_andn2_b32 s17, s17, exec_lo
+      } else {
+        emit({EncodeVop1(0x01, 6, 256 + 25)});           // v_mov_b32 v6, v25 (extent = t)
+      }
+      emit({EncodeVop1(0x01, 22, 256 + 25)});            // v_mov_b32 v22, v25 (best_t)
+      emit({EncodeVop1(0x01, 17, 256 + 26)});            // v_mov_b32 v17, v26 (best_u)
+      emit({EncodeVop1(0x01, 18, 256 + 27)});            // v_mov_b32 v18, v27 (best_v)
+      emit({EncodeVop2(0x1b, 19, 255, 14), 0xfffffffeu}); // v_and_b32 v19, ~1, v14
+      if (slot == 1u) {
+        emit({EncodeVop2(0x1c, 19, InlineU32(1), 19)});  // v_or_b32 v19, 1, v19
+      }
+      emit({EncodeVop1(0x01, 20, 256 + 16)});            // v_mov_b32 v20, v16 (best_inst)
+      emit({EncodeSop1(0x04, 126, 25)});                 // s_mov_b32 exec_lo, s25
+    };
+    test_slot(0u, 32, 33, 34, 35);
+    test_slot(1u, 36, 37, 38, 39);
+    // Triangle chaining from v40 (shape): delta = (v40 >> 24) & 0xf9.
+    emit({EncodeVop2(0x18, 24, InlineU32(24), 40)});     // v_lshrrev_b32 v24, 24, v40
+    emit({EncodeVop2(0x1b, 24, 255, 24), 0xf9u});        // v_and_b32 v24, 0xf9, v24
+    emit({EncodeVop2(0x1b, 25, 255, 14), 0xfffffffeu});  // v_and_b32 v25, ~1, v14
+    emit({EncodeVop2(0x25, 25, 256 + 25, 24)});          // v_add_nc_u32 v25, v25, v24
+    emit({EncodeVopc(0xc5, InlineU32(0), 24)});          // v_cmp_ne_u32 vcc_lo, 0, v24
+    AppendVMovLiteral(&c, 38, 0xfffffff9u);              // v38 = stop marker
+    AppendVMovLiteral(&c, 39, 0xffffffffu);              // v39 = -1 (no chain)
+    emit({EncodeSop1(0x3c, 25, 106)});                   // s_and_saveexec_b32 s25, vcc_lo
+    emit({EncodeVop1(0x01, 39, 256 + 25)});              // v_mov_b32 v39, v25 (chained tri)
+    emit({EncodeSop1(0x04, 126, 25)});                   // s_mov_b32 exec_lo, s25
+    patch_branch(br_after_tri, c.size());
+    emit({0xbefe0314u});                                 // s_mov_b32 exec_lo, s20
+
+    // Instance handler: if (kind == 6)
+    emit({EncodeVopc(0xc2, InlineU32(6), 30)});          // v_cmp_eq_u32 vcc_lo, 6, v30
+    emit({0xbe943c6au});                                 // s_and_saveexec_b32 s20, vcc_lo
+    const size_t br_after_inst = c.size();
+    emit({EncodeSopp(0x08, 0)});                         // s_cbranch_execz after_inst
+    emit({EncodeVop1(0x01, 4, 256 + 34)});               // v_mov_b32 v4, v34 (blas_enc_lo)
+    emit({EncodeVop1(0x01, 5, 256 + 35)});               // v_mov_b32 v5, v35 (blas_enc_hi)
+    emit({EncodeVop1(0x01, 16, 256 + 14)});              // v_mov_b32 v16, v14 (inst_node)
+    AppendVMovLiteral(&c, 38, 0xfffffff9u);              // v38 = stop marker (push only v39=root)
+    patch_branch(br_after_inst, c.size());
+    emit({0xbefe0314u});                                 // s_mov_b32 exec_lo, s20
+
+    // ds_bvh_stack_rtn_b32 v14, v15, v23, v[32:39] offset:16
+    emit({EncodeDs0(0xe1, 16), EncodeDs1Ex(14, 32, 23, 15)});
+    emit({0xbf8cc07fu});                                 // s_waitcnt lgkmcnt(0)
+
+    // If bit 31 of stack_ctrl (v15 < 0 signed) is set, return from BLAS to TLAS.
+    emit({EncodeVopc(0x84, InlineU32(0), 15)});          // v_cmp_gt_i32 vcc_lo, 0, v15 (0 > v15 => v15 < 0)
+    emit({0xbe943c6au});                                 // s_and_saveexec_b32 s20, vcc_lo
+    emit({0x7e080302u, 0x7e0a0303u});                    // v4 = tlas_enc_lo; v5 = tlas_enc_hi
+    emit({0x7e100332u, 0x7e120333u, 0x7e140334u});       // v[8:10] = world origin
+    emit({0x7e160336u, 0x7e180337u, 0x7e1a0338u});       // v[11:13] = world dir
+    emit({0xbefe0314u});                                 // s_mov_b32 exec_lo, s20
+
+    // Exit lanes with next_node == 0xfffffffe (or !alive in terminate-on-first-hit mode).
+    AppendVMovLiteral(&c, 24, 0xfffffffeu);
+    emit({EncodeVopc(0xc5, 256 + 24, 14)});              // v_cmp_ne_u32 vcc_lo, 0xfffffffe, v14
+    emit({EncodeSop2(0x0e, 126, 126, 106)});             // s_and_b32 exec_lo, exec_lo, vcc_lo
+    if (terminate_on_first_hit) {
+      emit({EncodeSop2(0x0e, 126, 126, 17)});            // s_and_b32 exec_lo, exec_lo, s17
+    }
+    const size_t br_loop = c.size();
+    emit({EncodeSopp(0x09, 0)});                         // s_cbranch_execnz loop
+    patch_branch(br_loop, loop_pc);
+
+    // Restore exec and store {best_t, best_u, best_v, best_tri, best_inst, iterations}.
+    emit({0xbefe0310u});                                 // s_mov_b32 exec_lo, s16
+    emit({0x7e500316u, 0x7e520311u, 0x7e540312u, 0x7e560313u}); // v[40:43] = {best_t, u, v, tri}
+    emit({0x7e580314u, 0x7e5a0315u});                           // v[44:45] = {inst, iters}
+    emit({0xe0781000u, 0x80002801u}); // buffer_store_dwordx4 v[40:43], v1, s[0:3], 0 offen
+    emit({0xe0741010u, 0x80002c01u}); // buffer_store_dwordx2 v[44:45], v1, s[0:3], 0 offen offset:16
+    emit({0xbf810000u});              // s_endpgm
+    return c;
+  }
+
+  void CheckRayQueryTraversalTrinity() {
+    static constexpr ShaderProfile profile{.maintenance8 = true, .ray_query = true};
+    const auto compile_info = [&](std::span<const u32> code, ShaderType stage) {
+      ShaderComputeInputInfo compute{};
+      compute.wave_size = 32;
+      compute.host_subgroup_size = 32;
+      compute.threads_num[0] = 8;
+      compute.threads_num[1] = compute.threads_num[2] = 1;
+      compute.thread_ids_num = 1;
+      compute.lds_size_dwords = 32 * 16;
+      ShaderPixelInputInfo pixel{};
+      const std::array<u32, 64> user_data{};
+      ShaderRecompiler::CompileOptions options;
+      options.stage = stage;
+      options.wave_size = 32;
+      options.profile = &profile;
+      options.user_data = user_data;
+      if (stage == ShaderType::Compute) {
+        options.input_info.compute = &compute;
+      } else {
+        options.input_info.pixel = &pixel;
+      }
+      auto translated = ShaderRecompiler::TranslateProgram(code, options);
+      ShaderRecompiler::IR::ResourceSpecialization specialization;
+      specialization.buffers.resize(translated.program.info.buffers.size());
+      auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
+      if (stage == ShaderType::Compute) {
+        spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+        std::string diag;
+        tools.SetMessageConsumer([&](spv_message_level_t, const char *, const spv_position_t &,
+                                     const char *msg) { diag += std::string(msg) + "\n"; });
+        if (!tools.Validate(compiled.spirv)) {
+          std::printf("[gpu]     Trinity SPIR-V validation failed:\n%s\n", diag.c_str());
+          Require("RayQueryTraversalTrinity", "spirv-val", false, "invalid Trinity ray-query SPIR-V");
+        }
+      }
+      return compiled.program.info;
+    };
+    const auto closest = TrinityTraversalProgram(false);
+    const auto any_hit = TrinityTraversalProgram(true);
+    const auto ci_closest = compile_info(closest, ShaderType::Compute);
+    const auto ci_any = compile_info(any_hit, ShaderType::Compute);
+    const auto ci_pixel = compile_info(closest, ShaderType::Pixel);
+    Require("RayQueryTraversalTrinity", "closest-hit match",
+            ci_closest.ray_query && ci_closest.ray_query_tlas == std::array{0u, 1u},
+            "closest-hit Trinity BVH8 loop was not rewritten to hardware ray query");
+    Require("RayQueryTraversalTrinity", "terminate-first match",
+            ci_any.ray_query && ci_any.ray_query_tlas == std::array{0u, 1u},
+            "terminate-on-first-hit Trinity BVH8 loop was not rewritten to hardware ray query");
+    Require("RayQueryTraversalTrinity", "pixel rejected", !ci_pixel.ray_query,
+            "pixel shader Trinity BVH8 traversal should not use ray query");
+
+    const auto run_case = [&](const char *name, const std::vector<u32> &program,
+                              bool terminate_on_first_hit) {
+      using T = TrinityBvh;
+      constexpr auto page = BufferCache::CACHING_PAGESIZE;
+      constexpr u32 Miss = ~0u;
+      constexpr u32 lanes = 8;
+      EnsureRuntimeContext();
+      int64_t direct = -1;
+      void *mapped = nullptr;
+      bool allocated =
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), 4 * page, page, 0, &direct) == 0;
+      if (allocated) {
+        allocated =
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, 4 * page, 0x3, 0, direct, page) == 0;
+      }
+      Require(name, "allocation", allocated, "guest allocation failed");
+      const auto blas = reinterpret_cast<uint64_t>(mapped);
+      const auto blas_base = blas + T::NodeOffset;
+      const auto tlas = blas + page, table = tlas + page, output = table + page;
+      auto *words = static_cast<u32 *>(mapped);
+      std::fill_n(words, 4 * page / sizeof(u32), 0u);
+      WriteTrinityTestBlas({words});
+      const T top{words + page / sizeof(u32)};
+      constexpr std::array<float, 6> empty_b{0, 0, 0, 0, 0, 0};
+      constexpr std::array<float, 12> id{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+      constexpr std::array<float, 12> o2w1{2, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 1};
+      constexpr std::array<float, 12> w2o1{0.5f, 0, 0, -5, 0, 1, 0, 0, 0, 0, 1, -1};
+      constexpr std::array<float, 12> o2w3{1, 0, 0, 17, 0, 1, 0, 2.2f, 0, 0, 1, 4};
+      constexpr std::array<float, 12> w2o3{1, 0, 0, -17, 0, 1, 0, -2.2f, 0, 0, 1, -4};
+      top.Header(0x020c0024u, 10u, T::Link(0, 3));
+      top.CompressedBlock(0, 2, {6u, 6u, 6u, 6u},
+                          {{{0, 0, 4.5f, 3, 1, 5.5f},
+                            {16, 0, 5.5f, 20, 4, 6.5f},
+                            {3, 0, 4.5f, 5, 4, 5.5f},
+                            {17, 2.2f, 8.5f, 20, 3.2f, 9.5f}}});
+      top.CompressedBlock(1, 0, {T::Empty, T::Empty, T::Empty, T::Empty},
+                          {{empty_b, empty_b, empty_b, empty_b}});
+      top.Instance(2, blas_base, T::Link(2, 4), 0u, 0xffu, id, id, 0x10);     // inst_node=22
+      top.Instance(4, blas_base, T::Link(3, 5), 4u, 0xffu, w2o1, o2w1, 0x11); // inst_node=38, cull-disable
+      top.Instance(6, blas_base, T::Link(3, 5), 0u, 0xffu, id, id, 0x12);     // inst_node=54, back-face
+      top.Instance(8, blas_base, T::Link(2, 4), 0u, 0xffu, w2o3, o2w3, 0x13); // inst_node=70, behind inst 1
+
+      struct Lane {
+        std::array<float, 3> origin;
+        float t_max = 100.0f;
+        std::array<float, 3> direction{0, 0, 1};
+        float t = 100.0f, u = 0, v = 0;
+        u32 tri = Miss, inst = Miss;
+      };
+      constexpr auto NaN = std::numeric_limits<float>::quiet_NaN();
+      const std::array<Lane, 8> cases{{
+          {{0.2f, 0.3f, 0}, 100, {0, 0, 1}, 5, 0.3f, 0.2f, 40, 22},   // Opaque slot 0
+          {{0.9f, 0.6f, 0}, 100, {0, 0, 1}, 5, 0.5f, 0.4f, 41, 22},   // Non-opaque slot 1 alpha-pass
+          {{2.2f, 0.3f, 0}, 100, {0, 0, 1}, 5, 0.3f, 0.2f, 48, 22},   // Chained opaque
+          {{16.8f, 0.6f, 0}, 100, {0, 0, 1}, 6, 0.2f, 0.3f, 56, 38},  // Back-face + inst_flags=4
+          terminate_on_first_hit
+              ? Lane{{3.4f, 0.6f, 0}, 100, {0, 0, 1}, 5, 0.2f, 0.3f, 56, 54}  // Double-sided hit
+              : Lane{{3.4f, 0.6f, 0}, 100, {0, 0, 1}, 100, 0, 0, Miss, Miss}, // Back-face culled
+          {{17.2f, 2.4f, 0}, 100, {0, 0, 1}, 9, 0.2f, 0.2f, 40, 70},  // Non-opaque alpha-reject -> inst 3
+          terminate_on_first_hit
+              ? Lane{{10.0f, 10.0f, 0}, 100, {0, 0, 1}, 100, 0, 0, Miss, Miss} // Miss
+              : Lane{{0.2f, 0.3f, 0}, 4, {0, 0, 1}, 4, 0, 0, Miss, Miss},      // t_max clip
+          {{0.2f, 0.3f, 0}, 100, {0, 0, NaN}, 100, 0, 0, Miss, Miss},          // NaN ray
+      }};
+      u32 *inputs = words + 2 * page / sizeof(u32);
+      const auto rays = table + 0x100;
+      inputs[0] = static_cast<u32>(tlas);
+      inputs[1] = static_cast<u32>(tlas >> 32);
+      inputs[2] = static_cast<u32>(rays);
+      inputs[3] = static_cast<u32>(rays >> 32);
+      for (u32 i = 0; i < lanes; ++i) {
+        const auto &lane = cases[i];
+        const std::array<float, 7> ray{lane.origin[0],   lane.origin[1],    lane.origin[2],
+                                       lane.t_max,       lane.direction[0], lane.direction[1],
+                                       lane.direction[2]};
+        for (u32 k = 0; k < ray.size(); ++k) {
+          inputs[0x40 + 8 * i + k] = std::bit_cast<u32>(ray[k]);
+        }
+      }
+      ShaderMapUserData(reinterpret_cast<uint64_t>(program.data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<uint32_t>(program.size() * sizeof(u32))});
+
+      m_runtime_context.ray_query_enabled = true;
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        auto &scheduler = context.GetCommandScheduler();
+        auto &cache = context.GetBufferCache();
+        auto &shaders = processor.GetShCtx();
+        context.MapMemory(blas, 4 * page);
+        (void)cache.ObtainBuffer(blas, 3 * page, false);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(program.data()),
+                             .num_thread_x = lanes,
+                             .num_thread_y = 1,
+                             .num_thread_z = 1,
+                             .user_sgpr = 6,
+                             .lds_size = 4});
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(output);
+        descriptor.fields[2] = lanes * 32;
+        descriptor.fields[3] =
+            DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        for (u32 i = 0; i < 4; ++i) {
+          shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+        }
+        shaders.SetCsUserSgpr(4, static_cast<u32>(table));
+        shaders.SetCsUserSgpr(5, static_cast<u32>(table >> 32));
+        const auto dispatch = [&] {
+          const u32 wave32 = 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+          processor.DispatchDirect(1, 1, 1, 0x41u | wave32);
+          scheduler.Finish();
+          cache.ProcessFaultBuffer();
+          cache.ReadMemory(output, lanes * 32);
+          std::vector<u32> result(lanes * 8);
+          Require(name, "readback",
+                  LibKernel::Memory::TryReadBacking(output, result.data(), lanes * 32),
+                  "Trinity traversal output readback failed");
+          return result;
+        };
+        const auto expect = [&](const char *step, const std::vector<u32> &result) {
+          const auto close_to = [](u32 value, float wanted) {
+            return std::abs(std::bit_cast<float>(value) - wanted) < 1e-4f;
+          };
+          for (u32 i = 0; i < lanes; ++i) {
+            const u32 *hit = result.data() + 8 * i;
+            const auto &lane = cases[i];
+            const bool ok = close_to(hit[0], lane.t) && close_to(hit[1], lane.u) &&
+                            close_to(hit[2], lane.v) && hit[3] == lane.tri && hit[4] == lane.inst;
+            if (!ok) {
+              std::printf("[gpu]     %s ray %u: t %f u %f v %f tri %u inst %u iters %u\n", step, i,
+                          std::bit_cast<float>(hit[0]), std::bit_cast<float>(hit[1]),
+                          std::bit_cast<float>(hit[2]), hit[3], hit[4], hit[5]);
+            }
+            Require(name, step, ok, "a Trinity ray found the wrong hit");
+          }
+        };
+        const auto walked = dispatch();
+        expect("guest walk", walked);
+        const auto queried = [&](const std::vector<u32> &result) {
+          // Ray 0 hits box -> inst -> box -> tri in >= 4 software iterations, vs 1 in ray query.
+          return result[5] < walked[5] && result[8 * 2 + 5] < walked[8 * 2 + 5];
+        };
+        auto result = dispatch();
+        for (u32 call = 0; call < 8 && !queried(result); ++call) {
+          expect("guest walk", result);
+          result = dispatch();
+        }
+        Require(name, "ray query", queried(result), "Trinity loop never traced the host mirror");
+        expect("ray query", result);
+        result = dispatch();
+        Require(name, "ray query", queried(result), "Trinity loop stopped tracing the host mirror");
+        expect("ray query", result);
+        context.UnmapMemory(blas, 4 * page);
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      m_runtime_context.ray_query_enabled = false;
+      bool released = LibKernel::Memory::KernelMunmap(blas, 4 * page) == 0;
+      if (released) {
+        released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 4 * page) == 0;
+      }
+      Require(name, "release", released, "guest allocation release failed");
+      std::printf("[gpu]     %-32s ok\n", name);
+    };
+
+    run_case("RayQueryTraversal Trinity closest", closest, false);
+    run_case("RayQueryTraversal Trinity any-hit", any_hit, true);
   }
 
   // A traversal over the fan BLAS and a TLAS root box over four instances: A; B scaled, moved and

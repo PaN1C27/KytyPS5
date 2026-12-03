@@ -349,6 +349,10 @@ uint32_t              EmitRayQueryCandidate(ValueEmitContext& ctx, const IR::Ins
 uint32_t              EmitRayQueryCandidateInstance(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryCandidateFrontFace(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitRayQueryConfirm(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitRayQueryTrinityStart(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryTrinityHit(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryTrinityMeta(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryTrinityStep(ValueEmitContext& ctx, const IR::Inst& inst);
 inline constexpr auto EmitImageQueryDimensions = EmitImage;
 inline constexpr auto EmitImageQueryLod        = EmitImage;
 inline constexpr auto EmitImageRead            = EmitImage;

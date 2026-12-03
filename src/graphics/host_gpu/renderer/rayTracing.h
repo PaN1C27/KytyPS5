@@ -2,12 +2,16 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RAYTRACING_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -19,10 +23,11 @@ class RenderContext;
 struct GraphicContext;
 struct RayTracingTestAccess;
 
-// Mirrors guest BVHs (header formats 1, 3, 6 and 10) into host acceleration structures. The guest
-// builds and refits them on the GPU, so a GPU job reads them there; the host reads back only what
-// sizes the builds. A guest TLAS instance names a (BLAS, subtree root) pair, mirrored as one BLAS
-// over the subtree's prim-record range.
+// Mirrors guest BVHs (header formats 1, 3, 6, 10 base and 10 Trinity BVH8) into host acceleration
+// structures. The guest builds and refits them on the GPU, so a GPU job reads them there; the host
+// reads back only what sizes the builds. A guest TLAS instance names a (BLAS, subtree root) pair,
+// mirrored as one BLAS over the subtree's prim-record range (base formats) or over its opaque and
+// non-opaque triangle nodes (format 10 Trinity BVH8).
 class RayTracing {
 public:
 	explicit RayTracing(RenderContext& context);
@@ -30,20 +35,26 @@ public:
 	KYTY_CLASS_NO_COPY(RayTracing);
 
 	// Records the mirror of the guest TLAS header at `tlas`. Returns the device address of its
-	// context {u32 valid, u32 guest instance count, u32, u64 TLAS address at +16, u64 guest
-	// instance array at +24}, valid once every visible instance has a mirror of its pair as the
-	// guest holds it at the dispatch. New or changed BVHs get mirrors a few readbacks later; a
-	// call made while every readback area is in flight waits for one if none holds its TLAS, and
-	// otherwise reads nothing back. Instance i has custom index i and SBT offset equal to the first
-	// prim record of its range, so a hit's record is that plus the primitive. The context and the
-	// mirrors serve the commands recorded before the next call. The guest page table must be
-	// synchronized first (PrepareBda).
+	// context {u32 valid, u32 guest instance count, u32, u32, u64 TLAS address at +16, u64 guest
+	// instance array or Trinity TLAS node base at +24, u64 InstMeta array at +32}, valid once
+	// every visible instance has a mirror of its pair as the guest holds it at the dispatch. New
+	// or changed BVHs get mirrors a few readbacks later; a call made while every readback area is
+	// in flight waits for one if none holds its TLAS, and otherwise reads nothing back. Base
+	// instance i has custom index i and SBT offset equal to the first prim record of its range;
+	// Trinity BVH8 instance i has instance ID i indexing InstMeta[] for its tri_nodes table,
+	// non-opaque offset, and guest TLAS node unit. The context and the mirrors serve the commands
+	// recorded before the next call. The guest page table must be synchronized first (PrepareBda).
 	[[nodiscard]] vk::DeviceAddress Prepare(uint64_t tlas);
 
 	// Called at each suspend point. Every EvictFrames of them, the mirrors no call used since the
 	// last pass go: TLASes no call prepared, pairs no visible instance of a prepared TLAS named,
 	// and BLASes left without pairs. A BVH used again gets its mirror a few readbacks later.
 	void RunGarbageCollector();
+
+	// Notifies that guest memory in [address, address + size) may have changed (thread-safe).
+	void OnMemoryWrite(uint64_t address, uint64_t size);
+	// Notifies that a shader performed an untracked BDA address write (thread-safe).
+	void OnUntrackedWrite();
 
 private:
 	friend struct RayTracingTestAccess;
@@ -57,7 +68,9 @@ private:
 		vk::DeviceAddress            address        = 0;
 		vk::DeviceSize               build_scratch  = 0;
 		vk::DeviceSize               update_scratch = 0;
-		uint32_t                     capacity       = 0; // Primitives or instances.
+		uint32_t                     capacity       = 0; // Primitives (geometry 0) or instances.
+		uint32_t                     capacity2      = 0; // Primitives (geometry 1, Trinity non-opaque).
+		uint32_t                     geometry_count = 0;
 	};
 
 	struct Blas {
@@ -75,31 +88,49 @@ private:
 	};
 
 	struct Pair {
-		uint32_t                blas;
-		uint32_t                root;
+		uint32_t                blas         = ~0u;
+		uint64_t                blas_address = 0; // Trinity: blas_node_base.
+		uint32_t                root         = 0;
 		Structure               structure;
-		std::unique_ptr<Buffer> boxes; // Box nodes the last walk visited.
-		uint32_t                box_capacity = 0;
-		uint32_t                box_count    = 0;
-		uint32_t                links        = 0; // Their link hash.
-		// Range of the last walk, or the header's records at the BLAS root, under BLAS topology
-		// `topology`.
+		std::unique_ptr<Buffer> boxes;     // Box nodes (or Trinity box block entries) visited.
+		std::unique_ptr<Buffer> tri_nodes; // Trinity: uint32_t tri_node[tri_capacity].
+		std::unique_ptr<Buffer> triangles; // Trinity: float3 vertices[3 * tri_capacity].
+		uint32_t                box_capacity    = 0;
+		uint32_t                box_count       = 0;
+		uint32_t                tri_capacity    = 0;
+		uint32_t                opaque_count    = 0;
+		uint32_t                nonopaque_count = 0;
+		uint32_t                links           = 0; // Box link hash.
+		// Base: range of the last walk, or the header's records at the BLAS root, under BLAS
+		// topology `topology`. Trinity: `topology` is the triangle flags/chain hash.
 		uint32_t count          = 0;
 		uint32_t first          = 0;
 		uint32_t topology       = 0;
-		uint32_t geometry       = 0; // BLAS geometry at the last build or update.
+		uint32_t geometry       = 0; // Geometry hash at the last build or update.
 		uint64_t update_serial  = 0;
-		bool     built          = false; // The structure holds the range.
+		uint64_t blas_range_begin = 0; // Trinity: byte start of visited nodes.
+		uint64_t blas_range_size  = 0; // Trinity: byte span of visited nodes.
+		bool     trinity        = false;
+		bool     dynamic        = false; // Trinity: vertices changed -> updated every call.
+		bool     malformed      = false; // Trinity: walk reported unsupported node/flag.
+		bool     built          = false; // The structure holds the current range/triangles.
 		bool     walked         = false;
 		bool     walking        = false;
 		bool     geometry_known = false;
 		bool     used           = true; // Since the last eviction pass.
+		bool     active         = true; // False once an unused Trinity pair changed or failed.
+		bool     dirty          = true; // Trinity: guest bytes may have changed since last verify.
 	};
 
 	struct Tlas {
 		Structure               structure;
 		std::unique_ptr<Buffer> instances;
+		std::unique_ptr<Buffer> inst_meta;
+		uint64_t                byte_size      = 0; // Trinity: header size field.
 		uint32_t                instance_slots = 64;
+		bool                    trinity        = false;
+		bool                    dirty          = true;
+		bool                    last_valid     = false;
 		bool                    used           = true; // Since the last eviction pass.
 	};
 
@@ -112,18 +143,19 @@ private:
 		uint32_t                instance_slots = 0;
 		size_t                  pairs          = 0;
 		std::vector<uint32_t>   walks;    // Pair per walk result.
-		std::vector<uint32_t>   verified; // Pairs whose boxes were hashed again.
-		std::vector<uint32_t>   covered;  // Records hashed per BLAS.
+		std::vector<uint32_t>   verified; // Pairs whose boxes/triangles were hashed again.
+		std::vector<uint32_t>   covered;  // Records hashed per base BLAS.
 	};
 
 	void Collect();
+	void DrainMemoryWrites();
 	void Apply(Area& area);
-	void AddPair(uint64_t blas, uint32_t root);
+	void AddPair(uint64_t blas, uint32_t root, bool trinity = false);
 	void Retire(std::unique_ptr<Buffer>& buffer);
 	void Retire(Structure& structure);
-	void Create(Structure& structure, const vk::AccelerationStructureGeometryKHR& geometry,
+	void Create(Structure& structure, std::span<const vk::AccelerationStructureGeometryKHR> geometries,
 	            vk::AccelerationStructureTypeKHR type, vk::BuildAccelerationStructureFlagsKHR flags,
-	            uint32_t capacity);
+	            std::span<const uint32_t> capacities);
 	void Reserve(std::unique_ptr<Buffer>& buffer, vk::BufferUsageFlags usage, uint64_t size,
 	             MemoryUsage memory = MemoryUsage::DeviceLocal);
 
@@ -150,6 +182,13 @@ private:
 	uint64_t                                          m_serial    = 0;
 	uint64_t                                          m_applied = 0; // Serial of the last readback.
 	uint32_t                                          m_frame   = 0; // Suspend points seen.
+	std::mutex                                        m_dirty_mutex;
+	RangeSet                                          m_pending_writes;
+	std::atomic<bool>                                 m_has_pending_writes {false};
+	std::atomic<bool>                                 m_untracked_write {false};
+	uint64_t                                          m_last_prepared_tlas  = 0;
+	vk::DeviceAddress                                 m_last_prepared_state = 0;
+	bool                                              m_last_had_pending    = true;
 };
 
 } // namespace Libs::Graphics

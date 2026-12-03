@@ -949,7 +949,7 @@ void Rewrite(Program& program, Traversal& t) {
 	const auto     invalid = entry(Op::LogicalNot, {valid});
 	const auto     start   = entry(Op::LogicalAnd, {valid, lanes});
 	entry(Op::RayQueryInitialize, {t.ray[0], t.ray[1], t.ray[2], t.ray[3], t.ray[4], t.ray[5],
-	                               t.ray[6], Value(t.cull_mask), start});
+	                               t.ray[6], Value(t.cull_mask), Value(0u), start});
 	const auto entering = entry(Op::SelectU1, {valid, entry(Op::RayQueryProceed, {start}), lanes});
 	for (auto* lane: t.lanes) {
 		lane->SetArg(Incoming(*lane, t.preheader), entering);
@@ -1065,7 +1065,7 @@ void RewriteWalk(Program& program, Walk& w) {
 	const auto     valid = entry(Op::RayQueryValid, {});
 	const auto     start = entry(Op::LogicalAnd, {valid, w.lanes});
 	entry(Op::RayQueryInitialize, {w.ray[0], w.ray[1], w.ray[2], w.ray[3], w.ray[4], w.ray[5],
-	                               w.ray[6], CullMask(w, Value(w.accepted)), start});
+	                               w.ray[6], CullMask(w, Value(w.accepted)), Value(0u), start});
 	const Inserter skip {w.skip->Parent(), Position(*w.skip)};
 	w.skip->SetArg(0, skip(Op::LogicalAnd, {w.skip->Arg(0), skip(Op::LogicalNot, {valid})}));
 	auto& alive = *w.header->PrependNewInst(w.header->begin(), Op::Phi);
@@ -1145,14 +1145,564 @@ void RewriteWalk(Program& program, Walk& w) {
 	w.leave->SetArg(0, leave(Op::SelectU1, {valid, leave(Op::LogicalNot, {any}), w.leave->Arg(0)}));
 }
 
+bool Dominates(const Program& program, const Block* dom, const Block* target) {
+	if (dom == target) return true;
+	if (program.blocks.empty() || dom == program.blocks.front()) return true;
+	std::unordered_set<const Block*> visited {dom};
+	std::vector<const Block*>        work {program.blocks.front()};
+	while (!work.empty()) {
+		const auto* cur = work.back();
+		work.pop_back();
+		if (cur == target) return false;
+		if (!visited.insert(cur).second) continue;
+		for (const auto* succ: cur->ImmSuccessors()) {
+			if (!visited.contains(succ)) work.push_back(succ);
+		}
+	}
+	return true;
+}
+
+Value PeelZeroSelect(Value value) {
+	std::unordered_set<const Inst*> seen;
+	for (;;) {
+		value = value.Resolve();
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr || !seen.insert(inst).second) return value;
+		if (inst->GetOpcode() == ValueOpcode::SelectU32 && Immediate(inst->Arg(2)) == 0u) {
+			value = inst->Arg(1);
+			continue;
+		}
+		if (inst->GetOpcode() == ValueOpcode::Phi && inst->NumArgs() == 2u) {
+			if (Immediate(inst->Arg(0)) == 0u) {
+				value = inst->Arg(1);
+				continue;
+			}
+			if (Immediate(inst->Arg(1)) == 0u) {
+				value = inst->Arg(0);
+				continue;
+			}
+		}
+		return value;
+	}
+}
+
+bool MatchAdd64Slots(const Program& program, Value node_base_64, std::array<uint32_t, 2>& tlas) {
+	const auto is_nbo_of = [&](uint32_t nbo_lo, uint32_t nbo_hi, uint32_t base_lo, uint32_t base_hi) {
+		const auto it_lo = program.srt_pointer_loads.find(nbo_lo);
+		const auto it_hi = program.srt_pointer_loads.find(nbo_hi);
+		if (it_lo == program.srt_pointer_loads.end() || it_hi == program.srt_pointer_loads.end()) {
+			return false;
+		}
+		return it_lo->second.base_slots == std::array {base_lo, base_hi} &&
+		       it_lo->second.offset == 0x20u &&
+		       it_hi->second.base_slots == std::array {base_lo, base_hi} &&
+		       it_hi->second.offset == 0x24u;
+	};
+	const auto check_quad = [&](std::optional<uint32_t> alo, std::optional<uint32_t> blo,
+	                            std::optional<uint32_t> ahi, std::optional<uint32_t> bhi) {
+		if (!alo || !blo || !ahi || !bhi) return false;
+		const std::array<std::array<uint32_t, 4>, 4> candidates {{
+		    {*alo, *ahi, *blo, *bhi},
+		    {*alo, *bhi, *blo, *ahi},
+		    {*blo, *bhi, *alo, *ahi},
+		    {*blo, *ahi, *alo, *bhi},
+		}};
+		for (const auto& c: candidates) {
+			if (is_nbo_of(c[2], c[3], c[0], c[1])) {
+				tlas = {c[0], c[1]};
+				return true;
+			}
+		}
+		return false;
+	};
+
+	if (const auto* add64 = Producer(node_base_64, ValueOpcode::IAdd64)) {
+		const auto* lhs = Producer(add64->Arg(0), ValueOpcode::CompositeConstructU64);
+		const auto* rhs = Producer(add64->Arg(1), ValueOpcode::CompositeConstructU64);
+		if (lhs != nullptr && rhs != nullptr &&
+		    check_quad(Slot(lhs->Arg(0)), Slot(rhs->Arg(0)), Slot(lhs->Arg(1)), Slot(rhs->Arg(1)))) {
+			return true;
+		}
+	}
+	const auto* pair = Producer(node_base_64, ValueOpcode::CompositeConstructU64);
+	if (pair == nullptr) return false;
+	const auto* sum_lo = Producer(pair->Arg(0), ValueOpcode::IAdd32);
+	const auto* sum_hi = Producer(pair->Arg(1), ValueOpcode::IAdd32);
+	if (sum_lo == nullptr || sum_hi == nullptr) return false;
+	const auto alo = Slot(sum_lo->Arg(0));
+	const auto blo = Slot(sum_lo->Arg(1));
+	if (!alo || !blo) return false;
+	// sum_hi is IAdd32(IAdd32(a_hi, b_hi), SelectU32(carry, 1, 0)) (operands in either order).
+	for (uint32_t side = 0; side < 2; ++side) {
+		const auto* hi_add = Producer(sum_hi->Arg(side), ValueOpcode::IAdd32);
+		const auto* carry  = Producer(sum_hi->Arg(1 - side), ValueOpcode::SelectU32);
+		if (hi_add == nullptr || carry == nullptr) continue;
+		if (Immediate(carry->Arg(1)) != 1u || Immediate(carry->Arg(2)) != 0u) continue;
+		const auto* cmp = Producer(carry->Arg(0), ValueOpcode::ULessThan32);
+		if (cmp == nullptr || cmp->Arg(0).Resolve().TryInstruction() != sum_lo) continue;
+		if (check_quad(alo, blo, Slot(hi_add->Arg(0)), Slot(hi_add->Arg(1)))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool TracesToBvh8Extract(Value value, const Inst& bvh8, uint32_t component,
+                         const Block* region_dom, const Program& program) {
+	std::unordered_set<const Inst*> seen;
+	std::vector<Value>              work {value};
+	while (!work.empty()) {
+		const auto cur = work.back().Resolve();
+		work.pop_back();
+		const auto* inst = cur.TryInstruction();
+		if (inst == nullptr || !seen.insert(inst).second) continue;
+		if (inst->GetOpcode() == ValueOpcode::Bvh8Extract &&
+		    inst->Arg(0).Resolve().TryInstruction() == &bvh8 &&
+		    Immediate(inst->Arg(1)) == component) {
+			return true;
+		}
+		if (!Dominates(program, region_dom, inst->Parent())) continue;
+		if (inst->GetOpcode() == ValueOpcode::SelectU32) {
+			work.push_back(inst->Arg(1));
+			work.push_back(inst->Arg(2));
+		} else if (inst->GetOpcode() == ValueOpcode::Phi) {
+			for (size_t i = 0; i < inst->NumArgs(); ++i) work.push_back(inst->Arg(i));
+		}
+	}
+	return false;
+}
+
+bool TracesToValueInRegion(Value value, Value target, const Block* region_dom,
+                           const Program& program) {
+	std::unordered_set<const Inst*> seen;
+	std::vector<Value>              work {value};
+	while (!work.empty()) {
+		const auto cur = work.back().Resolve();
+		work.pop_back();
+		if (cur == target.Resolve()) return true;
+		const auto* inst = cur.TryInstruction();
+		if (inst == nullptr || !seen.insert(inst).second) continue;
+		if (!Dominates(program, region_dom, inst->Parent())) continue;
+		if (inst->GetOpcode() == ValueOpcode::SelectU32) {
+			work.push_back(inst->Arg(1));
+			work.push_back(inst->Arg(2));
+		} else if (inst->GetOpcode() == ValueOpcode::Phi) {
+			for (size_t i = 0; i < inst->NumArgs(); ++i) work.push_back(inst->Arg(i));
+		}
+	}
+	return false;
+}
+
+// A format 10 Trinity BVH8 traversal loop driven by Bvh8Intersect + BvhStack.
+struct TrinityTraversal {
+	Block*                  header       = nullptr;
+	Block*                  latch        = nullptr;
+	Block*                  entry_block  = nullptr;
+	std::span<Block* const> loop;
+	Inst*                   bvh8         = nullptr;
+	Inst*                   bvh_stack    = nullptr;
+	Inst*                   exec_phi     = nullptr;
+	Inst*                   node_phi     = nullptr;
+	Inst*                   enc_lo_phi   = nullptr;
+	Inst*                   enc_hi_phi   = nullptr;
+	Inst*                   extent_phi   = nullptr; // Closest-hit mode.
+	Value                   extent_after {};
+	Value                   alive_after {};         // Terminate-on-first-hit mode.
+	bool                    terminate_on_first_hit = false;
+	std::vector<Inst*>      inst_node_phis;
+	std::array<Value, 7>    ray {};                 // World origin xyz, direction xyz, t_max.
+	Value                   cull_mask {};
+	Value                   entry_lanes {};
+	uint32_t                vk_ray_flags = 0;
+	std::array<uint32_t, 2> tlas {};
+};
+
+bool MatchTrinityBvh8(const Program& program, Inst& bvh8, TrinityTraversal& t) {
+	if (!std::ranges::all_of(bvh8.Uses(), [](const Use& use) {
+		    return use.user->GetOpcode() == ValueOpcode::Bvh8Extract &&
+		           Immediate(use.user->Arg(1)) <= 16u;
+	    })) {
+		return false;
+	}
+	t.header = EnclosingLoop(program, bvh8.Parent());
+	if (t.header == nullptr) return false;
+	t.latch = t.header->terminator.continue_block;
+	if (t.latch == nullptr) return false;
+	const auto preds = t.header->ImmPredecessors();
+	if (std::ranges::find(preds, t.latch) == preds.end()) return false;
+	t.loop = std::span(program.blocks.begin() + BlockIndex(program, t.header),
+	                   program.blocks.begin() + BlockIndex(program, t.latch) + 1);
+
+	// Require exactly one Bvh8Intersect and one BvhStack in the loop, with bvh8 dominating stack.
+	t.bvh8 = &bvh8;
+	for (auto* block: t.loop) {
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == ValueOpcode::BvhIntersect) return false;
+			if (op == ValueOpcode::Bvh8Intersect && &inst != &bvh8) return false;
+			if (op == ValueOpcode::BvhStack) {
+				if (t.bvh_stack != nullptr) return false;
+				t.bvh_stack = &inst;
+			}
+		}
+	}
+	if (t.bvh_stack == nullptr || !Dominates(program, bvh8.Parent(), t.bvh_stack->Parent())) {
+		return false;
+	}
+	if (!std::ranges::all_of(t.bvh_stack->Uses(), [](const Use& use) {
+		    return use.user->GetOpcode() == ValueOpcode::CompositeExtractU32x2 &&
+		           Immediate(use.user->Arg(1)) < 2u;
+	    })) {
+		return false;
+	}
+
+	// Descriptor must be a Trinity BVH8 T# with base 0, barycentrics, pointer flags, instances and
+	// compressed boxes enabled. Identify the active entry predecessor first so self-looping header
+	// phis carrying the descriptor constants resolve cleanly.
+	const auto* descriptor = Producer(bvh8.Arg(0), ValueOpcode::CompositeConstructU32x4);
+	const auto* address    = Producer(bvh8.Arg(1), ValueOpcode::MakeImageAddress);
+	if (descriptor == nullptr || address == nullptr || address->NumArgs() < 11u) return false;
+
+	const auto header_phi = [&](Value value) -> Inst* {
+		auto* inst = Producer(value, ValueOpcode::Phi);
+		return inst != nullptr && inst->Parent() == t.header ? inst : nullptr;
+	};
+	t.enc_lo_phi = header_phi(address->Arg(0));
+	t.enc_hi_phi = header_phi(address->Arg(1));
+	t.node_phi   = header_phi(address->Arg(10));
+	t.exec_phi   = header_phi(bvh8.Arg(2));
+	std::array<Inst*, 6> ray_phis {};
+	for (uint32_t i = 0; i < 6; ++i) {
+		ray_phis[i] = header_phi(address->Arg(4 + i));
+		if (ray_phis[i] == nullptr) return false;
+	}
+	if (t.enc_lo_phi == nullptr || t.enc_hi_phi == nullptr || t.node_phi == nullptr ||
+	    t.exec_phi == nullptr) {
+		return false;
+	}
+
+	// Identify the unique active entry predecessor (other entry edges pass 0 for encoded_base).
+	for (auto* pred: preds) {
+		if (pred == t.latch) continue;
+		const auto lo_in = t.enc_lo_phi->Arg(Incoming(*t.enc_lo_phi, pred));
+		const auto hi_in = t.enc_hi_phi->Arg(Incoming(*t.enc_hi_phi, pred));
+		if (Immediate(lo_in) == 0u && Immediate(hi_in) == 0u) continue;
+		if (t.entry_block != nullptr) return false;
+		t.entry_block = pred;
+	}
+	if (t.entry_block == nullptr) return false;
+
+	const auto from_entry = [&](const Inst& phi) {
+		return phi.Arg(Incoming(phi, t.entry_block));
+	};
+	const auto entry_val = [&](Value v) {
+		v = v.Resolve();
+		if (auto* p = header_phi(v); p != nullptr && p->Arg(Incoming(*p, t.latch)) == Value(p)) {
+			return PeelZeroSelect(from_entry(*p));
+		}
+		return PeelZeroSelect(v);
+	};
+	const auto d0 = Immediate(entry_val(descriptor->Arg(0)));
+	const auto d1 = Immediate(entry_val(descriptor->Arg(1)));
+	const auto d3 = Immediate(entry_val(descriptor->Arg(3)));
+	if (!d0 || !d1 || !d3 || *d0 != 0u || (*d1 & 0xffu) != 0u || (*d3 >> 28) != 8u ||
+	    (*d3 & 0x01d00000u) != 0x01d00000u) {
+		return false;
+	}
+	const auto enc_lo_peeled = PeelZeroSelect(from_entry(*t.enc_lo_phi));
+	auto       enc_hi_peeled = PeelZeroSelect(from_entry(*t.enc_hi_phi));
+
+	// Extract optional initial Trinity ray flags in bits 22..31 of encoded_base_hi.
+	uint32_t ray_flags = 0;
+	if (const auto* or_inst = Producer(enc_hi_peeled, ValueOpcode::BitwiseOr32)) {
+		for (uint32_t side = 0; side < 2; ++side) {
+			if (const auto imm = Immediate(or_inst->Arg(side));
+			    imm && (*imm & 0x3fffffu) == 0u && *imm != 0u) {
+				ray_flags     = *imm >> 22;
+				enc_hi_peeled = PeelZeroSelect(or_inst->Arg(1 - side));
+				break;
+			}
+		}
+	}
+	if ((ray_flags & 4u) != 0u) ray_flags &= ~0x30u; // Trinity NormalizeFlags: bit 2 disables culling.
+	if ((ray_flags & 0x308u) != 0u) return false;    // Unsupported ray-level flip/cull-all-tri/proc.
+	t.vk_ray_flags = ray_flags & 0xf3u;
+
+	// Verify (enc_lo, enc_hi_raw) == (TLAS + Load64(TLAS + 0x20)) >> 3.
+	const auto* ex_lo = Producer(enc_lo_peeled, ValueOpcode::CompositeExtractU64);
+	const auto* ex_hi = Producer(enc_hi_peeled, ValueOpcode::CompositeExtractU64);
+	if (ex_lo == nullptr || ex_hi == nullptr || Immediate(ex_lo->Arg(1)) != 0u ||
+	    Immediate(ex_hi->Arg(1)) != 1u || ex_lo->Arg(0) != ex_hi->Arg(0)) {
+		return false;
+	}
+	const auto* shift = Producer(ex_lo->Arg(0), ValueOpcode::ShiftRightLogical64);
+	if (shift == nullptr || Immediate(shift->Arg(1)) != 3u) return false;
+	if (!MatchAdd64Slots(program, shift->Arg(0), t.tlas)) return false;
+
+	// Locate the instance-entry select updating enc_lo_phi with Bvh8Extract(bvh8, 2), and collect
+	// the header phi(s) holding the active instance node for the triangle handler.
+	Value  inst_cond;
+	Block* inst_block = nullptr;
+	for (auto* block: t.loop) {
+		if (!Dominates(program, bvh8.Parent(), block)) continue;
+		for (auto& inst: *block) {
+			if (inst.GetOpcode() != ValueOpcode::SelectU32) continue;
+			if (inst.Arg(2).Resolve().TryInstruction() != t.enc_lo_phi) continue;
+			if (!TracesToBvh8Extract(inst.Arg(1), bvh8, 2u, bvh8.Parent(), program)) continue;
+			if (inst_block != nullptr) return false;
+			inst_cond  = inst.Arg(0);
+			inst_block = block;
+		}
+	}
+	if (inst_block == nullptr) return false;
+	for (auto& inst: *inst_block) {
+		if (inst.GetOpcode() != ValueOpcode::SelectU32 || inst.Arg(0) != inst_cond) continue;
+		auto* phi = header_phi(inst.Arg(2));
+		if (phi == nullptr || phi == t.node_phi || phi == t.enc_lo_phi || phi == t.enc_hi_phi) {
+			continue;
+		}
+		if (!TracesToValueInRegion(inst.Arg(1), Value(t.node_phi), bvh8.Parent(), program)) {
+			continue;
+		}
+		const bool used_in_body = std::ranges::any_of(phi->Uses(), [&](const Use& use) {
+			return use.user != &inst && use.user->Parent() != inst_block &&
+			       Dominates(program, bvh8.Parent(), use.user->Parent());
+		});
+		if (used_in_body) t.inst_node_phis.push_back(phi);
+	}
+	if (t.inst_node_phis.empty()) return false;
+
+	// Determine closest-hit (changing extent header phi) vs terminate-on-first-hit (loop-invariant
+	// extent + unique U1 alive header phi cleared in the triangle handler).
+	const auto extent_active = ResolveActiveU32(address->Arg(2), Value(t.exec_phi));
+	auto       find_changing_extent_phi = [&](Value v) -> Inst* {
+		auto* p = header_phi(v);
+		if (p != nullptr && p->Arg(Incoming(*p, t.latch)) != Value(p)) return p;
+		if (const auto* sel = Producer(v, ValueOpcode::SelectU32)) {
+			for (uint32_t arg: {1u, 2u}) {
+				auto* arm = header_phi(sel->Arg(arg));
+				if (arm != nullptr && arm->Arg(Incoming(*arm, t.latch)) != Value(arm)) return arm;
+			}
+		}
+		return nullptr;
+	};
+	t.extent_phi = find_changing_extent_phi(extent_active);
+	if (t.extent_phi != nullptr) {
+		// Trace extent_phi's back-edge to the post-triangle value dominating bvh_stack.
+		Value                           cur = t.extent_phi->Arg(Incoming(*t.extent_phi, t.latch));
+		std::unordered_set<const Inst*> visited;
+		while (true) {
+			const auto* ci = cur.Resolve().TryInstruction();
+			if (ci == nullptr) return false;
+			if (Dominates(program, ci->Parent(), t.bvh_stack->Parent())) {
+				t.extent_after = cur;
+				break;
+			}
+			if (ci->GetOpcode() != ValueOpcode::Phi || !visited.insert(ci).second) return false;
+			Value next;
+			for (size_t i = 0; i < ci->NumArgs(); ++i) {
+				const auto* pb = ci->PhiBlock(i);
+				if (pb == ci->Parent() || BlockIndex(program, pb) > BlockIndex(program, ci->Parent())) {
+					continue;
+				}
+				if (Dominates(program, bvh8.Parent(), pb)) {
+					next = ci->Arg(i);
+					break;
+				}
+			}
+			if (next.IsEmpty()) return false;
+			cur = next;
+		}
+		if (t.extent_after.Resolve() == Value(t.extent_phi)) return false;
+		t.terminate_on_first_hit = false;
+		t.ray[6]                 = from_entry(*t.extent_phi);
+	} else {
+		// Extent must be loop-invariant (constant or defined outside the loop).
+		const auto* ext_inst = extent_active.Resolve().TryInstruction();
+		if (ext_inst != nullptr &&
+		    std::ranges::find(t.loop, ext_inst->Parent()) != t.loop.end()) {
+			return false;
+		}
+		t.ray[6] = extent_active;
+		// Find the unique U1 header phi whose post-triangle merge dominates bvh_stack.
+		Inst* found_alive = nullptr;
+		Value found_after;
+		for (auto* block: t.loop) {
+			if (!Dominates(program, bvh8.Parent(), block) ||
+			    !Dominates(program, block, t.bvh_stack->Parent())) {
+				continue;
+			}
+			for (auto& inst: *block) {
+				if (inst.GetOpcode() != ValueOpcode::Phi || inst.GetType() != Type::U1 ||
+				    inst.NumArgs() != 2u) {
+					continue;
+				}
+				for (size_t side = 0; side < 2; ++side) {
+					auto* hp = header_phi(inst.Arg(side));
+					if (hp == nullptr) continue;
+					const auto other = inst.Arg(1 - side).Resolve();
+					const auto* oi   = other.TryInstruction();
+					if (other == Value(hp) || oi == nullptr ||
+					    !Dominates(program, bvh8.Parent(), oi->Parent())) {
+						continue;
+					}
+					if (found_alive != nullptr && found_alive != hp) return false;
+					found_alive = hp;
+					found_after = Value(&inst);
+				}
+			}
+		}
+		if (found_alive == nullptr) return false;
+		t.alive_after            = found_after;
+		t.terminate_on_first_hit = true;
+		t.vk_ray_flags |= 4u; // RayFlagsTerminateOnFirstHitKHRMask.
+	}
+
+	for (uint32_t i = 0; i < 6; ++i) {
+		t.ray[i] = from_entry(*ray_phis[i]);
+	}
+	if (const auto* mask_phi = header_phi(address->Arg(3))) {
+		t.cull_mask = from_entry(*mask_phi);
+	} else {
+		const auto* mi = address->Arg(3).Resolve().TryInstruction();
+		if (mi != nullptr && std::ranges::find(t.loop, mi->Parent()) != t.loop.end()) {
+			return false;
+		}
+		t.cull_mask = address->Arg(3);
+	}
+	t.entry_lanes = from_entry(*t.exec_phi);
+	return true;
+}
+
+void RewriteTrinityBvh8(Program& program, TrinityTraversal& t) {
+	using Op = ValueOpcode;
+	// Point 1: initialize and start the hardware ray query at the end of the active entry block.
+	{
+		const Inserter entry {t.entry_block, t.entry_block->end()};
+		const auto     valid = entry(Op::RayQueryValid, {});
+		const auto     start = entry(Op::LogicalAnd, {valid, t.entry_lanes});
+		entry(Op::RayQueryInitialize,
+		      {t.ray[0], t.ray[1], t.ray[2], t.ray[3], t.ray[4], t.ray[5], t.ray[6], t.cull_mask,
+		       Value(t.vk_ray_flags), start});
+		entry(Op::RayQueryTrinityStart, {start});
+	}
+
+	// Point 2: at the top of bvh8's block (before `node & 7`), supply the current candidate or
+	// committed opaque hit and redirect dominated traversal state phis + Bvh8Extract results.
+	auto*          bvh_block = t.bvh8->Parent();
+	const Inserter top {bvh_block, std::ranges::find_if(*bvh_block, [](const Inst& inst) {
+		                    return inst.GetOpcode() != Op::Phi;
+	                    })};
+	const auto     valid   = top(Op::RayQueryValid, {});
+	const auto     invalid = top(Op::LogicalNot, {valid});
+	const auto     current = top(Op::LogicalAnd, {valid, Value(t.exec_phi)});
+	const auto     hit     = top(Op::RayQueryTrinityHit, {current});
+	const auto     meta    = top(Op::RayQueryTrinityMeta, {current});
+	const auto     ext4    = [&](Value v, uint32_t i) {
+		return top(Op::CompositeExtractU32x4, {v, Value(i)});
+	};
+	const auto hit_t       = ext4(hit, 0);
+	const auto hit_u       = ext4(hit, 1);
+	const auto hit_v       = ext4(hit, 2);
+	const auto tri_node    = ext4(hit, 3);
+	const auto inst_node   = ext4(meta, 0);
+	const auto flags_word  = ext4(meta, 1);
+	const auto blas_enc_lo = ext4(meta, 2);
+	const auto blas_enc_hi = ext4(meta, 3);
+
+	const auto front      = top(Op::INotEqual32, {top(Op::BitwiseAnd32, {flags_word, Value(1u)}), Value(0u)});
+	const auto non_opaque = top(Op::INotEqual32, {top(Op::BitwiseAnd32, {flags_word, Value(2u)}), Value(0u)});
+	const auto has_hit    = top(Op::INotEqual32, {top(Op::BitwiseAnd32, {flags_word, Value(4u)}), Value(0u)});
+	const auto is_slot1   = top(Op::INotEqual32, {top(Op::BitwiseAnd32, {tri_node, Value(1u)}), Value(0u)});
+	const auto hit_slot0  = top(Op::LogicalAnd, {has_hit, top(Op::LogicalNot, {is_slot1})});
+	const auto hit_slot1  = top(Op::LogicalAnd, {has_hit, is_slot1});
+
+	const auto sign_face   = top(Op::SelectU32, {front, Value(0u), Value(0x80000000u)});
+	const auto t_num       = top(Op::BitwiseXor32, {hit_t, sign_face});
+	const auto t_den       = top(Op::BitwiseXor32, {Value(One), sign_face});
+	const auto opaque_sign = top(Op::SelectU32, {non_opaque, Value(0x80000000u), Value(0u)});
+	const auto u_signed    = top(Op::BitwiseOr32, {hit_u, opaque_sign});
+	const auto v_signed    = top(Op::BitwiseOr32, {hit_v, opaque_sign});
+
+	const std::array<Value, 17> rq_dst {
+	    top(Op::SelectU32, {hit_slot0, t_num, Value(0x7f800000u)}),
+	    top(Op::SelectU32, {hit_slot0, t_den, Value(One)}),
+	    top(Op::SelectU32, {hit_slot0, u_signed, Value(0u)}),
+	    top(Op::SelectU32, {hit_slot0, v_signed, Value(0u)}),
+	    top(Op::SelectU32, {hit_slot1, t_num, Value(0x7f800000u)}),
+	    top(Op::SelectU32, {hit_slot1, t_den, Value(One)}),
+	    top(Op::SelectU32, {hit_slot1, u_signed, Value(0u)}),
+	    top(Op::SelectU32, {hit_slot1, v_signed, Value(0u)}),
+	    Value(0u), Value(0u),
+	    Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+	    Value(0u),
+	};
+
+	const auto redirect_dominated = [&](Inst& phi, Value native) {
+		const auto chosen = top(Op::SelectU32, {valid, native, Value(&phi)});
+		const auto uses   = phi.Uses();
+		for (const auto& use: uses) {
+			if (use.user == chosen.Instruction()) continue;
+			if (use.user->GetOpcode() == Op::Phi && use.user->Parent() == bvh_block) continue;
+			if (Dominates(program, bvh_block, use.user->Parent())) {
+				use.user->SetArg(use.operand, chosen);
+			}
+		}
+	};
+	redirect_dominated(*t.node_phi, top(Op::SelectU32, {has_hit, tri_node, Value(7u)}));
+	redirect_dominated(*t.enc_lo_phi, blas_enc_lo);
+	redirect_dominated(*t.enc_hi_phi, blas_enc_hi);
+	for (auto* inst_phi: t.inst_node_phis) {
+		redirect_dominated(*inst_phi, inst_node);
+	}
+
+	const Inserter at_bvh {bvh_block, Position(*t.bvh8)};
+	t.bvh8->SetArg(2, at_bvh(Op::LogicalAnd, {t.bvh8->Arg(2), invalid}));
+	const auto bvh_uses = t.bvh8->Uses();
+	for (const auto& use: bvh_uses) {
+		auto&          extract = *use.user;
+		const Inserter after {extract.Parent(), std::next(Position(extract))};
+		const auto     chosen =
+		    after(Op::SelectU32, {valid, rq_dst[extract.Arg(1).U32()], Value(&extract)});
+		Redirect(extract, chosen, *chosen.Instruction());
+	}
+
+	// Point 3: at BvhStack, confirm/advance the ray query and emit control = 0, next_node =
+	// has_more ? 0 : 0xfffffffe (finished sentinel).
+	const Inserter at_stack {t.bvh_stack->Parent(), Position(*t.bvh_stack)};
+	const auto     s_valid   = at_stack(Op::RayQueryValid, {});
+	const auto     s_invalid = at_stack(Op::LogicalNot, {s_valid});
+	const auto     s_current = at_stack(Op::LogicalAnd, {s_valid, t.bvh_stack->Arg(4)});
+	const auto     accepted  = t.terminate_on_first_hit
+	                               ? at_stack(Op::LogicalNot, {t.alive_after})
+	                               : at_stack(Op::INotEqual32, {t.extent_after, Value(t.extent_phi)});
+	const auto has_more =
+	    at_stack(Op::RayQueryTrinityStep, {accepted, Value(t.terminate_on_first_hit), s_current});
+	const auto rq_next_node = at_stack(Op::SelectU32, {has_more, Value(0u), Value(0xfffffffeu)});
+	t.bvh_stack->SetArg(4, at_stack(Op::LogicalAnd, {t.bvh_stack->Arg(4), s_invalid}));
+	const auto stack_uses = t.bvh_stack->Uses();
+	for (const auto& use: stack_uses) {
+		auto&          extract = *use.user;
+		const Inserter after {extract.Parent(), std::next(Position(extract))};
+		const auto     rq_val = extract.Arg(1).U32() == 0u ? Value(0u) : rq_next_node;
+		const auto     chosen = after(Op::SelectU32, {s_valid, rq_val, Value(&extract)});
+		Redirect(extract, chosen, *chosen.Instruction());
+	}
+}
+
 } // namespace
 
 uint32_t TraceTraversalsWithRayQueries(Program& program) {
 	if (program.stage != ShaderType::Compute) return 0;
 	std::vector<Inst*> intersections;
+	std::vector<Inst*> bvh8_intersections;
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
-			if (inst.GetOpcode() == ValueOpcode::BvhIntersect) intersections.push_back(&inst);
+			if (inst.GetOpcode() == ValueOpcode::BvhIntersect) {
+				intersections.push_back(&inst);
+			} else if (inst.GetOpcode() == ValueOpcode::Bvh8Intersect) {
+				bvh8_intersections.push_back(&inst);
+			}
 		}
 	}
 	uint32_t traced = 0;
@@ -1171,7 +1721,20 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 		} else if (EnclosingLoop(program, bvh->Parent()) != nullptr) {
 			Log::WriteToConsoleAndLog(
 			    fmt::format("ShaderRecompiler BVH traversal left to emulation: hash=0x{:016x}\n",
-				            program.shader_hash));
+			                program.shader_hash));
+		}
+	}
+	for (auto* bvh8: bvh8_intersections) {
+		TrinityTraversal trinity;
+		if (MatchTrinityBvh8(program, *bvh8, trinity) &&
+		    (traced == 0 || trinity.tlas == program.info.ray_query_tlas)) {
+			RewriteTrinityBvh8(program, trinity);
+			program.info.ray_query_tlas = trinity.tlas;
+			++traced;
+		} else if (EnclosingLoop(program, bvh8->Parent()) != nullptr) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("ShaderRecompiler BVH8 traversal left to emulation: hash=0x{:016x}\n",
+			                program.shader_hash));
 		}
 	}
 	return traced;

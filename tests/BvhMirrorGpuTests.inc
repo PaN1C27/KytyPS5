@@ -94,6 +94,369 @@
     for (const u32 format : {1u, 3u, 10u}) {
       CheckBvhMirror(format);
     }
+    CheckBvhMirrorTrinity();
+  }
+
+  // Writes a Format 10 Trinity BVH8 at `words` with a 256-byte header followed by 64-byte nodes.
+  struct TrinityBvh {
+    static constexpr u32 NodeOffset = 0x100;
+    static constexpr u32 Empty = 7u;
+    u32 *words;
+
+    static u32 Link(u32 unit, u32 kind) { return (unit << 3) | kind; }
+    u32 *Node(u32 unit) const { return words + (NodeOffset / 4) + unit * 16; }
+
+    static void SetBits(u32 *dst, u32 offset, u32 count, u32 value) {
+      for (u32 bit = 0; bit < count; ++bit) {
+        dst[(offset + bit) / 32] |= ((value >> bit) & 1u) << ((offset + bit) % 32);
+      }
+    }
+
+    void Header(u32 properties, u32 nodes, u32 root) const {
+      words[0] = 0x5f525350u; // "PSR_BVHL"
+      words[1] = 0x4c485642u;
+      words[0x10 / 4] = NodeOffset + nodes * 64;
+      words[0x18 / 4] = properties;
+      words[0x20 / 4] = NodeOffset;
+      words[0x58 / 4] = nodes;
+      words[0xc4 / 4] = root;
+      words[0xfc / 4] = 10u;
+    }
+
+    // Writes one 4-child compressed box block (64B) at `unit` with shared exponent 132 (range
+    // [-32, 32], step 1/2048). `bounds[c]` is {minx, miny, minz, maxx, maxy, maxz}.
+    void CompressedBlock(u32 unit, u32 internal_base, std::array<u32, 4> kinds,
+                         std::array<std::array<float, 6>, 4> bounds) const {
+      u32 *dst = Node(unit);
+      std::fill_n(dst, 16, 0u);
+      SetBits(dst, 0, 29, internal_base);
+      for (u32 c = 0; c < 4; ++c) {
+        SetBits(dst, 29 + c * 3, 3, kinds[c]);
+        if (kinds[c] == Empty) {
+          SetBits(dst, 41 + c * 4, c == 3 ? 3 : 4, 3u);
+        }
+      }
+      SetBits(dst, 56, 8, 132u);
+      SetBits(dst, 64, 8, 132u);
+      SetBits(dst, 72, 8, 132u);
+      const auto quant = [](float v) -> u32 {
+        const u32 neg = v < 0.0f ? 0x20000u : 0u;
+        const u32 mag = static_cast<u32>(std::abs(v) * 2048.0f + 0.5f);
+        return neg | std::min(mag, 0x1ffffu);
+      };
+      for (u32 c = 0; c < 4; ++c) {
+        if (kinds[c] == Empty) continue;
+        for (u32 axis = 0; axis < 6; ++axis) {
+          SetBits(dst, 80 + c * 108 + axis * 18, 18, quant(bounds[c][axis]));
+        }
+      }
+    }
+
+    // Writes an FP32 4-child box (128B, units `unit` and `unit + 1`).
+    void Fp32Box4(u32 unit, std::array<u32, 4> links,
+                  std::array<std::array<float, 6>, 4> bounds) const {
+      u32 *dst = Node(unit);
+      std::fill_n(dst, 32, 0u);
+      for (u32 c = 0; c < 4; ++c) {
+        dst[c] = links[c];
+        for (u32 axis = 0; axis < 6; ++axis) {
+          dst[4 + c * 6 + axis] = std::bit_cast<u32>(bounds[c][axis]);
+        }
+      }
+    }
+
+    // Writes a triangle node (64B) at `unit` with up to 4 vertices (slot 0: v0,v1,v2; slot 1:
+    // v1,v3,v2), `shape` (w[14], chaining delta in bits 24..31 masked by 0xf9) and `flags` (w[15]).
+    void Triangles(u32 unit, std::array<float, 12> verts, u32 shape, u32 flags) const {
+      u32 *dst = Node(unit);
+      std::fill_n(dst, 16, 0u);
+      for (u32 i = 0; i < 12; ++i) {
+        dst[i] = std::bit_cast<u32>(verts[i]);
+      }
+      dst[14] = shape;
+      dst[15] = flags;
+    }
+
+    // Writes a 128-byte Trinity TLAS instance node (kind = 6) at `unit` (occupies `unit..unit+1`).
+    // `w2o` is world-to-object 3x4 row-major; `o2w` is object-to-world 3x4 row-major.
+    u32 *Instance(u32 unit, uint64_t blas_node_base, u32 blas_root, u32 inst_flags, u32 mask,
+                  std::array<float, 12> w2o, std::array<float, 12> o2w, u32 user_id = 0) const {
+      u32 *dst = Node(unit);
+      std::fill_n(dst, 32, 0u);
+      for (u32 i = 0; i < 12; ++i) {
+        dst[i] = std::bit_cast<u32>(w2o[i]);
+        dst[16 + i] = std::bit_cast<u32>(o2w[i]);
+      }
+      const uint64_t encoded = (blas_node_base >> 3) | (uint64_t{inst_flags & 0x3ffu} << 54);
+      dst[12] = static_cast<u32>(encoded);
+      dst[13] = static_cast<u32>(encoded >> 32);
+      dst[14] = blas_root;
+      dst[15] = (mask << 24) | (user_id & 0xffffffu);
+      dst[28] = user_id;
+      return dst;
+    }
+  };
+
+  // Writes a Trinity BVH8 BLAS with compressed 8-box root (units 0..1), compressed 4-box A (unit 2:
+  // unit 5 slot-0 opaque + slot-1 non-opaque chained to unit 6 opaque), and FP32 4-box B (units
+  // 3..4: unit 7 back-facing opaque + unit 8 front-facing non-opaque).
+  static void WriteTrinityTestBlas(const TrinityBvh &bvh) {
+    using T = TrinityBvh;
+    constexpr std::array<float, 6> empty_b{0, 0, 0, 0, 0, 0};
+    bvh.Header(0x020c0040u, 10u, T::Link(0, 3));
+    bvh.CompressedBlock(0, 2, {4u, 5u, T::Empty, T::Empty},
+                        {{{0, 0, 4.5f, 3, 1, 5.5f}, {3, 0, 4.5f, 5, 4, 5.5f}, empty_b, empty_b}});
+    bvh.CompressedBlock(1, 0, {T::Empty, T::Empty, T::Empty, T::Empty},
+                        {{empty_b, empty_b, empty_b, empty_b}});
+    bvh.CompressedBlock(2, 5, {1u, T::Empty, T::Empty, T::Empty},
+                        {{{0, 0, 4.5f, 3, 1, 5.5f}, empty_b, empty_b, empty_b}});
+    bvh.Fp32Box4(3, {T::Link(7, 1), T::Link(8, 0), ~0u, ~0u},
+                 {{{3, 0, 4.5f, 5, 2, 5.5f}, {3, 2, 4.5f, 5, 4, 5.5f}, empty_b, empty_b}});
+    // Unit 5: slot 0 opaque (0,0,5)-(0,1,5)-(1,0,5), slot 1 non-opaque (0,1,5)-(1,1,5)-(1,0,5),
+    // chained to unit 6 kind 0 via delta = 0x08 ((5<<3) + 8 = 6<<3 | 0).
+    bvh.Triangles(5, {0, 0, 5, 0, 1, 5, 1, 0, 5, 1, 1, 5}, 0x08000000u, 0x00000989u);
+    // Unit 6: chained opaque triangle (2,0,5)-(2,1,5)-(3,0,5).
+    bvh.Triangles(6, {2, 0, 5, 2, 1, 5, 3, 0, 5, 0, 0, 0}, 0u, 0x00000089u);
+    // Unit 7: kind-1 node with valid back-facing opaque slot 0 (3,0,5)-(5,0,5)-(3,2,5) and an
+    // inactive/degenerate slot 1 (v3 == v2, tf = 0x80 with u == v, shape = 0x02000000).
+    bvh.Triangles(7, {3, 0, 5, 5, 0, 5, 3, 2, 5, 3, 2, 5}, 0x02000000u, 0x00008089u);
+    // Unit 8: front-facing non-opaque triangle (3,2,5)-(3,4,5)-(5,2,5).
+    bvh.Triangles(8, {3, 2, 5, 3, 4, 5, 5, 2, 5, 0, 0, 0}, 0u, 0x00000009u);
+  }
+
+  void CheckBvhMirrorTrinity() {
+    using T = TrinityBvh;
+    const char *name = "BvhMirror Trinity BVH8";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr u32 Miss = ~0u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    bool allocated =
+        LibKernel::Memory::KernelAllocateDirectMemory(
+            0, LibKernel::Memory::KernelGetDirectMemorySize(), 2 * page, page, 0, &direct) == 0;
+    if (allocated) {
+      allocated =
+          LibKernel::Memory::KernelMapDirectMemory(&mapped, 2 * page, 0x3, 0, direct, page) == 0;
+    }
+    Require(name, "allocation", allocated, "guest allocation failed");
+    const auto blas = reinterpret_cast<uint64_t>(mapped);
+    const auto blas_base = blas + T::NodeOffset;
+    const auto tlas = blas + page;
+    auto *words = static_cast<u32 *>(mapped);
+    std::fill_n(words, 2 * page / sizeof(u32), 0u);
+    const T bottom{words};
+    WriteTrinityTestBlas(bottom);
+    const T top{words + page / sizeof(u32)};
+    constexpr std::array<float, 6> empty_b{0, 0, 0, 0, 0, 0};
+    constexpr std::array<float, 12> id{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    constexpr std::array<float, 12> o2w_b{2, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 1};
+    constexpr std::array<float, 12> w2o_b{0.5f, 0, 0, -5, 0, 1, 0, 0, 0, 0, 1, -1};
+    top.Header(0x020c0024u, 10u, T::Link(0, 3));
+    top.CompressedBlock(0, 2, {6u, 6u, 6u, 6u},
+                        {{{0, 0, 4.5f, 3, 1, 5.5f},
+                          {16, 0, 5.5f, 20, 4, 6.5f},
+                          {0, 0, 4.5f, 5, 4, 5.5f},
+                          {0, 0, 4.5f, 1, 1, 5.5f}}});
+    top.CompressedBlock(1, 0, {T::Empty, T::Empty, T::Empty, T::Empty},
+                        {{empty_b, empty_b, empty_b, empty_b}});
+    top.Instance(2, blas_base, T::Link(2, 4), 0u, 0xffu, id, id, 0x10);
+    top.Instance(4, blas_base, T::Link(3, 5), 4u, 0xffu, w2o_b, o2w_b, 0x11);
+    top.Instance(6, blas_base, T::Link(0, 3), 0u, 0x00u, id, id, 0x12);
+    top.Instance(8, blas_base, T::Empty, 0u, 0xffu, id, id, 0x13);
+
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(blas, 2 * page);
+    {
+      RayTracing mirror(context);
+      constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
+      Libs::Graphics::Buffer origins(m_runtime_context, scheduler, MemoryUsage::Upload, 0, usage,
+                                     16 * 8);
+      Libs::Graphics::Buffer output(m_runtime_context, scheduler, MemoryUsage::Download, 0, usage,
+                                    4 * (2 + 6 * 8));
+      const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, 32};
+      vk::PipelineLayoutCreateInfo layout_info{};
+      layout_info.pushConstantRangeCount = 1;
+      layout_info.pPushConstantRanges = &range;
+      vk::PipelineLayout layout = nullptr;
+      RequireVk(name, "pipeline", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+                "vkCreatePipelineLayout");
+      const auto pipeline = CreateComputePipeline(m_device, GPU_TEST_RAY_QUERY_SPV, layout,
+                                                  "create ray-query test pipeline");
+
+      struct Hit {
+        std::array<float, 2> origin;
+        u32 slot = Miss;
+        float t = 0, u = 0, v = 0;
+      };
+      vk::DeviceAddress last_ctx = 0;
+      const auto trace = [&](std::span<const Hit> hits, vk::DeviceAddress read = 0) {
+        auto *origin = reinterpret_cast<float *>(origins.Mapped().data());
+        for (size_t i = 0; i < hits.size(); ++i) {
+          origin[i * 4] = hits[i].origin[0];
+          origin[i * 4 + 1] = hits[i].origin[1];
+          origin[i * 4 + 2] = 0;
+        }
+        origins.Flush(0, origins.Size());
+        if (read == 0) {
+          context.PrepareBda();
+          read = mirror.Prepare(tlas);
+          last_ctx = read;
+        }
+        const struct {
+          vk::DeviceAddress context, origins, output;
+          u32 count, unused;
+        } push{read, origins.BufferDeviceAddress(), output.BufferDeviceAddress(),
+               static_cast<u32>(hits.size()), 0};
+        const auto command = scheduler.Current().Handle();
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        command.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        command.dispatch(1, 1, 1);
+        const vk::MemoryBarrier barrier{.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+                                nullptr);
+        scheduler.Finish();
+        cache.ProcessFaultBuffer();
+        scheduler.Finish();
+        output.Invalidate(0, output.Size());
+        std::vector<u32> result(2 + 6 * hits.size());
+        std::memcpy(result.data(), output.Mapped().data(), result.size() * sizeof(u32));
+        return result;
+      };
+      const auto expect = [&](const char *step, const std::vector<u32> &result,
+                              std::span<const Hit> hits) {
+        Require(name, step, result[0] == 1 && result[1] == 4, "the Trinity mirror is not valid");
+        const auto close_to = [](u32 value, float wanted) {
+          return std::abs(std::bit_cast<float>(value) - wanted) < 1e-4f;
+        };
+        for (size_t i = 0; i < hits.size(); ++i) {
+          const u32 *hit = result.data() + 2 + 6 * i;
+          const auto &wanted = hits[i];
+          const bool ok = wanted.slot == Miss
+                              ? hit[0] == 0
+                              : hit[0] == 1 && hit[4] == wanted.slot &&
+                                    close_to(hit[1], wanted.t) && close_to(hit[2], wanted.u) &&
+                                    close_to(hit[3], wanted.v);
+          if (!ok) {
+            std::printf("[gpu]     %s ray %zu: hit %u t %f u %f v %f slot %u prim %u\n", step, i,
+                        hit[0], std::bit_cast<float>(hit[1]), std::bit_cast<float>(hit[2]),
+                        std::bit_cast<float>(hit[3]), hit[4], hit[5]);
+          }
+          Require(name, step, ok, "a ray hit the wrong Trinity triangle, instance or barycentrics");
+        }
+      };
+      const auto settle = [&](const char *step, std::span<const Hit> hits) {
+        auto result = trace(hits);
+        Require(name, step, result[0] == 0, "the Trinity mirror stayed valid over a changed BVH");
+        for (u32 call = 0; call < 8 && result[0] == 0; ++call) {
+          result = trace(hits);
+        }
+        expect(step, result, hits);
+        expect(step, trace(hits), hits);
+      };
+
+      const std::array<Hit, 6> built{{
+          {{0.2f, 0.3f}, 0, 5.0f, 0.3f, 0.2f},   // Unit 5 slot 0 (opaque)
+          {{0.9f, 0.6f}, 0, 5.0f, 0.5f, 0.4f},   // Unit 5 slot 1 (non-opaque)
+          {{2.2f, 0.3f}, 0, 5.0f, 0.3f, 0.2f},   // Unit 6 (chained opaque)
+          {{16.8f, 0.6f}, 1, 6.0f, 0.2f, 0.3f},  // Unit 7 (scaled + cull-disable)
+          {{17.2f, 2.4f}, 1, 6.0f, 0.2f, 0.3f},  // Unit 8 (non-opaque)
+          {{3.4f, 0.6f}},                        // Covered only by mask=0 instance 2
+      }};
+      settle("build", built);
+
+      // Verify Context.records (tlas_node_base), Context.inst_meta, and InstMeta entries.
+      const auto rec_words = trace({}, last_ctx + 24);
+      const uint64_t ctx_records = rec_words[0] | (uint64_t{rec_words[1]} << 32);
+      Require(name, "inst_meta", ctx_records == tlas + T::NodeOffset,
+              "Context.records did not match TLAS node base");
+      const auto meta_words = trace({}, last_ctx + 32);
+      const uint64_t inst_meta = meta_words[0] | (uint64_t{meta_words[1]} << 32);
+      Require(name, "inst_meta", inst_meta != 0, "Context.inst_meta was null");
+      const auto m0_lo = trace({}, inst_meta);
+      const auto m0_hi = trace({}, inst_meta + 8);
+      const auto m1_hi = trace({}, inst_meta + 24);
+      Require(name, "inst_meta",
+              (m0_lo[0] != 0 || m0_lo[1] != 0) && m0_hi[1] == 2u && m1_hi[1] == 4u,
+              "InstMeta entries did not record tri_nodes and inst_unit");
+
+      // Relink: swap box A (unit 2) and box B (unit 3) children.
+      cache.InvalidateMemory(blas, page);
+      bottom.CompressedBlock(2, 7, {1u, 0u, T::Empty, T::Empty},
+                             {{{3, 0, 4.5f, 5, 2, 5.5f}, {3, 2, 4.5f, 5, 4, 5.5f}, empty_b, empty_b}});
+      bottom.Fp32Box4(3, {T::Link(5, 1), ~0u, ~0u, ~0u},
+                      {{{0, 0, 4.5f, 3, 1, 5.5f}, empty_b, empty_b, empty_b}});
+      std::array<Hit, 6> relinked{{
+          {{3.4f, 0.6f}, 0, 5.0f, 0.2f, 0.3f},
+          {{3.6f, 2.4f}, 0, 5.0f, 0.2f, 0.3f},
+          {{10.4f, 0.3f}, 1, 6.0f, 0.3f, 0.2f},
+          {{11.8f, 0.6f}, 1, 6.0f, 0.5f, 0.4f},
+          {{14.4f, 0.3f}, 1, 6.0f, 0.3f, 0.2f},
+          {{0.2f, 0.3f}},
+      }};
+      settle("relink", relinked);
+
+      // Refit: raise Unit 5 vertex z from 5 to 7 and bump compressed box unit 2's shared X
+      // exponent (w1 bits 24..31), which is pure AABB geometry and must not force a re-walk.
+      cache.InvalidateMemory(blas, page);
+      bottom.Node(2)[1] = (bottom.Node(2)[1] & 0x00ffffffu) | (133u << 24);
+      for (u32 v = 0; v < 4; ++v) {
+        bottom.Node(5)[v * 3 + 2] = std::bit_cast<u32>(7.0f);
+      }
+      relinked[2].t = 8.0f;
+      relinked[3].t = 8.0f;
+      settle("refit", relinked);
+
+      // Consecutive clean traces reuse the prepared Trinity TLAS, and a subsequent dynamic refit
+      // (plus another X-exponent update) invalidates via OnMemoryWrite and updates in one call.
+      expect("reuse", trace(relinked), relinked);
+      expect("reuse", trace(relinked), relinked);
+      cache.InvalidateMemory(blas, page);
+      bottom.Node(2)[1] = (bottom.Node(2)[1] & 0x00ffffffu) | (134u << 24);
+      for (u32 v = 0; v < 4; ++v) {
+        bottom.Node(5)[v * 3 + 2] = std::bit_cast<u32>(8.0f);
+      }
+      relinked[2].t = 9.0f;
+      relinked[3].t = 9.0f;
+      expect("dynamic refit", trace(relinked), relinked);
+
+      // Eviction: verify live Trinity pairs survive, dropped pair is evicted, and idle mirror clears.
+      const auto counts = [&](std::array<size_t, 4> wanted) {
+        return RayTracingTestAccess::Counts(mirror) == wanted;
+      };
+      RayTracingTestAccess::Evict(mirror);
+      Require(name, "eviction", counts({1, 2, 0, 0}), "eviction dropped a used Trinity mirror");
+      cache.InvalidateMemory(tlas, page);
+      top.Instance(4, blas_base, T::Empty, 4u, 0xffu, w2o_b, o2w_b, 0x11);
+      const std::array<Hit, 2> only_a{relinked[0], {{10.4f, 0.3f}}};
+      trace(only_a);
+      RayTracingTestAccess::Evict(mirror);
+      Require(name, "eviction", counts({1, 1, 0, 0}), "eviction kept an unused Trinity pair");
+      expect("eviction", trace(only_a), only_a);
+      RayTracingTestAccess::Evict(mirror);
+      RayTracingTestAccess::Evict(mirror);
+      Require(name, "eviction", counts({0, 0, 0, 0}), "eviction kept an unused Trinity mirror");
+
+      scheduler.Finish();
+      m_device.destroyPipeline(pipeline, nullptr);
+      m_device.destroyPipelineLayout(layout, nullptr);
+    }
+    context.UnmapMemory(blas, 2 * page);
+    scheduler.Finish();
+    bool released = LibKernel::Memory::KernelMunmap(blas, 2 * page) == 0;
+    if (released) {
+      released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 2 * page) == 0;
+    }
+    Require(name, "release", released, "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The fan BLAS and a TLAS naming A, B scaled and moved, the whole BLAS with an empty mask, and

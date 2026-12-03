@@ -3,19 +3,20 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Turns guest BVHs (header formats 1, 3, 6 and 10), which the guest builds and refits on the GPU,
-// into the inputs of host acceleration structure builds. A guest TLAS instance names a pair (BLAS,
-// subtree root), mirrored over the prim-record range the subtree covers, which must be contiguous,
-// or at the BLAS root over the header's records, whose fillers hold no triangle. Refits rewrite
-// neither child links nor prim records, so hashes of those tell a rebuild apart.
-// Mode 0 (built with WALK), a workgroup per listed pair: walks the subtree, reporting its record
-// range, the box nodes it visited and a hash of their links.
-// Mode 1, a thread per BLAS prim record: writes the record's triangle and sums hashes of the BLAS
-// records (topology) and triangles (geometry).
+// Turns guest BVHs (header formats 1, 3, 6, 10 base and 10 Trinity BVH8), which the guest builds
+// and refits on the GPU, into the inputs of host acceleration structure builds. A guest TLAS
+// instance names a pair (BLAS, subtree root): base formats mirror the contiguous prim-record range
+// the subtree covers (or at the BLAS root the header's records), while format 10 Trinity BVH8
+// mirrors each BLAS subtree's triangle nodes split into opaque (geometry 0) and non-opaque
+// (geometry 1) buffers alongside a tri_nodes lookup table.
+// Mode 0 (built with WALK), a workgroup per listed pair: walks a base or Trinity BVH8 BLAS subtree.
+// Mode 1, a thread per base BLAS prim record: writes the record's triangle and hashes topology/geometry.
 // Mode 2, a thread per box node a pair's walk visited: sums the hash of its links again.
 // Mode 3, a thread per TLAS instance slot: writes the host instance, marks its pair used, and
-// clears the context's valid word unless every visible instance has a mirror of its pair as the
-// guest holds it now.
+// clears the context's valid word unless every visible instance has a current mirror.
+// Mode 4 (built with WALK), one workgroup: walks a format 10 Trinity BVH8 TLAS tree to list its
+// kind-6 instance node units in inst_meta[].inst_unit.
+// Mode 5, a thread per Trinity BVH8 BLAS triangle: writes vertices and hashes flags/chains/geometry.
 
 layout(local_size_x = 64) in;
 
@@ -31,22 +32,32 @@ struct Blas {
 	uint     capacity;
 };
 struct Pair {
-	uint64_t structure; // 0 unless it holds, or this call builds, the walked range.
-	uint64_t boxes;     // Box nodes the walk visited.
+	uint64_t structure;    // 0 unless it holds, or this call builds, the walked range.
+	uint64_t boxes;        // Box nodes (or Trinity box block entries) the walk visited.
+	uint64_t blas_address; // Trinity: blas_node_base.
+	uint64_t tri_nodes;    // Trinity: uint32_t tri_nodes[tri_capacity].
+	uint64_t triangles;    // Trinity: float3 vertices[3 * tri_capacity] when building/updating, else 0.
 	uint     blas;
 	uint     root;
-	uint     first;    // Mirrored range.
-	uint     count;
-	uint     topology; // BLAS topology hash of the range.
-	uint     links;    // Link hash of the walk.
+	uint     first;        // Base: mirrored range start; Trinity: opaque triangle count.
+	uint     count;        // Base: mirrored range count; Trinity: non-opaque triangle count.
+	uint     topology;     // Base: BLAS topology hash; Trinity: triangle flags/chain hash.
+	uint     links;        // Link hash of the walk.
 	uint     box_count;
 	uint     box_capacity;
-	uint     geometry; // BLAS geometry hash at the last build or update.
+	uint     tri_capacity; // Trinity: capacity of tri_nodes and triangles.
+	uint     geometry;     // Geometry hash at the last build or update.
 	uint     flags;
+	uint     _pad;
 };
-const uint PAIR_GEOMETRY = 1u; // `geometry` is known.
-const uint PAIR_UPDATED  = 2u; // Built or updated after this dispatch.
-const uint PAIR_REBUILT  = 4u; // Built after this dispatch over the header's records.
+const uint PAIR_GEOMETRY = 1u;  // `geometry` is known.
+const uint PAIR_UPDATED  = 2u;  // Built or updated after this dispatch.
+const uint PAIR_REBUILT  = 4u;  // Built after this dispatch over the header's records.
+const uint PAIR_TRINITY  = 8u;  // Format 10 Trinity BVH8 pair.
+const uint PAIR_EMPTY    = 16u; // Trinity BVH8 pair with zero triangles.
+const uint PAIR_CLEAN    = 32u; // Trinity BVH8 pair unchanged since last verification.
+
+const uint FORMAT_TRINITY_BVH8 = 11u;
 
 const uint STATE_ABSENT    = 1u; // The job met a page no buffer backs.
 const uint STATE_MALFORMED = 2u;
@@ -60,8 +71,19 @@ struct BlasState {
 };
 struct PairState {
 	uint links;
+	uint topology;
+	uint geometry;
 	uint fail;
 	uint used;
+};
+struct InstMetaEntry {
+	uint64_t tri_nodes;
+	uint     nonopaque_offset;
+	uint     inst_unit;
+};
+struct WalkResult {
+	uvec4 lo; // Base: {count, first, boxes, links}; Trinity: {opaque, min_unit, boxes, links}.
+	uvec4 hi; // Trinity: {nonopaque, tri_topology, fail, end_unit}.
 };
 
 layout(buffer_reference, std430) readonly buffer Blases { Blas blases[]; };
@@ -71,19 +93,23 @@ layout(buffer_reference, std430) readonly buffer Keys { uvec4 keys[]; };
 layout(buffer_reference, std430) readonly buffer Indices { uint indices[]; };
 layout(buffer_reference, std430) readonly buffer Chunks { uvec2 chunks[]; };
 layout(buffer_reference, std430) buffer Boxes { uint nodes[]; };
+layout(buffer_reference, std430) buffer TriNodes { uint nodes[]; };
 layout(buffer_reference, std430) writeonly buffer Words { uint words[]; };
+layout(buffer_reference, std430) buffer InstMeta { InstMetaEntry entries[]; };
 layout(buffer_reference, std430) buffer Context {
 	uint     valid;
 	uint     instances; // Guest instance count, ~0 when the header is unreadable.
 	uint     missing_count;
+	uint     tlas_size; // Trinity: guest TLAS header size field.
 	uint64_t structure;
-	uint64_t records; // Guest instance array.
+	uint64_t records;   // Base: guest instance array; Trinity: tlas_node_base.
+	uint64_t inst_meta; // Trinity: InstMeta[] device address.
+	uint64_t _pad1;
 };
 layout(buffer_reference, std430) buffer BlasStates { BlasState states[]; };
 layout(buffer_reference, std430) buffer PairStates { PairState states[]; };
-// {count, first, boxes, links}, or {0, STATE_*, 0, 0}.
-layout(buffer_reference, std430) writeonly buffer WalkResults { uvec4 results[]; };
-// {BLAS low, BLAS high, root, 0} of visible instances without a pair.
+layout(buffer_reference, std430) writeonly buffer WalkResults { WalkResult results[]; };
+// {BLAS low, BLAS high, root, trinity_flag} of visible instances without a pair.
 layout(buffer_reference, std430) writeonly buffer Missing { uvec4 keys[]; };
 
 layout(buffer_reference, std430) readonly buffer Parameters {
@@ -93,10 +119,12 @@ layout(buffer_reference, std430) readonly buffer Parameters {
 	Blases      blases;
 	Pairs       pairs;
 	Keys        keys;
-	Indices     walks;           // Pairs to walk.
-	Chunks      triangle_chunks; // {BLAS, first record - begin} per 64 records.
-	Chunks      box_chunks;      // {pair, first box} per 64 boxes.
+	Indices     walks;              // Pairs to walk.
+	Chunks      triangle_chunks;    // Base: {BLAS, first record - begin} per 64 records.
+	Chunks      trinity_tri_chunks; // Trinity: {pair, first triangle} per 64 triangles.
+	Chunks      box_chunks;         // {pair, first box} per 64 boxes.
 	Words       instances;
+	InstMeta    inst_meta;
 	Context     context;
 	BlasStates  blas_states;
 	PairStates  pair_states;
@@ -105,15 +133,20 @@ layout(buffer_reference, std430) readonly buffer Parameters {
 	uint        instance_slots;
 	uint        key_count;
 	uint        page_bits;
+	uint        _pad;
 };
 layout(push_constant) uniform Push {
 	Parameters params;
 	uint       mode;
 };
 
-// The vertices of fan triangles 0..3.
+// The vertices of fan triangles 0..3 (Trinity slots 0 and 1 match FAN[0] and FAN[1]).
 const uvec3 FAN[4] = uvec3[4](uvec3(0u, 1u, 2u), uvec3(1u, 3u, 2u), uvec3(2u, 3u, 4u),
                               uvec3(2u, 4u, 0u));
+
+// Bit (u | v << 2) is set for the remaps of a triangle's barycentric vertices u and v (3 for 0)
+// that reverse the triangle's winding.
+const uint ODD_REMAPS = 0x2942u;
 
 bool g_present = true;
 
@@ -149,16 +182,26 @@ uint64_t Load64(uint64_t address) {
 
 // The format of a "PSR_BVHL" header at the given level (bottom-level property 0x40), or 0.
 // Formats 3 and 6 move the TLAS instance count to +0x74; format 10 moves the instance offset, node
-// count and record bounds 8 bytes higher. Format 10 is read only in its base layout: not Trinity
-// (property 0x40000), BVH8 (0x80000), three-level (0x100000) or depopulated (0x20000000), nor a
-// GPU-sized TLAS (0x80000000), whose count covers slots the build leaves unwritten.
+// count and record bounds 8 bytes higher. Format 10 is supported in its base layout (0x00000000 in
+// 0xa01c0000) and in its Trinity BVH8 layout (0x000c0000 in 0xa01c0000, returned as
+// FORMAT_TRINITY_BVH8), excluding three-level (0x100000), depopulated (0x20000000) and GPU-sized
+// (0x80000000) layouts.
 uint Format(uint64_t header, bool blas) {
 	const uint version    = Load(header + 0xfcul);
 	const uint properties = Load(header + 0x18ul);
-	const bool known      = version == 1u || version == 3u || version == 6u ||
-	                        (version == 10u && (properties & 0xa01c0000u) == 0u);
 	const bool magic      = Load(header) == 0x5f525350u && Load(header + 4ul) == 0x4c485642u;
-	return magic && known && ((properties & 0x40u) != 0u) == blas ? version : 0u;
+	if (!magic || ((properties & 0x40u) != 0u) != blas) {
+		return 0u;
+	}
+	if (version == 1u || version == 3u || version == 6u ||
+	    (version == 10u && (properties & 0xa01c0000u) == 0u)) {
+		return version;
+	}
+	if (version == 10u && (properties & 0xc0000u) == 0xc0000u &&
+	    (properties & 0xa0100000u) == 0u) {
+		return FORMAT_TRINITY_BVH8;
+	}
+	return 0u;
 }
 
 uint Mix(uint hash, uint word) {
@@ -182,12 +225,12 @@ BlasHeader ReadBlas(uint64_t blas) {
 	header.nodes = uint(nodes);
 	header.begin = Load(fields + 0x84ul);
 	header.end   = uint(end);
-	header.valid = format != 0u && size < (1ul << 32) && nodes * 64ul <= size &&
-	               end * 8ul <= size && header.begin <= header.end;
+	header.valid = format != 0u && format != FORMAT_TRINITY_BVH8 && size < (1ul << 32) &&
+	               nodes * 64ul <= size && end * 8ul <= size && header.begin <= header.end;
 	return header;
 }
 
-// The children of a box node, FP16 (kind 4) or FP32 (kind 5, two units), in words 0..3.
+// The children of a base box node, FP16 (kind 4) or FP32 (kind 5, two units), in words 0..3.
 uvec4 Links(uint64_t blas, uint node) {
 	const uint64_t host = Host(blas + uint64_t(node) * 64ul);
 	return uvec4(Read(host, 0u), Read(host, 4u), Read(host, 8u), Read(host, 12u));
@@ -197,19 +240,103 @@ uint LinkHash(uint node, uvec4 links) {
 	return Mix(Mix(Mix(Mix(Mix(2u, node), links.x), links.y), links.z), links.w);
 }
 
+uint TrinityBoxHashCompressed(uint entry, uint w0, uint w1) {
+	return Mix(Mix(Mix(4u, entry), w0), w1 & 0x00ffffffu);
+}
+
+uint TrinityBoxHashFull(uint entry, uvec4 links) {
+	return Mix(Mix(Mix(Mix(Mix(5u, entry), links.x), links.y), links.z), links.w);
+}
+
+uint TrinityTriHash(uint tri_node, uint shape, uint flag_word) {
+	return Mix(Mix(Mix(3u, tri_node), shape & 0xf9000000u), flag_word);
+}
+
+bool TrinityTriFlagsValid(uint tf) {
+	const uint u = (tf & 3u) % 3u, v = ((tf >> 2) & 3u) % 3u;
+	const bool odd    = ((ODD_REMAPS >> (tf & 0xfu)) & 1u) != 0u;
+	const bool nocull = (tf & 0x10u) != 0u;
+	const bool flip   = (tf & 0x20u) != 0u;
+	const bool proc   = (tf & 0x40u) != 0u;
+	return u != v && !proc && !nocull && flip == odd;
+}
+
+bool TrinityTriDegenerate(uint64_t host, uint slot) {
+	const uvec3 local = FAN[slot];
+	vec3        p[3];
+	for (uint v = 0u; v < 3u; ++v) {
+		p[v] = vec3(uintBitsToFloat(Read(host, local[v] * 12u + 0u)),
+		            uintBitsToFloat(Read(host, local[v] * 12u + 4u)),
+		            uintBitsToFloat(Read(host, local[v] * 12u + 8u)));
+	}
+	if (p[0] == p[1] || p[1] == p[2] || p[2] == p[0]) {
+		return true;
+	}
+	const vec3  c     = cross(p[1] - p[0], p[2] - p[0]);
+	const float area2 = dot(c, c);
+	return !(area2 > 0.0);
+}
+
 #ifdef WALK
 
 // Keeps shared memory within the 16 KiB every device has.
-const uint STACK_SIZE = 4088u;
+const uint STACK_SIZE       = 4080u;
+const uint BVH8_STACK_LIMIT = 3400u; // Reserves 680 slots (97 levels of single-lane DFS).
 
 shared uint s_stack[STACK_SIZE];
 shared uint s_top, s_count, s_first, s_last, s_boxes, s_links, s_fail;
+shared uint s_nonopaque, s_tri_topology, s_min_unit, s_max_unit;
 
-void main() {
-	const uint     lane   = gl_LocalInvocationID.x;
-	const uint     index  = params.walks.indices[gl_WorkGroupID.x];
-	const Pair     pair   = params.pairs.pairs[index];
-	const uint64_t blas   = params.blases.blases[pair.blas].address;
+void PushStack(uint value) {
+	const uint slot = atomicAdd(s_top, 1u);
+	if (slot < STACK_SIZE) {
+		s_stack[slot] = value;
+	} else {
+		atomicOr(s_fail, STATE_MALFORMED);
+	}
+}
+
+// Decodes one 4-child Trinity compressed box block (64B at `base + block_unit * 64`), pushes its
+// valid children, and returns its link hash.
+uint ExpandTrinityCompressedBlock(uint64_t base, uint block_unit) {
+	const uint64_t host = Host(base + uint64_t(block_unit) * 64ul);
+	if (!g_present) {
+		return 0u;
+	}
+	const uint     w0     = Read(host, 0u);
+	const uint     w1     = Read(host, 4u);
+	const uint64_t pair64 = uint64_t(w0) | (uint64_t(w1) << 32);
+	uint           prefix = w0 & 0x1fffffffu;
+	for (uint c = 0u; c < 4u; ++c) {
+		const uint k    = uint((pair64 >> (29u + c * 3u)) & 7ul);
+		const uint cf   = uint((pair64 >> (41u + c * 4u)) & (c == 3u ? 7ul : 15ul));
+		const uint step = (k == 2u) ? 4u : ((k == 3u || k == 5u || k == 6u) ? 2u : 1u);
+		if ((cf & 3u) != 3u && k != 7u) {
+			PushStack((prefix << 3) | k);
+		}
+		prefix += step;
+	}
+	return TrinityBoxHashCompressed(block_unit << 1, w0, w1);
+}
+
+// Decodes one 4-child Trinity FP32 box half (128B at `base + block_unit * 64`), pushes its valid
+// children, and returns its link hash.
+uint ExpandTrinityFullBlock(uint64_t base, uint block_unit) {
+	const uvec4 links = Links(base, block_unit);
+	if (!g_present) {
+		return 0u;
+	}
+	for (uint c = 0u; c < 4u; ++c) {
+		if ((links[c] & 7u) != 7u) {
+			PushStack(links[c]);
+		}
+	}
+	return TrinityBoxHashFull((block_unit << 1) | 1u, links);
+}
+
+void WalkBase(uint index, Pair pair) {
+	const uint       lane   = gl_LocalInvocationID.x;
+	const uint64_t   blas   = params.blases.blases[pair.blas].address;
 	const BlasHeader header = ReadBlas(blas);
 	if (lane == 0u) {
 		s_stack[0] = pair.root;
@@ -224,7 +351,7 @@ void main() {
 	barrier();
 	// A tree visits each node and record once; a longer walk follows a cycle or a shared run.
 	for (uint step = 0u; s_top != 0u && s_fail == 0u; ++step) {
-		const uint top   = s_top;
+		const uint top = s_top;
 		// A step pops up to 64 entries, fewer when the 4 pushes per box would not fit.
 		const uint taken = min(min(top, gl_WorkGroupSize.x), max(1u, (STACK_SIZE - top) / 3u));
 		const uint entry = lane < taken ? s_stack[top - taken + lane] : 7u;
@@ -244,17 +371,12 @@ void main() {
 				atomicOr(s_fail, STATE_MALFORMED);
 			} else {
 				Boxes(pair.boxes).nodes[box] = node;
-				const uvec4 links = Links(blas, node);
+				const uvec4 links            = Links(blas, node);
 				atomicAdd(s_links, LinkHash(node, links));
 				for (uint child = 0u; child < 4u; ++child) {
 					// Kinds 6 and 7 are empty.
 					if ((links[child] & 6u) != 6u) {
-						const uint slot = atomicAdd(s_top, 1u);
-						if (slot < STACK_SIZE) {
-							s_stack[slot] = links[child];
-						} else {
-							atomicOr(s_fail, STATE_MALFORMED);
-						}
+						PushStack(links[child]);
 					}
 				}
 			}
@@ -285,20 +407,246 @@ void main() {
 		if (fail == 0u && (s_count == 0u || s_last - s_first + 1u != s_count)) {
 			fail = STATE_MALFORMED;
 		}
-		params.walk_results.results[gl_WorkGroupID.x] =
+		params.walk_results.results[gl_WorkGroupID.x].lo =
 		    fail == 0u ? uvec4(s_count, s_first, s_boxes, s_links) : uvec4(0u, fail, 0u, 0u);
+		params.walk_results.results[gl_WorkGroupID.x].hi = uvec4(0u, 0u, fail, 0u);
+	}
+}
+
+void WalkTrinityBlas(Pair pair) {
+	const uint     lane = gl_LocalInvocationID.x;
+	const uint64_t base = pair.blas_address;
+	if (lane == 0u) {
+		const bool empty_root = (pair.root & 7u) == 7u;
+		s_stack[0]            = pair.root;
+		s_top                 = empty_root ? 0u : 1u;
+		s_count               = 0u; // Opaque count.
+		s_nonopaque           = 0u;
+		s_boxes               = 0u;
+		s_links               = 0u;
+		s_tri_topology        = 0u;
+		s_min_unit            = ~0u;
+		s_max_unit            = 0u;
+		s_fail                = (base == 0ul || (base & 63ul) != 0ul) ? STATE_MALFORMED : 0u;
+	}
+	barrier();
+	for (uint step = 0u; s_top != 0u && s_fail == 0u; ++step) {
+		const uint top = s_top;
+		const uint taken =
+		    top < BVH8_STACK_LIMIT
+		        ? min(min(top, gl_WorkGroupSize.x), max(1u, (BVH8_STACK_LIMIT - top) / 7u))
+		        : 1u;
+		const uint entry = lane < taken ? s_stack[top - taken + lane] : 7u;
+		barrier();
+		if (lane == 0u) {
+			s_top = top - taken;
+			if (step > 16384u || s_boxes > (1u << 19) || s_count + s_nonopaque > (1u << 21)) {
+				atomicOr(s_fail, STATE_MALFORMED);
+			}
+		}
+		barrier();
+		const uint kind = entry & 7u, unit = entry >> 3;
+		if (kind == 3u || kind == 4u) {
+			const uint halves = kind == 3u ? 2u : 1u;
+			for (uint h = 0u; h < halves; ++h) {
+				const uint block_unit = unit + h;
+				const uint box_idx    = atomicAdd(s_boxes, 1u);
+				if (pair.boxes != 0ul && box_idx < pair.box_capacity) {
+					Boxes(pair.boxes).nodes[box_idx] = block_unit << 1;
+				}
+				atomicMin(s_min_unit, block_unit);
+				atomicMax(s_max_unit, block_unit + 1u);
+				atomicAdd(s_links, ExpandTrinityCompressedBlock(base, block_unit));
+			}
+		} else if (kind == 2u || kind == 5u) {
+			const uint halves = kind == 2u ? 2u : 1u;
+			for (uint h = 0u; h < halves; ++h) {
+				const uint block_unit = unit + h * 2u;
+				const uint box_idx    = atomicAdd(s_boxes, 1u);
+				if (pair.boxes != 0ul && box_idx < pair.box_capacity) {
+					Boxes(pair.boxes).nodes[box_idx] = (block_unit << 1) | 1u;
+				}
+				atomicMin(s_min_unit, block_unit);
+				atomicMax(s_max_unit, block_unit + 2u);
+				atomicAdd(s_links, ExpandTrinityFullBlock(base, block_unit));
+			}
+		} else if (kind <= 1u) {
+			uint cur = entry;
+			for (uint chain = 0u; chain < 128u; ++chain) {
+				const uint     cur_unit  = cur >> 3;
+				const uint     cur_kind  = cur & 7u;
+				const uint64_t host      = Host(base + uint64_t(cur_unit) * 64ul);
+				const uint     shape     = Read(host, 56u);
+				const uint     flag_word = Read(host, 60u);
+				if (!g_present) {
+					break;
+				}
+				atomicMin(s_min_unit, cur_unit);
+				atomicMax(s_max_unit, cur_unit + 1u);
+				for (uint slot = 0u; slot <= cur_kind; ++slot) {
+					const uint tri_node = (cur_unit << 3) | slot;
+					const uint tf       = (flag_word >> (slot * 8u)) & 0xffu;
+					const uint tu       = (tf & 3u) % 3u;
+					const uint tv       = ((tf >> 2) & 3u) % 3u;
+					const bool valid_tri =
+					    TrinityTriFlagsValid(tf) ||
+					    (tu == tv && (tf & 0x40u) == 0u && TrinityTriDegenerate(host, slot));
+					if (!valid_tri) {
+						atomicOr(s_fail, STATE_MALFORMED);
+					}
+					atomicAdd(s_tri_topology, TrinityTriHash(tri_node, shape, flag_word));
+					if ((tf & 0x80u) != 0u) {
+						const uint idx = atomicAdd(s_count, 1u);
+						if (pair.tri_nodes != 0ul && idx < pair.tri_capacity) {
+							TriNodes(pair.tri_nodes).nodes[idx] = tri_node;
+						}
+					} else {
+						const uint idx = atomicAdd(s_nonopaque, 1u);
+						if (pair.tri_nodes != 0ul && idx < pair.tri_capacity) {
+							TriNodes(pair.tri_nodes).nodes[pair.tri_capacity - 1u - idx] = tri_node;
+						}
+					}
+				}
+				const uint delta = (shape >> 24) & 0xf9u;
+				if (delta == 0u || !g_present) {
+					break;
+				}
+				cur = (cur & ~1u) + delta;
+				if ((cur & 7u) > 1u || chain == 127u) {
+					atomicOr(s_fail, STATE_MALFORMED);
+					break;
+				}
+			}
+		} else if (kind == 6u) {
+			atomicOr(s_fail, STATE_MALFORMED);
+		}
+		if (!g_present) {
+			atomicOr(s_fail, STATE_ABSENT);
+		}
+		barrier();
+	}
+	if (lane == 0u) {
+		const uint min_unit = s_max_unit != 0u ? s_min_unit : 0u;
+		params.walk_results.results[gl_WorkGroupID.x].lo =
+		    uvec4(s_count, min_unit, s_boxes, s_links);
+		params.walk_results.results[gl_WorkGroupID.x].hi =
+		    uvec4(s_nonopaque, s_tri_topology, s_fail, s_max_unit);
+	}
+}
+
+void WalkTrinityTlas() {
+	const uint     lane = gl_LocalInvocationID.x;
+	const uint64_t tlas = params.tlas;
+	if ((tlas & 3ul) != 0ul || Format(tlas, false) != FORMAT_TRINITY_BVH8) {
+		return;
+	}
+	const uint64_t size  = Load64(tlas + 0x10ul);
+	const uint64_t nbo   = Load64(tlas + 0x20ul);
+	const uint64_t nodes = Load64(tlas + 0x58ul);
+	const uint     root  = Load(tlas + 0xc4ul);
+	const uint64_t base  = tlas + nbo;
+	const bool     valid = size < (1ul << 32) && nbo < size && (nbo & 63ul) == 0ul &&
+	                       nbo + nodes * 64ul <= size;
+	if (lane == 0u) {
+		const bool empty_root = (root & 7u) == 7u;
+		s_stack[0]            = root;
+		s_top                 = (valid && !empty_root) ? 1u : 0u;
+		s_count               = 0u;
+		s_fail                = (valid ? 0u : STATE_MALFORMED) | (g_present ? 0u : STATE_ABSENT);
+	}
+	barrier();
+	const uint node_limit = uint(nodes);
+	for (uint step = 0u; s_top != 0u && s_fail == 0u; ++step) {
+		const uint top = s_top;
+		const uint taken =
+		    top < BVH8_STACK_LIMIT
+		        ? min(min(top, gl_WorkGroupSize.x), max(1u, (BVH8_STACK_LIMIT - top) / 7u))
+		        : 1u;
+		const uint entry = lane < taken ? s_stack[top - taken + lane] : 7u;
+		barrier();
+		if (lane == 0u) {
+			s_top = top - taken;
+			if (step > node_limit * 2u + 64u) {
+				atomicOr(s_fail, STATE_MALFORMED);
+			}
+		}
+		barrier();
+		const uint kind = entry & 7u, unit = entry >> 3;
+		if (kind == 3u || kind == 4u) {
+			const uint halves = kind == 3u ? 2u : 1u;
+			if (unit + halves > node_limit) {
+				atomicOr(s_fail, STATE_MALFORMED);
+			} else {
+				for (uint h = 0u; h < halves; ++h) {
+					ExpandTrinityCompressedBlock(base, unit + h);
+				}
+			}
+		} else if (kind == 2u || kind == 5u) {
+			const uint halves = kind == 2u ? 2u : 1u;
+			if (unit + halves * 2u > node_limit) {
+				atomicOr(s_fail, STATE_MALFORMED);
+			} else {
+				for (uint h = 0u; h < halves; ++h) {
+					ExpandTrinityFullBlock(base, unit + h * 2u);
+				}
+			}
+		} else if (kind == 6u) {
+			if (unit + 2u > node_limit) {
+				atomicOr(s_fail, STATE_MALFORMED);
+			} else {
+				const uint slot = atomicAdd(s_count, 1u);
+				if (slot < params.instance_slots) {
+					params.inst_meta.entries[slot].inst_unit = unit;
+				}
+			}
+		} else if (kind != 7u) {
+			atomicOr(s_fail, STATE_MALFORMED);
+		}
+		if (!g_present) {
+			atomicOr(s_fail, STATE_ABSENT);
+		}
+		barrier();
+	}
+	if (lane == 0u) {
+		Context context = params.context;
+		context.records = base;
+		if (s_fail != 0u || !g_present) {
+			context.instances = ~0u;
+			context.tlas_size = 0u;
+			context.valid     = 0u;
+		} else {
+			context.instances = s_count;
+			context.tlas_size = uint(size);
+			if (s_count > params.instance_slots) {
+				context.valid = 0u;
+			}
+		}
+	}
+}
+
+void main() {
+	if (mode == 4u) {
+		WalkTrinityTlas();
+		return;
+	}
+	const uint index = params.walks.indices[gl_WorkGroupID.x];
+	const Pair pair  = params.pairs.pairs[index];
+	if ((pair.flags & PAIR_TRINITY) != 0u) {
+		WalkTrinityBlas(pair);
+	} else {
+		WalkBase(index, pair);
 	}
 }
 
 #else
 
 void WriteTriangles() {
-	const uvec2  chunk    = params.triangle_chunks.chunks[gl_WorkGroupID.x];
-	const Blas   info     = params.blases.blases[chunk.x];
-	const BlasHeader header = ReadBlas(info.address);
-	const uint   offset   = chunk.y + gl_LocalInvocationID.x;
-	const uint   record   = header.begin + offset;
-	uint         topology = 0u, geometry = 0u, fail = header.valid ? 0u : STATE_MALFORMED;
+	const uvec2      chunk    = params.triangle_chunks.chunks[gl_WorkGroupID.x];
+	const Blas       info     = params.blases.blases[chunk.x];
+	const BlasHeader header   = ReadBlas(info.address);
+	const uint       offset   = chunk.y + gl_LocalInvocationID.x;
+	const uint       record   = header.begin + offset;
+	uint             topology = 0u, geometry = 0u, fail = header.valid ? 0u : STATE_MALFORMED;
 	if (header.valid && record < header.end) {
 		const uint64_t entry    = Host(info.address + uint64_t(record) * 8ul);
 		const uint     triangle = Read(entry, 0u);
@@ -351,14 +699,85 @@ void WriteTriangles() {
 	}
 }
 
+void WriteTrinityTriangles() {
+	const uvec2 chunk           = params.trinity_tri_chunks.chunks[gl_WorkGroupID.x];
+	const Pair  pair            = params.pairs.pairs[chunk.x];
+	const uint  opaque_count    = pair.first;
+	const uint  nonopaque_count = pair.count;
+	const uint  total           = opaque_count + nonopaque_count;
+	const uint  idx             = chunk.y + gl_LocalInvocationID.x;
+	uint        tri_topology = 0u, geometry = 0u, fail = 0u;
+	if (idx < total) {
+		const uint buf_idx =
+		    idx < opaque_count ? idx : (pair.tri_capacity - nonopaque_count + (idx - opaque_count));
+		const uint     tri_node  = TriNodes(pair.tri_nodes).nodes[buf_idx];
+		const uint     unit      = tri_node >> 3;
+		const uint     slot      = tri_node & 1u;
+		const uint64_t host      = Host(pair.blas_address + uint64_t(unit) * 64ul);
+		const uint     shape     = Read(host, 56u);
+		const uint     flag_word = Read(host, 60u);
+		const uint     tf        = (flag_word >> (slot * 8u)) & 0xffu;
+		tri_topology             = TrinityTriHash(tri_node, shape, flag_word);
+		uint words[9]      = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+		uint hash_words[9] = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+		if (g_present) {
+			const uint u = (tf & 3u) % 3u;
+			const uint v = ((tf >> 2) & 3u) % 3u;
+			if (TrinityTriFlagsValid(tf)) {
+				const uvec3 local = FAN[slot];
+				const uvec3 order = uvec3(local[3u - u - v], local[u], local[v]);
+				for (uint i = 0u; i < 9u; ++i) {
+					words[i]      = Read(host, order[i / 3u] * 12u + (i % 3u) * 4u);
+					hash_words[i] = words[i];
+				}
+			} else if (u == v && (tf & 0x40u) == 0u && TrinityTriDegenerate(host, slot)) {
+				const uvec3 local = FAN[slot];
+				for (uint i = 0u; i < 9u; ++i) {
+					hash_words[i] = Read(host, local[i / 3u] * 12u + (i % 3u) * 4u);
+				}
+			} else {
+				fail = STATE_MALFORMED;
+			}
+		}
+		geometry = Mix(0u, buf_idx);
+		for (uint i = 0u; i < 9u; ++i) {
+			geometry = Mix(geometry, hash_words[i]);
+		}
+		if (pair.triangles != 0ul) {
+			for (uint i = 0u; i < 9u; ++i) {
+				Words(pair.triangles).words[buf_idx * 9u + i] = words[i];
+			}
+		}
+	}
+	fail         = subgroupOr(fail | (g_present ? 0u : STATE_ABSENT));
+	tri_topology = subgroupAdd(tri_topology);
+	geometry     = subgroupAdd(geometry);
+	if (subgroupElect()) {
+		atomicAdd(params.pair_states.states[chunk.x].topology, tri_topology);
+		atomicAdd(params.pair_states.states[chunk.x].geometry, geometry);
+		atomicOr(params.pair_states.states[chunk.x].fail, fail);
+	}
+}
+
 void HashBoxes() {
 	const uvec2 chunk = params.box_chunks.chunks[gl_WorkGroupID.x];
 	const Pair  pair  = params.pairs.pairs[chunk.x];
 	const uint  box   = chunk.y + gl_LocalInvocationID.x;
 	uint        hash  = 0u;
 	if (box < pair.box_count) {
-		const uint node = Boxes(pair.boxes).nodes[box];
-		hash            = LinkHash(node, Links(params.blases.blases[pair.blas].address, node));
+		if ((pair.flags & PAIR_TRINITY) != 0u) {
+			const uint entry = Boxes(pair.boxes).nodes[box];
+			const uint unit  = entry >> 1;
+			if ((entry & 1u) == 0u) {
+				const uint64_t host = Host(pair.blas_address + uint64_t(unit) * 64ul);
+				hash = TrinityBoxHashCompressed(entry, Read(host, 0u), Read(host, 4u));
+			} else {
+				hash = TrinityBoxHashFull(entry, Links(pair.blas_address, unit));
+			}
+		} else {
+			const uint node = Boxes(pair.boxes).nodes[box];
+			hash = LinkHash(node, Links(params.blases.blases[pair.blas].address, node));
+		}
 	}
 	const uint fail = subgroupOr(g_present ? 0u : STATE_ABSENT);
 	hash            = subgroupAdd(hash);
@@ -399,6 +818,80 @@ void WriteInstance(uint slot) {
 	if (header) {
 		format = Format(tlas, false);
 		header = format != 0u;
+	}
+	if (format == FORMAT_TRINITY_BVH8) {
+		if (slot >= params.instance_slots) {
+			return;
+		}
+		uint words[16];
+		for (uint i = 0u; i < 16u; ++i) {
+			words[i] = 0u; // Inactive.
+		}
+		guest   = context.instances;
+		records = context.records; // tlas_node_base written by WalkTrinityTlas.
+		if (guest != ~0u && guest <= params.instance_slots && slot < guest) {
+			const uint     inst_unit      = params.inst_meta.entries[slot].inst_unit;
+			const uint64_t record         = records + uint64_t(inst_unit) * 64ul;
+			const uint64_t encoded        = Load64(record + 48ul);
+			const uint64_t blas_node_base = (encoded & ((1ul << 54) - 1ul)) << 3;
+			const uint     inst_flags     = uint(encoded >> 54);
+			const uint     root           = Load(record + 56ul);
+			const uint     user           = Load(record + 60ul);
+			const uint     mask           = user >> 24;
+			if (blas_node_base != 0ul && (root & 6u) != 6u && mask != 0u) {
+				const uvec3 key      = uvec3(unpackUint2x32(blas_node_base), root);
+				const uint  pair     = FindPair(key);
+				const uint  id       = Load(record + 112ul);
+				const bool  mirrored = (blas_node_base & 63ul) == 0ul && (id >> 31) == 0u &&
+				                       (inst_flags & 0x3f0u) == 0u;
+				bool ok = false;
+				if (mirrored && pair == ~0u) {
+					params.missing.keys[atomicAdd(context.missing_count, 1u)] = uvec4(key, 1u);
+				} else if (mirrored) {
+					params.pair_states.states[pair].used = 1u;
+					const Pair      known = params.pairs.pairs[pair];
+					const PairState ps    = params.pair_states.states[pair];
+					const bool      clean = (known.flags & PAIR_CLEAN) != 0u;
+					if ((known.flags & PAIR_EMPTY) != 0u) {
+						ok = clean || (ps.fail == 0u && ps.links == known.links);
+					} else {
+						ok = known.structure != 0ul &&
+						     (clean || (ps.fail == 0u && ps.links == known.links &&
+						                ps.topology == known.topology &&
+						                ((known.flags & PAIR_UPDATED) != 0u ||
+						                 ((known.flags & PAIR_GEOMETRY) != 0u &&
+						                  ps.geometry == known.geometry))));
+						if (ok) {
+							for (uint i = 0u; i < 12u; ++i) {
+								words[i] = Load(record + 64ul + i * 4u);
+							}
+							const uint vk_flags = ((inst_flags & 4u) != 0u ? 1u : 0u) |
+							                      ((inst_flags & 8u) != 0u ? 2u : 0u) |
+							                      ((inst_flags & 2u) != 0u
+							                           ? 8u
+							                           : ((inst_flags & 1u) != 0u ? 4u : 0u));
+							words[12] = slot | (mask << 24);
+							words[13] = vk_flags << 24;
+							words[14] = uint(known.structure);
+							words[15] = uint(known.structure >> 32);
+							params.inst_meta.entries[slot].tri_nodes = known.tri_nodes;
+							params.inst_meta.entries[slot].nonopaque_offset =
+							    known.tri_capacity - known.count;
+						}
+					}
+				}
+				if (!ok) {
+					context.valid = 0u;
+				}
+			}
+		}
+		if (!g_present) {
+			context.valid = 0u;
+		}
+		for (uint i = 0u; i < 16u; ++i) {
+			params.instances.words[slot * 16u + i] = words[i];
+		}
+		return;
 	}
 	if (header) {
 		records = tlas + Load64(tlas + (format == 10u ? 0x30ul : 0x28ul));
@@ -483,6 +976,7 @@ void main() {
 	switch (mode) {
 		case 1u: WriteTriangles(); break;
 		case 2u: HashBoxes(); break;
+		case 5u: WriteTrinityTriangles(); break;
 		default: WriteInstance(gl_GlobalInvocationID.x); break;
 	}
 }

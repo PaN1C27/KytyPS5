@@ -100,6 +100,8 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::RayQueryInitialize:
 		case ValueOpcode::RayQueryProceed:
 		case ValueOpcode::RayQueryConfirm:
+		case ValueOpcode::RayQueryTrinityStart:
+		case ValueOpcode::RayQueryTrinityStep:
 		case ValueOpcode::Barrier: return true;
 		default: return false;
 	}

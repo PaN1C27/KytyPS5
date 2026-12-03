@@ -129,12 +129,14 @@ void BufferCache::ChangeRegister(BufferId id) {
 		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
 		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
+		m_scheduler.Context().NotifyRayTracingMemoryWrite(buffer.CpuAddress(), buffer.Size());
 	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		m_scheduler.Context().NotifyRayTracingMemoryWrite(buffer.CpuAddress(), buffer.Size());
 		buffer.is_deleted = true;
 	}
 }
@@ -293,6 +295,13 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.InvalidateRegion(vaddr, size,
 	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
 	QueueBdaSync(vaddr, size);
+	if (size != 0 && size <= UINT64_MAX - vaddr) {
+		const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+		if (end > begin) {
+			m_scheduler.Context().NotifyRayTracingMemoryWrite(begin, end - begin);
+		}
+	}
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
@@ -507,6 +516,13 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	for (const auto& upload: uploads) {
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
+		if (m_scheduler.Context().MayOverlapRayTracing(upload.buffer->CpuAddress(),
+		                                               upload.buffer->Size())) {
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				m_scheduler.Context().NotifyRayTracingMemoryWrite(
+				    upload.buffer->CpuAddress() + copy.dstOffset, copy.size);
+			}
+		}
 		first = upload.end;
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
@@ -560,6 +576,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 		ShaderRecompiler::IR::InvalidateSrtCleanBackingRange(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
+		m_scheduler.Context().NotifyRayTracingMemoryWrite(vaddr, size);
 	}
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	return {&buffer, buffer.Offset(vaddr)};
@@ -642,6 +659,7 @@ void BufferCache::WriteRegisteredBuffers(uint64_t vaddr, const void* source, uin
 		const auto seg_end   = std::min(end, buf_end);
 		TouchBuffer(buffer);
 		WriteDataBuffer(buffer, seg_begin, bytes + (seg_begin - vaddr), seg_end - seg_begin);
+		m_scheduler.Context().NotifyRayTracingMemoryWrite(seg_begin, seg_end - seg_begin);
 	}
 }
 
@@ -668,6 +686,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		m_scheduler.Context().NotifyRayTracingMemoryWrite(dst_vaddr, size);
 		return;
 	}
 

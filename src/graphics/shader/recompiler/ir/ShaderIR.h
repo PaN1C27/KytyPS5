@@ -852,6 +852,11 @@ struct Program: ResourcePlan {
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
 	bool                          shader_info_complete = false;
+	struct SrtPointerLoad {
+		std::array<uint32_t, 2> base_slots {};
+		uint32_t                offset = 0;
+	};
+	std::unordered_map<uint32_t, SrtPointerLoad> srt_pointer_loads;
 	Bindings                      bindings;
 
 };

@@ -192,6 +192,82 @@ void RenderContext::PrepareBda() {
 	m_fault_process_pending = true;
 }
 
+void RenderContext::RegisterRayTracing(RayTracing* rt) {
+	if (rt == nullptr) {
+		return;
+	}
+	std::unique_lock lock(m_ray_tracing_observers_mutex);
+	m_ray_tracing_observers.push_back(rt);
+	m_has_ray_tracing_observers.store(true, std::memory_order_release);
+}
+
+void RenderContext::UnregisterRayTracing(RayTracing* rt) {
+	if (rt == nullptr) {
+		return;
+	}
+	std::unique_lock lock(m_ray_tracing_observers_mutex);
+	std::erase(m_ray_tracing_observers, rt);
+	const bool has_any = !m_ray_tracing_observers.empty();
+	m_has_ray_tracing_observers.store(has_any, std::memory_order_release);
+	if (!has_any) {
+		m_rt_tracked_min.store(UINT64_MAX, std::memory_order_release);
+		m_rt_tracked_max.store(0, std::memory_order_release);
+		for (auto& word: m_rt_tracked_bloom) {
+			word.store(0, std::memory_order_release);
+		}
+	}
+}
+
+void RenderContext::ExpandRayTracingTrackedRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	const uint64_t end = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+	const uint64_t p0  = vaddr >> kRtBloomPageBits;
+	const uint64_t p1  = (end - 1u) >> kRtBloomPageBits;
+	if (p1 - p0 >= kRtBloomBits) {
+		for (auto& word: m_rt_tracked_bloom) {
+			word.store(~uint64_t {0}, std::memory_order_release);
+		}
+	} else {
+		for (uint64_t p = p0; p <= p1; ++p) {
+			const uint32_t bit = RtBloomBit(p);
+			m_rt_tracked_bloom[bit >> 6].fetch_or(uint64_t {1} << (bit & 63u),
+			                                      std::memory_order_release);
+		}
+	}
+	uint64_t cur_min = m_rt_tracked_min.load(std::memory_order_relaxed);
+	while (vaddr < cur_min && !m_rt_tracked_min.compare_exchange_weak(
+	                              cur_min, vaddr, std::memory_order_release,
+	                              std::memory_order_relaxed)) {
+	}
+	uint64_t cur_max = m_rt_tracked_max.load(std::memory_order_relaxed);
+	while (end > cur_max && !m_rt_tracked_max.compare_exchange_weak(
+	                            cur_max, end, std::memory_order_release,
+	                            std::memory_order_relaxed)) {
+	}
+}
+
+void RenderContext::NotifyRayTracingMemoryWriteSlow(uint64_t vaddr, uint64_t size) {
+	if (!m_has_ray_tracing_observers.load(std::memory_order_acquire) || size == 0) {
+		return;
+	}
+	std::shared_lock lock(m_ray_tracing_observers_mutex);
+	for (auto* rt: m_ray_tracing_observers) {
+		rt->OnMemoryWrite(vaddr, size);
+	}
+}
+
+void RenderContext::NotifyRayTracingUntrackedWrite() {
+	if (!m_has_ray_tracing_observers.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::shared_lock lock(m_ray_tracing_observers_mutex);
+	for (auto* rt: m_ray_tracing_observers) {
+		rt->OnUntrackedWrite();
+	}
+}
+
 void RenderContext::RunGarbageCollector() {
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;

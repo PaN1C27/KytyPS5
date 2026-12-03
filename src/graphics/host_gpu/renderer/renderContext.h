@@ -19,6 +19,9 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <memory>
 #include <shared_mutex>
 #include <vector>
@@ -57,6 +60,53 @@ public:
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
+	void                RegisterRayTracing(RayTracing* rt);
+	void                UnregisterRayTracing(RayTracing* rt);
+	void                ExpandRayTracingTrackedRange(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool  MayOverlapRayTracing(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0) {
+			return false;
+		}
+		const uint64_t min_addr = m_rt_tracked_min.load(std::memory_order_acquire);
+		const uint64_t max_addr = m_rt_tracked_max.load(std::memory_order_acquire);
+		if (min_addr >= max_addr) {
+			return false;
+		}
+		const uint64_t end = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+		return end > min_addr && vaddr < max_addr;
+	}
+	void NotifyRayTracingMemoryWrite(uint64_t vaddr, uint64_t size) {
+		if (size == 0) {
+			return;
+		}
+		const uint64_t min_addr = m_rt_tracked_min.load(std::memory_order_acquire);
+		const uint64_t max_addr = m_rt_tracked_max.load(std::memory_order_acquire);
+		if (min_addr >= max_addr) {
+			return;
+		}
+		const uint64_t end = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+		if (end <= min_addr || vaddr >= max_addr) {
+			return;
+		}
+		const uint64_t p0 = std::max(vaddr, min_addr) >> kRtBloomPageBits;
+		const uint64_t p1 = (std::min(end, max_addr) - 1u) >> kRtBloomPageBits;
+		if (p1 - p0 < kRtBloomMaxPages) {
+			bool hit = false;
+			for (uint64_t p = p0; p <= p1; ++p) {
+				const uint32_t bit = RtBloomBit(p);
+				if ((m_rt_tracked_bloom[bit >> 6].load(std::memory_order_acquire) &
+				     (uint64_t {1} << (bit & 63u))) != 0) {
+					hit = true;
+					break;
+				}
+			}
+			if (!hit) {
+				return;
+			}
+		}
+		NotifyRayTracingMemoryWriteSlow(vaddr, size);
+	}
+	void                NotifyRayTracingUntrackedWrite();
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	[[nodiscard]] bool TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_t size) noexcept;
@@ -85,6 +135,15 @@ private:
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
+	static constexpr uint32_t kRtBloomPageBits = 16;   // 64 KiB pages
+	static constexpr uint32_t kRtBloomWords    = 256;  // 16,384 bits (2 KiB)
+	static constexpr uint32_t kRtBloomBits     = kRtBloomWords * 64;
+	static constexpr uint32_t kRtBloomMaxPages = 64;   // > 4 MiB bypasses bloom loop
+	static constexpr uint32_t RtBloomBit(uint64_t page) noexcept {
+		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 50);
+	}
+	void NotifyRayTracingMemoryWriteSlow(uint64_t vaddr, uint64_t size);
+
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
@@ -104,7 +163,13 @@ private:
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
 
-	std::unique_ptr<RayTracing> m_ray_tracing;
+	std::atomic<uint64_t>                            m_rt_tracked_min {UINT64_MAX};
+	std::atomic<uint64_t>                            m_rt_tracked_max {0};
+	std::array<std::atomic<uint64_t>, kRtBloomWords> m_rt_tracked_bloom {};
+	std::atomic<bool>                                m_has_ray_tracing_observers {false};
+	mutable std::shared_mutex                        m_ray_tracing_observers_mutex;
+	std::vector<RayTracing*>                         m_ray_tracing_observers;
+	std::unique_ptr<RayTracing>                      m_ray_tracing;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
