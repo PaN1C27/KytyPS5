@@ -1307,8 +1307,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 }
 
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
-// quad-list draws for counts, tessellation draws for the index/SGPR prolog and mesh draws without
-// room for the task payload. Indirect records carry their own offsets.
+// quad-list draws for counts, tessellation draws where HS reads a patched HS user SGPR, and mesh
+// draws without room for the task payload. Indirect records carry their own offsets.
 static std::optional<DrawEmitInfo> ResolveDrawEmit(const GraphicContext&        graphics,
                                                    const HW::UserConfig&        ucfg,
                                                    const ShaderVertexInputInfo& vs,

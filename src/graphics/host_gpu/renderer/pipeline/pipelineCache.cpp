@@ -1036,7 +1036,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	if (!tess_active && !mesh_active) {
+	if (!mesh_active) {
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = state.indirect_draw;
 	}
@@ -1205,8 +1205,40 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		state.mrt_mask &= color_output_mask;
 	}
+	bool       hs_reads_patched_sgpr = false;
+	const bool check_hs_patched =
+	    tess_active && vertex_info[0].indirect_draw &&
+	    state.indirect_offsets != ShaderIndirectOffsets {};
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (i == 1u && check_hs_patched && vertex_info[1].stage.module != nullptr) {
+			const auto  hs_entry = m_program_cache.find(m_lookup_key);
+			const auto& hs_regs  = vertex_info[1].stage.module->info.info.user_data_registers;
+			const auto  hs_uses_slot = [&](uint8_t slot) {
+				if (slot == ShaderIndirectOffsets::None) {
+					return false;
+				}
+				const uint32_t reg = 8u + slot;
+				if (std::ranges::find(hs_regs, reg) != hs_regs.end()) {
+					return true;
+				}
+				if (hs_entry != m_program_cache.end()) {
+					for (const auto& inst: hs_entry->second.resource_plan.value_storage) {
+						if (inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::GetUserData &&
+						    ShaderRecompiler::IR::RegIndex(inst.Arg(0).ScalarRegister()) == reg) {
+							return true;
+						}
+					}
+				}
+				return false;
+			};
+			hs_reads_patched_sgpr = hs_uses_slot(state.indirect_offsets.vertex) ||
+			                        hs_uses_slot(state.indirect_offsets.instance) ||
+			                        hs_uses_slot(state.indirect_offsets.draw_index);
+		}
+	}
+	if (hs_reads_patched_sgpr) {
+		vertex_info[0].indirect_draw = false;
 	}
 }
 

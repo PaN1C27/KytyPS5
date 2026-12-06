@@ -830,9 +830,11 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 	write(registers.draw_index, draw_index);
 }
 
-// Writes the GS user-data slots the packet patches; false when the shaders cannot read the
-// offsets from GPU records: a first-index destination, or another stage's user data.
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
+// Writes the GS (VS/mesh) or HS (LS/tessellation) user-data slots the packet patches; false when
+// the shaders cannot read the offsets from GPU records: a first-index destination, or another
+// stage's user data.
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, uint32_t user_data_reg_base,
+                                ShaderIndirectOffsets& offsets) {
 	if (registers.index_offset != Pm4::SH_NOP) {
 		return false;
 	}
@@ -842,7 +844,7 @@ static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectO
 		if (location == Pm4::SH_NOP) {
 			continue;
 		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+		const uint32_t index = location - user_data_reg_base;
 		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
 			return false;
 		}
@@ -891,7 +893,11 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// packet patches.
 	DrawIndirectArgs records {args_addr, reinterpret_cast<uint64_t>(count_addr), max_count,
 	                          stride_in_bytes};
-	if (IndirectDrawOffsets(registers, records.offsets)) {
+	const uint32_t user_data_reg_base =
+	    CurrentBuffer().GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch
+	        ? Pm4::SPI_SHADER_USER_DATA_HS_0
+	        : Pm4::SPI_SHADER_USER_DATA_GS_0;
+	if (IndirectDrawOffsets(registers, user_data_reg_base, records.offsets)) {
 		const bool gpu_submitted =
 		    !indexed
 		        ? executor.DrawAuto(CurrentBuffer(), {.indirect = records})

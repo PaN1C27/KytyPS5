@@ -16606,19 +16606,19 @@ public:
       program.resource_tracking_complete = true;
       program.user_data_count = 1u;
 
-      auto &entry = program.blocks.emplace_back(
+      auto *entry = program.blocks.emplace_back(
           program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
       entry->id = 0u;
-      auto &def_blk = program.blocks.emplace_back(
+      auto *def_blk = program.blocks.emplace_back(
           program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
       def_blk->id = 1u;
-      auto &dirty_blk = program.blocks.emplace_back(
+      auto *dirty_blk = program.blocks.emplace_back(
           program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
       dirty_blk->id = 2u;
-      auto &spec_blk = program.blocks.emplace_back(
+      auto *spec_blk = program.blocks.emplace_back(
           program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
       spec_blk->id = 3u;
-      auto &end_blk = program.blocks.emplace_back(
+      auto *end_blk = program.blocks.emplace_back(
           program.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
       end_blk->id = 4u;
 
@@ -25088,6 +25088,251 @@ public:
                     "same-page clean count_addr=0 drew geometry instead of skipping");
           }
           shaders.SetGsShaderResource2({.user_sgpr = 2});
+          shaders.SetEsShaderBase(indirect_vs);
+        }
+        // Indirect tessellation draws run on the GPU with SH_NOP or LS-only HS user SGPR patches,
+        // and fall back cleanly to CPU patching when HS itself reads a patched HS user SGPR.
+        {
+          const auto make_tess_ls = [](bool check_patched_sgprs) {
+            std::vector<u32> code;
+            code.push_back(EncodeVop2(0x0b, 16, 255u, 3));
+            code.push_back(16u);
+            if (!check_patched_sgprs) {
+              code.push_back(EncodeDs0(0x0e, (1u << 8u) | 0u));
+              code.push_back(EncodeDs1Ex(0, 5, 2, 16));
+            } else {
+              code.push_back(EncodeVop1(0x01, 20, InlineU32(0)));
+              code.push_back(EncodeVop1(0x01, 21, InlineU32(1)));
+              code.push_back(EncodeVop1(0x01, 22, 8));
+              code.push_back(EncodeVopc(0xc2, InlineU32(7), 22));
+              code.push_back(EncodeVop2(0x01, 20, Vgpr(21), 20));
+              code.push_back(EncodeVop1(0x01, 22, 9));
+              code.push_back(EncodeVopc(0xc2, InlineU32(5), 22));
+              code.push_back(EncodeVop2(0x01, 20, Vgpr(21), 20));
+              code.push_back(EncodeVop1(0x01, 22, 10));
+              code.push_back(EncodeVopc(0xc2, InlineU32(0), 22));
+              code.push_back(EncodeVop2(0x01, 20, Vgpr(21), 20));
+              code.push_back(EncodeVop2(0x25, 20, Vgpr(5), 20));
+              code.push_back(EncodeDs0(0x0e, (1u << 8u) | 0u));
+              code.push_back(EncodeDs1Ex(0, 20, 2, 16));
+            }
+            code.push_back(EncodeSop1(0x20, 0, 6));
+            code.push_back(0xffffffffu);
+            return code;
+          };
+          const auto make_tess_hs = [](bool hs_reads_s8) {
+            std::vector<u32> code;
+            AppendVop3(&code, 0x148, 4, Vgpr(1), InlineU32(8), InlineU32(5));
+            AppendVop3(&code, 0x148, 5, Vgpr(1), InlineU32(0), InlineU32(8));
+            code.push_back(EncodeVop2(0x0b, 6, 255u, 4));
+            code.push_back(16u);
+            code.push_back(EncodeDs0(0x37, (1u << 8u) | 0u));
+            code.push_back(EncodeDs1Ex(10, 0, 0, 6));
+            AppendVop3(&code, 0x143, 9, 255u, Vgpr(5), Vgpr(6));
+            code.push_back(48u);
+            code.push_back(EncodeMubuf0(0x1d, 0));
+            code.push_back(EncodeMubuf1(10, 0, 9, 2));
+            code.push_back(EncodeVopc(0xd4, InlineU32(1), 4));
+            for (u32 r = 12; r < 16; r++) {
+              AppendVMovLiteral(&code, r, 0x3f800000u);
+            }
+            if (hs_reads_s8) {
+              code.push_back(EncodeVop1(0x01, 22, 8));
+              code.push_back(EncodeVop1(0x01, 23, InlineU32(0)));
+              code.push_back(EncodeVopc(0xc2, InlineU32(7), 22));
+              for (u32 r = 12; r < 16; r++) {
+                code.push_back(EncodeVop2(0x01, r, Vgpr(23), r));
+              }
+            }
+            code.push_back(EncodeVop2(0x0b, 16, 255u, 5));
+            code.push_back(16u);
+            code.push_back(EncodeMubuf0(0x1e, 0));
+            code.push_back(EncodeMubuf1(12, 0, 16, 4));
+            AppendEnd(&code);
+            return code;
+          };
+          static const auto tess_ls_plain = make_tess_ls(false);
+          static const auto tess_ls_patched = make_tess_ls(true);
+          static const auto tess_hs_plain = make_tess_hs(false);
+          static const auto tess_hs_reads_s8 = make_tess_hs(true);
+          static const auto tess_tes = [] {
+            std::vector<u32> code;
+            AppendVop3(&code, 0x169, 24, 255u, Vgpr(7));
+            code.push_back(48u);
+            code.push_back(EncodeMubuf0(0x0d, 0));
+            code.push_back(EncodeMubuf1(10, 0, 24, 4));
+            code.push_back(EncodeMubuf0(0x0d, 16));
+            code.push_back(EncodeMubuf1(12, 0, 24, 4));
+            code.push_back(EncodeMubuf0(0x0d, 32));
+            code.push_back(EncodeMubuf1(14, 0, 24, 4));
+            AppendVMovLiteral(&code, 20, 0x3f800000u);
+            code.push_back(EncodeVop1(0x01, 21, InlineU32(0)));
+            for (const auto [reg, expected] :
+                 {std::pair{10u, 0u}, std::pair{12u, 1u}, std::pair{14u, 2u},
+                  std::pair{11u, 0u}, std::pair{13u, 0u}, std::pair{15u, 0u}}) {
+              code.push_back(EncodeVopc(0xc2, InlineU32(expected), reg));
+              code.push_back(EncodeVop2(0x01, 20, Vgpr(21), 20));
+            }
+            AppendVMovLiteral(&code, 1, 0x40800000u);
+            AppendVMovLiteral(&code, 2, 0xbf800000u);
+            code.push_back(EncodeVop2(0x08, 3, Vgpr(1), 5));
+            code.push_back(EncodeVop2(0x03, 3, Vgpr(3), 2));
+            code.push_back(EncodeVop2(0x08, 4, Vgpr(1), 6));
+            code.push_back(EncodeVop2(0x03, 4, Vgpr(4), 2));
+            code.push_back(EncodeVop1(0x01, 0, InlineU32(0)));
+            code.push_back(EncodeVopc(0xc2, InlineU32(0), 20));
+            code.push_back(EncodeVop2(0x01, 3, Vgpr(3), 0));
+            code.push_back(EncodeVop2(0x01, 4, Vgpr(4), 0));
+            code.push_back(EncodeExp0(0x0c, 0xf));
+            code.push_back(EncodeExp1(3, 4, 0, 20));
+            AppendEnd(&code);
+            return code;
+          }();
+          static ShaderUserData tess_user_data{};
+          const auto map_tess = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+            const auto addr = reinterpret_cast<uint64_t>(code.data());
+            ShaderMapUserData(addr, {.type = type, .user_data = &tess_user_data,
+                                     .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+            return addr;
+          };
+          const auto ls_plain_addr = map_tess(tess_ls_plain, Prospero::ShaderBinaryType::kHsFront);
+          const auto ls_patched_addr = map_tess(tess_ls_patched, Prospero::ShaderBinaryType::kHsFront);
+          const auto hs_plain_addr = map_tess(tess_hs_plain, Prospero::ShaderBinaryType::kHsBack);
+          const auto hs_s8_addr = map_tess(tess_hs_reads_s8, Prospero::ShaderBinaryType::kHsBack);
+          const auto tes_addr = map_tess(tess_tes, Prospero::ShaderBinaryType::kGs);
+
+          auto &buf_cache = context.GetBufferCache();
+          constexpr uint64_t tess_args_addr = depth_address + 0x3e000;
+          constexpr uint64_t tess_count_addr = depth_address + 0x3f000;
+          const vk::DrawIndirectCommand tess_record{3u, 1u, 7u, 5u};
+          const auto seed_gpu_only_record = [&] {
+            buf_cache.InvalidateMemory(tess_args_addr, sizeof(tess_record));
+            Require("GpuTessellationIndirectDraw", "seed record",
+                    LibKernel::Memory::TryWriteBacking(tess_args_addr, &tess_record,
+                                                       sizeof(tess_record)),
+                    "failed to seed tessellation indirect record");
+            (void)buf_cache.ObtainBuffer(tess_args_addr, sizeof(tess_record), false);
+            (void)buf_cache.ObtainBuffer(tess_args_addr, sizeof(tess_record), true);
+            const vk::DrawIndirectCommand zero_rec{};
+            Require("GpuTessellationIndirectDraw", "clear backing",
+                    LibKernel::Memory::TryWriteBacking(tess_args_addr, &zero_rec,
+                                                       sizeof(zero_rec)),
+                    "failed to clear tessellation indirect backing");
+          };
+          auto [cnt_buf, cnt_off] = buf_cache.ObtainBuffer(tess_count_addr, sizeof(u32), true);
+          cnt_buf->Fill(cnt_off, sizeof(u32), 1u);
+          constexpr u32 zero_u32 = 0u;
+          Require("GpuTessellationIndirectDraw", "count backing",
+                  LibKernel::Memory::TryWriteBacking(tess_count_addr, &zero_u32, sizeof(zero_u32)),
+                  "failed to clear tessellation count backing");
+
+          const auto saved_stages = registers.GetShaderStages();
+          const auto saved_prim = user_config.GetPrimType();
+          Config::Load({.printf_direction = Config::LogDirection::Silent,
+                        .tessellation_enabled = true});
+          registers.SetShaderStages(0x0260210du);
+          registers.SetLsHsConfig((3u << 14u) | (3u << 8u) | 1u);
+          registers.SetTfParam((2u << 5u) | (2u << 2u) | 1u); // triangles, integer, cw
+          user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
+          shaders.SetHsUserDataAddress(0, 1u);
+          shaders.SetEsShaderBase(tes_addr);
+          shaders.SetHsShaderResource2({.user_sgpr = 3});
+
+          CommandProcessor processor(context, 0);
+          processor.SetDrawIndirectArgsBaseAddress(tess_args_addr);
+
+          // Case 1: SH_NOP indirect tessellation draw with GPU-owned args and count (Ghost of Yotei pattern).
+          seed_gpu_only_record();
+          shaders.SetLsShaderBase(ls_plain_addr);
+          shaders.SetHsShaderBase(hs_plain_addr);
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          {
+            const auto tick = scheduler.CurrentTick();
+            processor.DrawIndirectMulti(
+                0, 1, reinterpret_cast<const volatile uint32_t *>(tess_count_addr),
+                sizeof(vk::DrawIndirectCommand),
+                {Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP}, 2u, false);
+            Require("GpuTessellationIndirectDraw", "SH_NOP no CPU readback",
+                    scheduler.CurrentTick() == tick &&
+                        buf_cache.HasGpuDirtyBytes(tess_args_addr, sizeof(tess_record)) &&
+                        buf_cache.HasGpuDirtyBytes(tess_count_addr, sizeof(u32)),
+                    "SH_NOP tessellation indirect draw fell back to CPU readback");
+          }
+          {
+            const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                                {}, {extent, extent, 1});
+            for (size_t c = 0; c < pixels.size(); c++) {
+              Require("GpuTessellationIndirectDraw", "SH_NOP pixels",
+                      pixels[c] == (c % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                      "SH_NOP tessellation indirect draw did not subtract bases or render");
+            }
+          }
+
+          // Case 2: HS user SGPRs patched and read ONLY by LS -> still executes on GPU.
+          shaders.SetLsShaderBase(ls_patched_addr);
+          shaders.SetHsShaderBase(hs_plain_addr);
+          shaders.SetHsUserSgpr(0, 99);
+          shaders.SetHsUserSgpr(1, 99);
+          shaders.SetHsUserSgpr(2, 99);
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          {
+            const auto tick = scheduler.CurrentTick();
+            processor.DrawIndirectMulti(
+                0, 1, nullptr, sizeof(vk::DrawIndirectCommand),
+                {Pm4::SPI_SHADER_USER_DATA_HS_0 + 0, Pm4::SPI_SHADER_USER_DATA_HS_0 + 1,
+                 Pm4::SH_NOP, Pm4::SPI_SHADER_USER_DATA_HS_0 + 2},
+                2u, false);
+            Require("GpuTessellationIndirectDraw", "LS-only HS patch no CPU readback",
+                    scheduler.CurrentTick() == tick &&
+                        buf_cache.HasGpuDirtyBytes(tess_args_addr, sizeof(tess_record)),
+                    "LS-only HS-patched tessellation indirect draw fell back to CPU readback");
+          }
+          {
+            const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                                {}, {extent, extent, 1});
+            for (size_t c = 0; c < pixels.size(); c++) {
+              Require("GpuTessellationIndirectDraw", "LS-only HS patch pixels",
+                      pixels[c] == (c % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                      "LS-only HS-patched tessellation indirect draw did not patch s8..s10");
+            }
+          }
+
+          // Case 3: HS itself reads patched HS user SGPR s8 -> falls back safely to CPU patching.
+          constexpr uint64_t tess_args_case3_addr = depth_address + 0x3d000;
+          Require("GpuTessellationIndirectDraw", "case 3 record",
+                  LibKernel::Memory::TryWriteBacking(tess_args_case3_addr, &tess_record,
+                                                     sizeof(tess_record)),
+                  "failed to write case 3 indirect record");
+          processor.SetDrawIndirectArgsBaseAddress(tess_args_case3_addr);
+          shaders.SetLsShaderBase(ls_plain_addr);
+          shaders.SetHsShaderBase(hs_s8_addr);
+          shaders.SetHsUserSgpr(0, 99);
+          processor.GetCtx() = registers;
+          processor.GetUcfg() = user_config;
+          processor.GetShCtx() = shaders;
+          processor.BufferInit();
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          processor.DrawIndirectMulti(
+              0, 1, nullptr, sizeof(vk::DrawIndirectCommand),
+              {Pm4::SPI_SHADER_USER_DATA_HS_0 + 0, Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP}, 2u,
+              false);
+          {
+            const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                                {}, {extent, extent, 1});
+            for (size_t c = 0; c < pixels.size(); c++) {
+              Require("GpuTessellationIndirectDraw", "HS reads s8 CPU fallback pixels",
+                      pixels[c] == (c % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                      "HS reading patched HS user SGPR did not fall back to CPU patching");
+            }
+          }
+          scheduler.Begin(registers, user_config, shaders);
+
+          Config::Load({.printf_direction = Config::LogDirection::Silent});
+          registers.SetShaderStages(saved_stages);
+          user_config.SetPrimitiveType(saved_prim);
           shaders.SetEsShaderBase(indirect_vs);
         }
         // Overlapping vertex buffers bind into one merged host range, sized by the buffer
@@ -54478,6 +54723,57 @@ void CheckMergedHsTessellationPrepare(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckTessellationIndirectProlog(VulkanHarness &vulkan) {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "TessellationIndirectProlog";
+  std::vector<u32> local;
+  local.push_back(EncodeVop2(0x0b, 16, 255u, 3));
+  local.push_back(16u);
+  local.push_back(EncodeVop2(0x25, 2, 8, 2)); // v2 += s8 (BaseVertex)
+  local.push_back(EncodeVop2(0x25, 5, 9, 5)); // v5 += s9 (BaseInstance)
+  local.push_back(EncodeVop2(0x25, 2, 10, 2)); // v2 += s10 (DrawIndex)
+  local.push_back(EncodeDs0(0x0e, (1u << 8u) | 0u));
+  local.push_back(EncodeDs1Ex(0, 5, 2, 16));
+  local.push_back(EncodeSop1(0x20, 0, 6));
+  local.push_back(0xffffffffu);
+
+  ShaderVertexInputInfo ls_info{};
+  ls_info.logical_stage = ShaderType::Local;
+  ls_info.wave_size = 32;
+  ls_info.tess.input_control_points = 3;
+  ls_info.tess.output_control_points = 3;
+  ls_info.tess.ls_stride = 16;
+  ls_info.indirect_draw = true;
+  ls_info.indirect_offsets = {0, 1, 2};
+
+  CompileOptions options{
+      .stage = ShaderType::Local,
+      .wave_size = 32,
+      .user_data_base = 8,
+      .user_data = std::span<const u32>{local.data(), 3},
+  };
+  options.input_info.vertex = &ls_info;
+  const auto translated = TranslateProgram(local, options);
+  bool has_base_vertex = false;
+  bool has_base_instance = false;
+  bool has_draw_index = false;
+  for (const auto *block : translated.program.blocks) {
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() == IR::ValueOpcode::GetBuiltin) {
+        const auto kind = static_cast<IR::StageInputKind>(inst.Arg(0).U32());
+        has_base_vertex |= kind == IR::StageInputKind::BaseVertex;
+        has_base_instance |= kind == IR::StageInputKind::BaseInstance;
+        has_draw_index |= kind == IR::StageInputKind::DrawIndex;
+      }
+    }
+  }
+  Require(name, "local indirect builtins",
+          has_base_vertex && has_base_instance && has_draw_index,
+          "Local shader indirect prolog did not emit BaseVertex/BaseInstance/DrawIndex");
+  (void)vulkan;
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Module ids come from the module inputs, not from the order of compilation.
 void CheckStableProgramIds(VulkanHarness &vulkan) {
   constexpr const char *name = "StableProgramIds";
@@ -62753,6 +63049,15 @@ int main(int argc, char **argv) {
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
     CheckMergedHsTessellationPrepare(vulkan);
+    CheckTessellationIndirectProlog(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--commit24-only") == 0) {
+    VulkanHarness vulkan;
+    CheckTessellationIndirectProlog(vulkan);
+    if (vulkan.RasterizationSupported()) {
+      vulkan.CheckRasterization(false);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -63965,6 +64270,7 @@ int main(int argc, char **argv) {
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckMergedHsTessellationPrepare(vulkan);
+  CheckTessellationIndirectProlog(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
   CheckGraphicsPushDataModules(vulkan);
