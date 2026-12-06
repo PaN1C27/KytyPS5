@@ -2752,18 +2752,33 @@ void InvalidateSrtCleanBackingAll() noexcept {
 }
 
 void InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept {
-	if (size == 0u || UINT64_MAX - vaddr < size) {
+	if (size == 0u) {
+		return;
+	}
+	if (UINT64_MAX - vaddr < size) {
 		t_srt_clean_backing_cache.fill({});
 		return;
 	}
+	const uint64_t end        = vaddr + size;
 	const uint64_t first_page = vaddr >> SrtCleanBackingShift;
-	const uint64_t last_page  = (vaddr + size - 1u) >> SrtCleanBackingShift;
+	const uint64_t last_page  = (end - 1u) >> SrtCleanBackingShift;
+	const auto     clear_if_overlapping = [&](SrtCleanBackingSlot& slot) noexcept {
+		if (slot.clean_len == 0u) {
+			return;
+		}
+		const uint64_t slot_hi = slot.clean_lo + slot.clean_len + 3u;
+		if (slot.clean_lo < end && slot_hi > vaddr) {
+			slot.clean_len = 0u;
+		}
+	};
 	if (last_page - first_page + 1u >= SrtCleanBackingSlots) {
-		t_srt_clean_backing_cache.fill({});
+		for (auto& slot: t_srt_clean_backing_cache) {
+			clear_if_overlapping(slot);
+		}
 		return;
 	}
 	for (uint64_t page = first_page; page <= last_page; ++page) {
-		t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)].clean_len = 0u;
+		clear_if_overlapping(t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)]);
 	}
 }
 
@@ -2772,6 +2787,49 @@ void PopulateSrtCleanBackingSlot(uint64_t clean_lo, uint64_t clean_hi,
 	if ((!t_srt_clean_backing_enabled && t_running_walker != nullptr) || clean_hi <= clean_lo ||
 	    clean_hi - clean_lo < 4u) {
 		return;
+	}
+	const uint64_t page = clean_lo >> SrtCleanBackingShift;
+	if (((clean_hi - 1u) >> SrtCleanBackingShift) != page) {
+		return;
+	}
+	auto& slot         = t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)];
+	slot.clean_lo      = clean_lo;
+	slot.clean_len     = (clean_hi - clean_lo) - 3u;
+	slot.backing_delta = backing_lo - clean_lo;
+}
+
+bool TryReadSrtCleanBacking(uint64_t epoch, uint64_t vaddr,
+                            std::span<uint32_t> values) noexcept {
+	if (epoch == 0u || values.empty()) {
+		return false;
+	}
+	if (t_srt_clean_backing_epoch != epoch) {
+		t_srt_clean_backing_cache.fill({});
+		t_srt_clean_backing_epoch = epoch;
+		return false;
+	}
+	const auto& slot =
+	    t_srt_clean_backing_cache[(vaddr >> SrtCleanBackingShift) & (SrtCleanBackingSlots - 1u)];
+	if (slot.clean_len == 0u) {
+		return false;
+	}
+	const uint64_t window_len = slot.clean_len + 3u;
+	const uint64_t bytes      = values.size_bytes();
+	if (vaddr < slot.clean_lo || bytes > window_len || vaddr - slot.clean_lo > window_len - bytes) {
+		return false;
+	}
+	std::memcpy(values.data(), reinterpret_cast<const void*>(vaddr + slot.backing_delta), bytes);
+	return true;
+}
+
+void PopulateSrtCleanBackingSlotForEpoch(uint64_t epoch, uint64_t clean_lo, uint64_t clean_hi,
+                                         uint64_t backing_lo) noexcept {
+	if (epoch == 0u || clean_hi <= clean_lo || clean_hi - clean_lo < 4u) {
+		return;
+	}
+	if (t_srt_clean_backing_epoch != epoch) {
+		t_srt_clean_backing_cache.fill({});
+		t_srt_clean_backing_epoch = epoch;
 	}
 	const uint64_t page = clean_lo >> SrtCleanBackingShift;
 	if (((clean_hi - 1u) >> SrtCleanBackingShift) != page) {

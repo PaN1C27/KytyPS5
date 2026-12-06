@@ -1172,9 +1172,13 @@ private:
 
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
+	bool has_indirect_image_root = false;
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
+		if (image.indirect_root == i) {
+			has_indirect_image_root = true;
+		}
 		const auto  base_index = i < program.info.images.size() ? i : image.indirect_root;
 		if (base_index >= program.info.images.size()) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid root", i));
@@ -1307,97 +1311,108 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return SpecializationFail(message);
 		}
 	}
-	for (uint32_t root_index = 0; root_index < specialization.images.size(); root_index++) {
-		auto& root = specialization.images[root_index];
-		if (root.indirect_root != root_index) {
-			continue;
-		}
-		const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
-		                           ? snapshot.flattened_srt[root.indirect_mapping_offset]
-		                           : 0u;
-		// A heap maps its slot count and slot address; tables map each key.
-		size_t mapping_words = 3u;
-		if (!root.heap)
-			mapping_words = 1u + size_t {key_count} * (root.indirect_search_iterations == 0u ? 1u : 2u);
-		if (key_count == 0u ||
-		    root.indirect_mapping_offset + mapping_words > snapshot.flattened_srt.size()) {
-			return SpecializationFail("indirect image specialization has an invalid key mapping");
-		}
-		uint32_t exemplar       = ImageResource::NoIndirectImage;
-		uint32_t resource_count = 0;
-		for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
-			if (specialization.images[resource].indirect_root != root_index) {
+	if (has_indirect_image_root) {
+		for (uint32_t root_index = 0; root_index < specialization.images.size(); root_index++) {
+			auto& root = specialization.images[root_index];
+			if (root.indirect_root != root_index) {
 				continue;
 			}
-			resource_count++;
-			if (exemplar == ImageResource::NoIndirectImage &&
-			    !NullImageDescriptor(snapshot.images[resource])) {
-				exemplar = resource;
-			}
-		}
-		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
-			return SpecializationFail("indirect image specialization has no typed candidate");
-		}
-		const auto& image_class = specialization.images[exemplar];
-		const auto& base = program.info.images[root_index];
-		const bool storage_swizzle = base.unfiltered_access_only &&
-		    base.resource_class == ImageResourceClass::Storage;
-		const auto is_2d = [](Decoder::ImageDimension dimension) {
-			return dimension == Decoder::ImageDimension::Dim2D ||
-			       dimension == Decoder::ImageDimension::Dim2DArray;
-		};
-		const auto is_1d_or_2d = [](Decoder::ImageDimension dimension) {
-			return dimension == Decoder::ImageDimension::Dim1D ||
-			       dimension == Decoder::ImageDimension::Dim2D;
-		};
-		// The descriptor's type selects the address layout. A 2D or 3D candidate reads the leading
-		// coordinates of an equal or larger dimension, but an array with more than one slice reads
-		// the next as its slice. Derivative, LOD, clamp and mip operands shift with the dimension.
-		const auto leading = [&](Decoder::ImageDimension dimension, const DescriptorValue& value) {
-			const bool sliced =
-			    static_cast<Prospero::ImageType>((value.dwords[3] >> 28u) & 0xfu) ==
-			        Prospero::ImageType::kColor2DArray &&
-			    (value.dwords[4] & 0x1fffu) != ((value.dwords[4] >> 16u) & 0x1fffu);
-			return !sliced &&
-			       (dimension == Decoder::ImageDimension::Dim2D || dimension == base.dimension);
-		};
-		const bool leading_coordinates = (base.dimension == Decoder::ImageDimension::Dim2D ||
-		                                  base.dimension == Decoder::ImageDimension::Dim3D) &&
-		    leading(image_class.dimension, snapshot.images[exemplar]) &&
-		    std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
-			    return memory.kind == ResourceKind::Image && memory.resource == root_index &&
-			           (memory.image_has_mip || (memory.image_sample_flags &
-			               (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
-			                Decoder::ImageSampleFlagLodClamp)) != 0u);
-		    });
-		for (uint32_t candidate = 0; candidate < specialization.images.size(); candidate++) {
-			auto& image = specialization.images[candidate];
-			if (image.indirect_root != root_index) {
-				continue;
-			}
-			if (NullImageDescriptor(snapshot.images[candidate])) {
-				image.numeric_class     = image_class.numeric_class;
-				image.dimension         = image_class.dimension;
-				image.mip_count         = image_class.mip_count;
-				image.conversion_format = image_class.conversion_format;
-				image.shader_swizzle    = image_class.shader_swizzle;
-				image.cube              = image_class.cube;
-			}
-			const bool same_coordinates = image.dimension == image_class.dimension &&
-			                              image.cube == image_class.cube;
-			const bool unfiltered_coordinates = base.unfiltered_access_only &&
-			    base.dimension == Decoder::ImageDimension::Dim2D &&
-			    !image.cube && !image_class.cube && is_1d_or_2d(image.dimension) &&
-			    is_1d_or_2d(image_class.dimension);
-			const bool prefix_coordinates =
-			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
-			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
-			     !unfiltered_coordinates && !prefix_coordinates) ||
-			    image.conversion_format != image_class.conversion_format ||
-			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
+			const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
+			                           ? snapshot.flattened_srt[root.indirect_mapping_offset]
+			                           : 0u;
+			// A heap maps its slot count and slot address; tables map each key.
+			size_t mapping_words = 3u;
+			if (!root.heap)
+				mapping_words =
+				    1u + size_t {key_count} * (root.indirect_search_iterations == 0u ? 1u : 2u);
+			if (key_count == 0u ||
+			    root.indirect_mapping_offset + mapping_words > snapshot.flattened_srt.size()) {
 				return SpecializationFail(
-				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
-				                program.info.images[root_index].first_use_pc));
+				    "indirect image specialization has an invalid key mapping");
+			}
+			uint32_t exemplar       = ImageResource::NoIndirectImage;
+			uint32_t resource_count = 0;
+			for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
+				if (specialization.images[resource].indirect_root != root_index) {
+					continue;
+				}
+				resource_count++;
+				if (exemplar == ImageResource::NoIndirectImage &&
+				    !NullImageDescriptor(snapshot.images[resource])) {
+					exemplar = resource;
+				}
+			}
+			if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
+				return SpecializationFail(
+				    "indirect image specialization has no typed candidate");
+			}
+			const auto& image_class     = specialization.images[exemplar];
+			const auto& base            = program.info.images[root_index];
+			const bool  storage_swizzle = base.unfiltered_access_only &&
+			    base.resource_class == ImageResourceClass::Storage;
+			const auto is_2d = [](Decoder::ImageDimension dimension) {
+				return dimension == Decoder::ImageDimension::Dim2D ||
+				       dimension == Decoder::ImageDimension::Dim2DArray;
+			};
+			const auto is_1d_or_2d = [](Decoder::ImageDimension dimension) {
+				return dimension == Decoder::ImageDimension::Dim1D ||
+				       dimension == Decoder::ImageDimension::Dim2D;
+			};
+			// The descriptor's type selects the address layout. A 2D or 3D candidate reads the
+			// leading coordinates of an equal or larger dimension, but an array with more than one
+			// slice reads the next as its slice. Derivative, LOD, clamp and mip operands shift with
+			// the dimension.
+			const auto leading = [&](Decoder::ImageDimension dimension,
+			                         const DescriptorValue&  value) {
+				const bool sliced =
+				    static_cast<Prospero::ImageType>((value.dwords[3] >> 28u) & 0xfu) ==
+				        Prospero::ImageType::kColor2DArray &&
+				    (value.dwords[4] & 0x1fffu) != ((value.dwords[4] >> 16u) & 0x1fffu);
+				return !sliced &&
+				       (dimension == Decoder::ImageDimension::Dim2D ||
+				        dimension == base.dimension);
+			};
+			const bool leading_coordinates =
+			    (base.dimension == Decoder::ImageDimension::Dim2D ||
+			     base.dimension == Decoder::ImageDimension::Dim3D) &&
+			    leading(image_class.dimension, snapshot.images[exemplar]) &&
+			    std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
+				    return memory.kind == ResourceKind::Image && memory.resource == root_index &&
+				           (memory.image_has_mip ||
+				            (memory.image_sample_flags &
+				             (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
+				              Decoder::ImageSampleFlagLodClamp)) != 0u);
+			    });
+			for (uint32_t candidate = 0; candidate < specialization.images.size(); candidate++) {
+				auto& image = specialization.images[candidate];
+				if (image.indirect_root != root_index) {
+					continue;
+				}
+				if (NullImageDescriptor(snapshot.images[candidate])) {
+					image.numeric_class     = image_class.numeric_class;
+					image.dimension         = image_class.dimension;
+					image.mip_count         = image_class.mip_count;
+					image.conversion_format = image_class.conversion_format;
+					image.shader_swizzle    = image_class.shader_swizzle;
+					image.cube              = image_class.cube;
+				}
+				const bool same_coordinates = image.dimension == image_class.dimension &&
+				                              image.cube == image_class.cube;
+				const bool unfiltered_coordinates = base.unfiltered_access_only &&
+				    base.dimension == Decoder::ImageDimension::Dim2D &&
+				    !image.cube && !image_class.cube && is_1d_or_2d(image.dimension) &&
+				    is_1d_or_2d(image_class.dimension);
+				const bool prefix_coordinates =
+				    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
+				if ((!same_coordinates &&
+				     !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
+				     !unfiltered_coordinates && !prefix_coordinates) ||
+				    image.conversion_format != image_class.conversion_format ||
+				    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
+					return SpecializationFail(fmt::format(
+					    "indirect image table at pc 0x{:08x} has incompatible candidates",
+					    program.info.images[root_index].first_use_pc));
+				}
 			}
 		}
 	}
@@ -1734,6 +1749,36 @@ static bool DerivePlanState(ResourcePlan& plan) {
 	for (const auto group: plan.selector_groups) {
 		if (group == plan.selector_keys.size()) plan.selector_keys.emplace_back();
 		if (group != UINT32_MAX && group >= plan.selector_keys.size()) return false;
+	}
+	plan.direct_buffer_usage.assign(plan.info.buffers.size(), {});
+	for (const auto& m: plan.memory_info) {
+		if (m.planning_only || m.resource >= plan.direct_buffer_usage.size()) continue;
+		auto& usage = plan.direct_buffer_usage[m.resource];
+		if (m.kind == ResourceKind::ScalarBuffer) {
+			usage.has_scalar_use = 1;
+		} else if (m.kind == ResourceKind::Buffer) {
+			usage.has_vector_use = 1;
+			if (m.formatted && !m.typed) {
+				usage.has_untyped_formatted_use = 1;
+			} else {
+				usage.has_raw_or_typed_use = 1;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < plan.info.buffers.size(); ++i) {
+		const auto source = plan.info.buffers[i].source;
+		if (source < plan.descriptor_sources.size() &&
+		    plan.descriptor_sources[source].indirect_descriptor.has_value()) {
+			plan.direct_buffer_usage[i].has_indirect_descriptor = 1;
+		}
+	}
+	plan.has_indirect_workgroup_source = false;
+	for (const auto& source: plan.descriptor_sources) {
+		if (source.indirect_descriptor &&
+		    source.indirect_descriptor->workgroup_axis != UINT32_MAX) {
+			plan.has_indirect_workgroup_source = true;
+			break;
+		}
 	}
 	if (plan.srt_plan_complete && plan.resource_tracking_complete) CompileSrtWalker(plan);
 	return true;
@@ -2097,10 +2142,13 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
 	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
-	    (runtime.indirect_args_address != 0u &&
-	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
+	    (runtime.indirect_args_address != 0u && program.has_indirect_workgroup_source);
 	auto& reads = snapshot.specialization_reads;
-	reads = program.source_reads;
+	if (program.source_reads.empty()) {
+		reads.clear();
+	} else {
+		reads = program.source_reads;
+	}
 	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr,
 	             deferred_control_read)) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
@@ -2359,11 +2407,7 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	const bool has_indirect_workgroups =
-	    runtime.indirect_args_address != 0u &&
-	    std::ranges::any_of(program.descriptor_sources, [](const DescriptorSource& source) {
-		    return source.indirect_descriptor &&
-		           source.indirect_descriptor->workgroup_axis != UINT32_MAX;
-	    });
+	    runtime.indirect_args_address != 0u && program.has_indirect_workgroup_source;
 	if (runtime.validate_speculative != nullptr &&
 	    (!program.control_flow.empty() || has_indirect_workgroups)) {
 		bool deferred_control  = false;
@@ -2736,6 +2780,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
 	       keep_payload_scalar_reads_on_gpu, info, uniform_fill,
 	       // Derived on load.
+	       direct_buffer_usage, has_indirect_workgroup_source,
 	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_cond_deferred, srt_any_deferred,
 	       srt_ret_offset, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);

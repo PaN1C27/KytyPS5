@@ -791,6 +791,14 @@ struct UniformFillPlan {
 // Resource analysis retained by the shader cache. It owns immutable descriptor/SRT,
 // condition and fill values without translated blocks, plus reusable evaluation scratch.
 struct ResourcePlan {
+	struct DirectBufferUsage {
+		uint8_t has_scalar_use            : 1 = 0;
+		uint8_t has_vector_use            : 1 = 0;
+		uint8_t has_untyped_formatted_use : 1 = 0;
+		uint8_t has_raw_or_typed_use      : 1 = 0;
+		uint8_t has_indirect_descriptor   : 1 = 0;
+	};
+
 	struct SelectorKeys {
 		std::vector<uint32_t> values;
 		bool                  resolved      = false;
@@ -824,6 +832,9 @@ struct ResourcePlan {
 	bool                                keep_payload_scalar_reads_on_gpu = false;
 	ShaderInfo                          info;
 	UniformFillPlan                     uniform_fill;
+	// Derived non-serialized metadata populated by DerivePlanState().
+	std::vector<DirectBufferUsage>      direct_buffer_usage;
+	bool                                has_indirect_workgroup_source = false;
 	// x86 walker over the retained SRT, descriptor and condition values.
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data     = 0; // User-data DWORDs the walker reads.

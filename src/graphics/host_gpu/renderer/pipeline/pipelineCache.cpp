@@ -111,11 +111,12 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 }
 
 struct ShaderGuestReadContext {
-	RenderContext* context       = nullptr;
-	bool           hit_gpu_dirty = false;
-	uint64_t       clean_lo      = 0;
-	uint64_t       clean_hi      = 0;
-	uint64_t       backing_lo    = 0;
+	RenderContext* context             = nullptr;
+	uint64_t       clean_backing_epoch = 0;
+	bool           hit_gpu_dirty       = false;
+	uint64_t       clean_lo            = 0;
+	uint64_t       clean_hi            = 0;
+	uint64_t       backing_lo          = 0;
 };
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
@@ -135,12 +136,21 @@ bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t>
 			            bytes);
 			return true;
 		}
+		if (state->clean_backing_epoch != 0u &&
+		    ShaderRecompiler::IR::TryReadSrtCleanBacking(state->clean_backing_epoch, address,
+		                                                 values)) {
+			return true;
+		}
 		uint64_t lo = 0, hi = 0, backing = 0;
 		if (Libs::LibKernel::Memory::TryGetCleanBufferBackingWindow(address, bytes, lo, hi,
 		                                                            backing)) {
 			state->clean_lo   = lo;
 			state->clean_hi   = hi;
 			state->backing_lo = backing;
+			if (state->clean_backing_epoch != 0u) {
+				ShaderRecompiler::IR::PopulateSrtCleanBackingSlotForEpoch(
+				    state->clean_backing_epoch, lo, hi, backing);
+			}
 			std::memcpy(values.data(), reinterpret_cast<const void*>(backing + (address - lo)),
 			            bytes);
 			return true;
@@ -266,27 +276,30 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 
 namespace {
 
-struct DirectBufferUsage {
-	bool has_scalar_use            = false;
-	bool has_vector_use            = false;
-	bool has_untyped_formatted_use = false;
-	bool has_raw_or_typed_use      = false;
-};
-
-DirectBufferUsage ClassifyDirectBufferUsage(
+ShaderRecompiler::IR::ResourcePlan::DirectBufferUsage GetDirectBufferUsage(
     const ShaderRecompiler::IR::ResourcePlan& resource_plan, uint32_t resource) {
-	DirectBufferUsage usage;
+	if (resource < resource_plan.direct_buffer_usage.size()) {
+		return resource_plan.direct_buffer_usage[resource];
+	}
+	ShaderRecompiler::IR::ResourcePlan::DirectBufferUsage usage {};
 	for (const auto& m : resource_plan.memory_info) {
 		if (m.planning_only || m.resource != resource) continue;
 		if (m.kind == ShaderRecompiler::IR::ResourceKind::ScalarBuffer) {
-			usage.has_scalar_use = true;
+			usage.has_scalar_use = 1;
 		} else if (m.kind == ShaderRecompiler::IR::ResourceKind::Buffer) {
-			usage.has_vector_use = true;
+			usage.has_vector_use = 1;
 			if (m.formatted && !m.typed) {
-				usage.has_untyped_formatted_use = true;
+				usage.has_untyped_formatted_use = 1;
 			} else {
-				usage.has_raw_or_typed_use = true;
+				usage.has_raw_or_typed_use = 1;
 			}
+		}
+	}
+	if (resource < resource_plan.info.buffers.size()) {
+		const auto source = resource_plan.info.buffers[resource].source;
+		if (source < resource_plan.descriptor_sources.size() &&
+		    resource_plan.descriptor_sources[source].indirect_descriptor.has_value()) {
+			usage.has_indirect_descriptor = 1;
 		}
 	}
 	return usage;
@@ -301,16 +314,12 @@ ShaderRecompiler::IR::ResourceSpecialization CanonicalizeModuleSpecialization(
 	const size_t base_count =
 	    std::min(resource_plan.info.buffers.size(), canonical.buffers.size());
 	for (uint32_t i = 0; i < base_count; ++i) {
-		const auto& base_info = resource_plan.info.buffers[i];
-		const bool  has_indirect =
-		    base_info.source < resource_plan.descriptor_sources.size() &&
-		    resource_plan.descriptor_sources[base_info.source].indirect_descriptor.has_value();
-		if (has_indirect ||
+		const auto usage = GetDirectBufferUsage(resource_plan, i);
+		if (usage.has_indirect_descriptor ||
 		    canonical.buffers[i].indirect_root !=
 		        ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
 			continue;
 		}
-		const auto usage = ClassifyDirectBufferUsage(resource_plan, i);
 		if (!usage.has_vector_use) {
 			canonical.buffers[i] = {};
 			continue;
@@ -390,45 +399,59 @@ bool IsCompatibleModuleSpecialization(
 			return entry.resource == resource;
 		});
 	};
-	for (uint32_t i = 0, compacted = 0u; i < specialization.images.size(); ++i) {
-		const auto& cand_img = candidate.specialization.images[i];
-		const auto& spec_img = specialization.images[i];
-		if (cand_img.fmask != spec_img.fmask) return false;
-		if (spec_img.fmask) {
-			if (cand_img != spec_img) return false;
-			continue;
-		}
-		const uint32_t comp_idx = compacted++;
-		if (cand_img == spec_img) continue;
-		if (cand_img.indirect_root != i || spec_img.indirect_root != i ||
-		    (cand_img.indirect_search_iterations > 0u) != (spec_img.indirect_search_iterations > 0u) ||
-		    spec_img.indirect_search_iterations > 17u) {
+	if (layout.indirect_image_roots.empty()) {
+		if (candidate.specialization.images != specialization.images) {
 			return false;
 		}
-		auto cand_norm = cand_img;
-		auto spec_norm = spec_img;
-		cand_norm.indirect_mapping_offset = spec_norm.indirect_mapping_offset = 0u;
-		cand_norm.indirect_search_iterations = spec_norm.indirect_search_iterations = 0u;
-		if (cand_norm != spec_norm) return false;
-		const auto root = find_indirect_root(layout.indirect_image_roots, comp_idx);
-		if (root == layout.indirect_image_roots.end() ||
-		    root->binary_search != (spec_img.indirect_search_iterations > 0u)) {
-			return false;
+	} else {
+		for (uint32_t i = 0, compacted = 0u; i < specialization.images.size(); ++i) {
+			const auto& cand_img = candidate.specialization.images[i];
+			const auto& spec_img = specialization.images[i];
+			if (cand_img.fmask != spec_img.fmask) return false;
+			if (spec_img.fmask) {
+				if (cand_img != spec_img) return false;
+				continue;
+			}
+			const uint32_t comp_idx = compacted++;
+			if (cand_img == spec_img) continue;
+			if (cand_img.indirect_root != i || spec_img.indirect_root != i ||
+			    (cand_img.indirect_search_iterations > 0u) !=
+			        (spec_img.indirect_search_iterations > 0u) ||
+			    spec_img.indirect_search_iterations > 17u) {
+				return false;
+			}
+			auto cand_norm = cand_img;
+			auto spec_norm = spec_img;
+			cand_norm.indirect_mapping_offset = spec_norm.indirect_mapping_offset = 0u;
+			cand_norm.indirect_search_iterations = spec_norm.indirect_search_iterations = 0u;
+			if (cand_norm != spec_norm) return false;
+			const auto root = find_indirect_root(layout.indirect_image_roots, comp_idx);
+			if (root == layout.indirect_image_roots.end() ||
+			    root->binary_search != (spec_img.indirect_search_iterations > 0u)) {
+				return false;
+			}
 		}
 	}
-	for (uint32_t s = 0; s < specialization.samplers.size(); ++s) {
-		const auto& cand_smp = candidate.specialization.samplers[s];
-		const auto& spec_smp = specialization.samplers[s];
-		if (cand_smp == spec_smp) continue;
-		if (cand_smp.indirect_root != s || spec_smp.indirect_root != s ||
-		    (cand_smp.indirect_search_iterations > 0u) != (spec_smp.indirect_search_iterations > 0u) ||
-		    spec_smp.indirect_search_iterations > 17u) {
+	if (layout.indirect_sampler_roots.empty()) {
+		if (candidate.specialization.samplers != specialization.samplers) {
 			return false;
 		}
-		const auto root = find_indirect_root(layout.indirect_sampler_roots, s);
-		if (root == layout.indirect_sampler_roots.end() ||
-		    root->binary_search != (spec_smp.indirect_search_iterations > 0u)) {
-			return false;
+	} else {
+		for (uint32_t s = 0; s < specialization.samplers.size(); ++s) {
+			const auto& cand_smp = candidate.specialization.samplers[s];
+			const auto& spec_smp = specialization.samplers[s];
+			if (cand_smp == spec_smp) continue;
+			if (cand_smp.indirect_root != s || spec_smp.indirect_root != s ||
+			    (cand_smp.indirect_search_iterations > 0u) !=
+			        (spec_smp.indirect_search_iterations > 0u) ||
+			    spec_smp.indirect_search_iterations > 17u) {
+				return false;
+			}
+			const auto root = find_indirect_root(layout.indirect_sampler_roots, s);
+			if (root == layout.indirect_sampler_roots.end() ||
+			    root->binary_search != (spec_smp.indirect_search_iterations > 0u)) {
+				return false;
+			}
 		}
 	}
 	const uint32_t base_count = layout.dynamic_indirect_buffers
@@ -443,10 +466,8 @@ bool IsCompatibleModuleSpecialization(
 	}
 	for (uint32_t i = 0; i < base_count; ++i) {
 		const auto& base_info = candidate.info.info.buffers[i];
-		const bool  has_indirect =
-		    base_info.source < resource_plan.descriptor_sources.size() &&
-		    resource_plan.descriptor_sources[base_info.source].indirect_descriptor.has_value();
-		if (!has_indirect) {
+		const auto  usage     = GetDirectBufferUsage(resource_plan, i);
+		if (!usage.has_indirect_descriptor) {
 			const auto& cand_buf = candidate.specialization.buffers[i];
 			const auto& spec_buf = specialization.buffers[i];
 			if (cand_buf == spec_buf) continue;
@@ -454,7 +475,6 @@ bool IsCompatibleModuleSpecialization(
 			    spec_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
 				return false;
 			}
-			const auto usage = ClassifyDirectBufferUsage(resource_plan, i);
 			if (!usage.has_vector_use) {
 				if (usage.has_scalar_use && !base_info.live && cand_buf.scalar_empty &&
 				    !spec_buf.scalar_empty) {
@@ -526,6 +546,11 @@ bool IsCompatibleModuleSpecialization(
 		}
 	}
 	if (!layout.dynamic_indirect_buffers) return true;
+	const uint32_t buffer_capacity =
+	    layout.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::Buffers)];
+	if (specialization.buffers.size() == base_count && layout.indirect_buffer_tables.empty()) {
+		return layout.live_base_buffer_count <= buffer_capacity;
+	}
 	uint32_t live_children = 0u;
 	std::array<uint32_t, ShaderRecompiler::IR::ShaderInfo::MaxBufferRoots> root_children {};
 	for (size_t c = base_count; c < specialization.buffers.size(); ++c) {
@@ -536,8 +561,6 @@ bool IsCompatibleModuleSpecialization(
 			++root_children[r];
 		}
 	}
-	const uint32_t buffer_capacity =
-	    layout.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::Buffers)];
 	if (layout.live_base_buffer_count + live_children > buffer_capacity) {
 		return false;
 	}
@@ -648,8 +671,11 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
-	const auto user_data = std::span(params.user_data).first(params.user_data_count);
-	ShaderGuestReadContext read_context {.context = m_context};
+	const auto     user_data = std::span(params.user_data).first(params.user_data_count);
+	const uint64_t clean_backing_epoch =
+	    m_context != nullptr ? Libs::LibKernel::Memory::GetBackingMappingEpoch() : 0u;
+	ShaderGuestReadContext read_context {.context             = m_context,
+	                                     .clean_backing_epoch = clean_backing_epoch};
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
@@ -659,8 +685,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .image_heap                 = m_image_heap,
 	    .validate_speculative =
 	        m_context != nullptr ? ValidateSpeculativeResources : nullptr,
-	    .clean_backing_epoch =
-	        m_context != nullptr ? Libs::LibKernel::Memory::GetBackingMappingEpoch() : 0u,
+	    .clean_backing_epoch = clean_backing_epoch,
 	};
 	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {

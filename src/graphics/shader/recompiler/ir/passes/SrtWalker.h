@@ -20,8 +20,8 @@ static_assert(offsetof(SrtCleanBackingSlot, clean_lo) == 0);
 static_assert(offsetof(SrtCleanBackingSlot, clean_len) == 8);
 static_assert(offsetof(SrtCleanBackingSlot, backing_delta) == 16);
 
-inline constexpr uint32_t SrtCleanBackingShift = 14u; // 16 KiB guest page
-inline constexpr uint32_t SrtCleanBackingSlots = 64u; // 2 KiB L1d direct-mapped table
+inline constexpr uint32_t SrtCleanBackingShift = 14u;  // 16 KiB guest page
+inline constexpr uint32_t SrtCleanBackingSlots = 256u; // 8 KiB L1d direct-mapped table
 
 struct ResourceSnapshot;
 struct ResourceSpecialization;
@@ -125,6 +125,11 @@ void               InvalidateSrtCleanBackingAll() noexcept;
 void               InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept;
 void               PopulateSrtCleanBackingSlot(uint64_t clean_lo, uint64_t clean_hi,
                                                uint64_t backing_lo) noexcept;
+bool               TryReadSrtCleanBacking(uint64_t epoch, uint64_t vaddr,
+                                          std::span<uint32_t> values) noexcept;
+void               PopulateSrtCleanBackingSlotForEpoch(uint64_t epoch, uint64_t clean_lo,
+                                                       uint64_t clean_hi,
+                                                       uint64_t backing_lo) noexcept;
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

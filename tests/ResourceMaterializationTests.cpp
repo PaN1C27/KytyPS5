@@ -2691,10 +2691,54 @@ void TestSrtCleanBackingCacheHitAndInvalidation() {
   Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x22220002u,
         "invalidating unrelated page should preserve cached clean backing slot");
 
-  // Invalidating the overlapping page must fall back to direct guest_page.
+  // Invalidating an unrelated page that aliases the same direct-mapped slot must keep it active.
+  InvalidateSrtCleanBackingRange(guest_addr + uint64_t{SrtCleanBackingSlots} * 16384u, 64u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x22220002u,
+        "invalidating slot-aliasing unrelated page should preserve cached clean backing slot");
+
+  // Invalidating a large (>= table span) non-overlapping range must keep the slot active.
+  InvalidateSrtCleanBackingRange(guest_addr + 32768u, 16u * 1024u * 1024u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x22220002u,
+        "invalidating large non-overlapping range should preserve cached clean backing slot");
+
+  // Invalidating a large (>= table span) overlapping range must clear the slot.
+  const uint64_t large_start = guest_addr >= 8u * 1024u * 1024u ? guest_addr - 8u * 1024u * 1024u : 0u;
+  InvalidateSrtCleanBackingRange(large_start, 16u * 1024u * 1024u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x11110002u,
+        "invalidating large overlapping range should clear cached clean backing slot");
+
+  // Re-populate and verify narrow overlapping range clears the slot.
+  PopulateSrtCleanBackingSlot(guest_addr + 4u, guest_addr + 24u, backing_addr + 4u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x22220002u,
+        "re-populated clean backing slot should hit before narrow invalidation");
   InvalidateSrtCleanBackingRange(guest_addr + 16u, 4u);
   Check(WalkSrt(plan, runtime, flat, nullptr) && flat[1] == 0x11110002u,
         "invalidating overlapping range should clear cached clean backing slot");
+
+  // Verify TryReadSrtCleanBacking and PopulateSrtCleanBackingSlotForEpoch multi-dword paths.
+  backing_page[1] = 0x22220011u;
+  backing_page[2] = 0x22220012u;
+  PopulateSrtCleanBackingSlotForEpoch(runtime.clean_backing_epoch, guest_addr + 4u,
+                                      guest_addr + 20u, backing_addr + 4u);
+  std::array<uint32_t, 4> probe{};
+  Check(TryReadSrtCleanBacking(runtime.clean_backing_epoch, guest_addr + 4u, probe) &&
+            probe[0] == 0x22220011u && probe[1] == 0x22220012u && probe[3] == 0x22220002u,
+        "TryReadSrtCleanBacking should serve in-window multi-dword read");
+  Check(!TryReadSrtCleanBacking(runtime.clean_backing_epoch, guest_addr, probe) &&
+            !TryReadSrtCleanBacking(runtime.clean_backing_epoch, guest_addr + 8u, probe),
+        "TryReadSrtCleanBacking should reject reads extending outside clean window");
+  InvalidateSrtCleanBackingRange(guest_addr + 16u, 4u);
+  Check(!TryReadSrtCleanBacking(runtime.clean_backing_epoch, guest_addr + 4u, probe),
+        "TryReadSrtCleanBacking should miss after overlapping invalidation");
+  PopulateSrtCleanBackingSlotForEpoch(runtime.clean_backing_epoch, guest_addr, guest_addr + 64u,
+                                      backing_addr);
+  Check(TryReadSrtCleanBacking(runtime.clean_backing_epoch, guest_addr, probe) &&
+            probe[0] == 0x22220001u,
+        "TryReadSrtCleanBacking should hit after re-populating slot");
+  Check(!TryReadSrtCleanBacking(runtime.clean_backing_epoch + 1u, guest_addr, probe),
+        "TryReadSrtCleanBacking should invalidate on epoch bump");
+  // Sync back to runtime.clean_backing_epoch for the walker epoch test below.
+  WalkSrt(plan, runtime, flat, nullptr);
 
   // Re-populate and verify epoch bump clears the entire cache.
   PopulateSrtCleanBackingSlot(guest_addr, guest_addr + 64u, backing_addr);
@@ -2706,6 +2750,86 @@ void TestSrtCleanBackingCacheHitAndInvalidation() {
             flat[1] == 0x11110002u && flat[2] == 0x11110003u,
         "bumping clean_backing_epoch should invalidate cached clean backing slots");
   InvalidateSrtCleanBackingAll();
+}
+
+void TestDerivedPlanDirectBufferUsageAndWorkgroupFlag() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+
+  auto build_plan = [](bool with_workgroup_indirect) {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 4;
+
+    // 5 base buffers:
+    // 0: scalar-only
+    // 1: raw vector-only
+    // 2: untyped formatted vector-only
+    // 3: mixed scalar + untyped formatted + raw vector
+    // 4: indirect descriptor buffer
+    for (uint32_t i = 0; i < 5u; ++i) {
+      DescriptorSource src{};
+      src.dword_count = 4u;
+      for (uint32_t d = 0; d < 4u; ++d) src.dwords[d] = Value(0u);
+      if (i == 4u) {
+        DescriptorSource::IndirectDescriptor ind{};
+        ind.workgroup_axis = with_workgroup_indirect ? 0u : UINT32_MAX;
+        src.indirect_descriptor = ind;
+      }
+      program.descriptor_sources.push_back(src);
+      program.info.buffers.push_back({.source = i});
+    }
+    program.memory_info.push_back({.kind = ResourceKind::ScalarBuffer, .resource = 0u});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::Buffer, .resource = 1u, .typed = false, .formatted = false});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::Buffer, .resource = 2u, .typed = false, .formatted = true});
+    program.memory_info.push_back({.kind = ResourceKind::ScalarBuffer, .resource = 3u});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::Buffer, .resource = 3u, .typed = false, .formatted = true});
+    program.memory_info.push_back(
+        {.kind = ResourceKind::Buffer, .resource = 3u, .typed = true, .formatted = true});
+    // Planning-only entry must be ignored.
+    program.memory_info.push_back(
+        {.kind = ResourceKind::Buffer, .resource = 0u, .formatted = true, .planning_only = true});
+
+    return ExtractResourcePlan(program);
+  };
+
+  const auto verify = [](const ResourcePlan &plan, bool expect_wg) {
+    Check(plan.direct_buffer_usage.size() == 5u, "direct_buffer_usage size mismatch");
+    const auto &u0 = plan.direct_buffer_usage[0];
+    Check(u0.has_scalar_use && !u0.has_vector_use && !u0.has_untyped_formatted_use &&
+              !u0.has_raw_or_typed_use && !u0.has_indirect_descriptor,
+          "buffer 0 usage mismatch");
+    const auto &u1 = plan.direct_buffer_usage[1];
+    Check(!u1.has_scalar_use && u1.has_vector_use && !u1.has_untyped_formatted_use &&
+              u1.has_raw_or_typed_use && !u1.has_indirect_descriptor,
+          "buffer 1 usage mismatch");
+    const auto &u2 = plan.direct_buffer_usage[2];
+    Check(!u2.has_scalar_use && u2.has_vector_use && u2.has_untyped_formatted_use &&
+              !u2.has_raw_or_typed_use && !u2.has_indirect_descriptor,
+          "buffer 2 usage mismatch");
+    const auto &u3 = plan.direct_buffer_usage[3];
+    Check(u3.has_scalar_use && u3.has_vector_use && u3.has_untyped_formatted_use &&
+              u3.has_raw_or_typed_use && !u3.has_indirect_descriptor,
+          "buffer 3 usage mismatch");
+    const auto &u4 = plan.direct_buffer_usage[4];
+    Check(u4.has_indirect_descriptor && !u4.has_vector_use && !u4.has_scalar_use,
+          "buffer 4 indirect flag mismatch");
+    Check(plan.has_indirect_workgroup_source == expect_wg,
+          "has_indirect_workgroup_source mismatch");
+  };
+
+  for (const bool wg : {false, true}) {
+    auto extracted = build_plan(wg);
+    verify(extracted, wg);
+    const auto saved = SaveResourcePlan(extracted);
+    ResourcePlan loaded;
+    Check(LoadResourcePlan(saved, loaded), "LoadResourcePlan round-trip failed");
+    verify(loaded, wg);
+  }
 }
 
 void TestIndirectBoundedTableLargeHashIntern() {
@@ -3359,6 +3483,7 @@ int main() {
   TestStrictOpChecksNonReadOperandBeforeMemoryRead();
   TestIndirectWorkgroupCountSpeculativeRejectsWriteOverlap();
   TestSrtCleanBackingCacheHitAndInvalidation();
+  TestDerivedPlanDirectBufferUsageAndWorkgroupFlag();
   TestIndirectBoundedTableLargeHashIntern();
   TestRangeSetFindGapContaining();
   TestSpeculativeValidatorDeferredControlScope();
