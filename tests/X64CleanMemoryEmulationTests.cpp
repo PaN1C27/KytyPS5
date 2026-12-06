@@ -27,8 +27,10 @@ void Require(bool cond, const char* what) {
 struct MockMemory {
 	static constexpr uint64_t Base = 0x0000500000010000ull;
 	alignas(64) std::array<uint8_t, 256> bytes {};
-	bool     allow_read = true;
-	uint32_t read_count = 0;
+	bool     allow_read  = true;
+	uint32_t read_count  = 0;
+	bool     allow_write = true;
+	uint32_t write_count = 0;
 
 	static bool ReadCb(void* ud, uint64_t addr, void* out, size_t size) {
 		auto* self = static_cast<MockMemory*>(ud);
@@ -37,6 +39,16 @@ struct MockMemory {
 		}
 		std::memcpy(out, self->bytes.data() + (addr - Base), size);
 		++self->read_count;
+		return true;
+	}
+
+	static bool WriteCb(void* ud, uint64_t addr, const void* in, size_t size) {
+		auto* self = static_cast<MockMemory*>(ud);
+		if (!self->allow_write || addr < Base || addr - Base + size > self->bytes.size()) {
+			return false;
+		}
+		std::memcpy(self->bytes.data() + (addr - Base), in, size);
+		++self->write_count;
 		return true;
 	}
 };
@@ -536,6 +548,437 @@ void TestRejections() {
 	}
 }
 
+void TestGprStores() {
+	using namespace Loader::X64InstructionEmulator;
+	Xbyak::CodeGenerator cg(4096);
+	MockMemory           mem;
+
+	// 1. MOV [rax+16], r9 (64-bit)
+	{
+		mem.bytes.fill(0xaa);
+		const size_t len = Assemble(cg, [](auto& c) { c.mov(c.qword[c.rax + 16], c.r9); });
+		TestContext  tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.Gpr(9) = 0x1122334455667788ull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV [mem], r64");
+		uint64_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0x1122334455667788ull &&
+		            tc.Rip() == reinterpret_cast<uint64_t>(cg.getCode()) + len &&
+		            mem.bytes[15] == 0xaa && mem.bytes[24] == 0xaa,
+		        "MOV [mem], r64 value/bounds");
+	}
+	// 2. MOV dword [rax+16], ebx with interior fault offset
+	{
+		mem.bytes.fill(0xaa);
+		const size_t len = Assemble(cg, [](auto& c) { c.mov(c.dword[c.rax + 16], c.ebx); });
+		TestContext  tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.Gpr(3) = 0xdeadbeefcafebabeull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 18,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV [mem], r32 interior fault");
+		uint32_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0xcafebabeu && tc.Rip() == reinterpret_cast<uint64_t>(cg.getCode()) + len &&
+		            mem.bytes[20] == 0xaa,
+		        "MOV [mem], r32 value");
+	}
+	// 3. MOV word [rax+16], dx
+	{
+		mem.bytes.fill(0xaa);
+		const size_t len = Assemble(cg, [](auto& c) { c.mov(c.word[c.rax + 16], c.dx); });
+		TestContext  tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.Gpr(2) = 0x123456789abc4321ull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV [mem], r16");
+		uint16_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0x4321u && tc.Rip() == reinterpret_cast<uint64_t>(cg.getCode()) + len &&
+		            mem.bytes[18] == 0xaa,
+		        "MOV [mem], r16 value");
+	}
+	// 4. MOV byte [rcx+16], ah & MOV byte [rax+16], r12b
+	{
+		mem.bytes.fill(0xaa);
+		Assemble(cg, [](auto& c) { c.mov(c.byte[c.rcx + 16], c.ah); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(1) = MockMemory::Base;
+		tc.Gpr(0) = 0x1122334455667788ull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV [mem], ah");
+		Require(mem.bytes[16] == 0x77u && mem.bytes[17] == 0xaa, "MOV [mem], ah value");
+	}
+	{
+		mem.bytes.fill(0xaa);
+		Assemble(cg, [](auto& c) { c.mov(c.byte[c.rax + 16], c.r12b); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0)  = MockMemory::Base;
+		tc.Gpr(12) = 0xfeedface0000005bu;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV [mem], r12b");
+		Require(mem.bytes[16] == 0x5bu && mem.bytes[17] == 0xaa, "MOV [mem], r12b value");
+	}
+	// 5. MOVNTI 32-bit and 64-bit
+	{
+		mem.bytes.fill(0xaa);
+		Assemble(cg, [](auto& c) { c.movnti(c.dword[c.rax + 16], c.ecx); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.Gpr(1) = 0x0102030405060708ull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOVNTI dword");
+		uint32_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0x05060708u, "MOVNTI dword value");
+	}
+	{
+		mem.bytes.fill(0xaa);
+		Assemble(cg, [](auto& c) { c.movnti(c.qword[c.rax + 24], c.r8); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.Gpr(8) = 0x89abcdef01234567ull;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 24,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOVNTI qword");
+		uint64_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 24, sizeof(got));
+		Require(got == 0x89abcdef01234567ull, "MOVNTI qword value");
+	}
+	// 6. Immediate stores: byte, word, dword, qword(-1 sign-ext), qword(0x7fffffff)
+	{
+		mem.bytes.fill(0x00);
+		Assemble(cg, [](auto& c) { c.mov(c.byte[c.rax + 16], 0xab); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV byte [mem], imm8");
+		Require(mem.bytes[16] == 0xab, "MOV byte imm8 value");
+	}
+	{
+		mem.bytes.fill(0x00);
+		Assemble(cg, [](auto& c) { c.mov(c.word[c.rax + 16], 0xcdef); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV word [mem], imm16");
+		uint16_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0xcdefu, "MOV word imm16 value");
+	}
+	{
+		mem.bytes.fill(0x00);
+		Assemble(cg, [](auto& c) { c.mov(c.dword[c.rax + 16], 0x12345678); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV dword [mem], imm32");
+		uint32_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0x12345678u, "MOV dword imm32 value");
+	}
+	{
+		mem.bytes.fill(0x00);
+		Assemble(cg, [](auto& c) { c.mov(c.qword[c.rax + 16], -1); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV qword [mem], -1");
+		uint64_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == UINT64_MAX, "MOV qword [mem], -1 sign-extended");
+	}
+	{
+		mem.bytes.fill(0xff);
+		Assemble(cg, [](auto& c) { c.mov(c.qword[c.rax + 16], 0x7fffffff); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "MOV qword [mem], 0x7fffffff");
+		uint64_t got = 0;
+		std::memcpy(&got, mem.bytes.data() + 16, sizeof(got));
+		Require(got == 0x000000007fffffffull, "MOV qword [mem], positive imm32");
+	}
+}
+
+void TestSseAndAvxStores() {
+	using namespace Loader::X64InstructionEmulator;
+	Xbyak::CodeGenerator cg(4096);
+	MockMemory           mem;
+
+	const std::array<uint8_t, 16> lo_pat {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+	                                      0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+	const std::array<uint8_t, 16> hi_pat {0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8,
+	                                      0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0};
+
+	// 1. 4-byte scalar stores: MOVSS / VMOVSS / MOVD / VMOVD
+	for (int variant = 0; variant < 4; ++variant) {
+		mem.bytes.fill(0x55);
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movss(c.dword[c.rax + 4], c.xmm1);
+			else if (variant == 1) c.vmovss(c.dword[c.rax + 4], c.xmm1);
+			else if (variant == 2) c.movd(c.dword[c.rax + 4], c.xmm1);
+			else c.vmovd(c.dword[c.rax + 4], c.xmm1);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(1, lo_pat.data());
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 4,
+		                                   MockMemory::WriteCb, &mem),
+		        "4B XMM store");
+		Require(std::memcmp(mem.bytes.data() + 4, lo_pat.data(), 4u) == 0 && mem.bytes[8] == 0x55,
+		        "4B XMM store data");
+	}
+
+	// 2. 8-byte low stores: MOVSD / VMOVSD / MOVQ / VMOVQ / MOVLPS / VMOVLPD
+	for (int variant = 0; variant < 6; ++variant) {
+		mem.bytes.fill(0x55);
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movsd(c.qword[c.rax + 8], c.xmm2);
+			else if (variant == 1) c.vmovsd(c.qword[c.rax + 8], c.xmm2);
+			else if (variant == 2) c.movq(c.qword[c.rax + 8], c.xmm2);
+			else if (variant == 3) c.vmovq(c.qword[c.rax + 8], c.xmm2);
+			else if (variant == 4) c.movlps(c.qword[c.rax + 8], c.xmm2);
+			else c.vmovlpd(c.qword[c.rax + 8], c.xmm2);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(2, lo_pat.data());
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 8,
+		                                   MockMemory::WriteCb, &mem),
+		        "8B XMM low store");
+		Require(std::memcmp(mem.bytes.data() + 8, lo_pat.data(), 8u) == 0 && mem.bytes[16] == 0x55,
+		        "8B XMM low store data");
+	}
+
+	// 3. 8-byte high stores: MOVHPS / VMOVHPD
+	for (int variant = 0; variant < 2; ++variant) {
+		mem.bytes.fill(0x55);
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movhps(c.qword[c.rax + 8], c.xmm3);
+			else c.vmovhpd(c.qword[c.rax + 8], c.xmm3);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(3, lo_pat.data());
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 8,
+		                                   MockMemory::WriteCb, &mem),
+		        "8B XMM high store");
+		Require(std::memcmp(mem.bytes.data() + 8, lo_pat.data() + 8, 8u) == 0 &&
+		            mem.bytes[16] == 0x55,
+		        "8B XMM high store data");
+	}
+
+	// 4. Unaligned 16-byte stores: MOVUPS / MOVDQU / VEX VMOVDQU
+	for (int variant = 0; variant < 3; ++variant) {
+		mem.bytes.fill(0x55);
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movups(c.ptr[c.rax + 3], c.xmm4);
+			else if (variant == 1) c.movdqu(c.ptr[c.rax + 3], c.xmm4);
+			else c.vmovdqu(c.ptr[c.rax + 3], c.xmm4);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(4, lo_pat.data());
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 7,
+		                                   MockMemory::WriteCb, &mem),
+		        "16B unaligned XMM store");
+		Require(std::memcmp(mem.bytes.data() + 3, lo_pat.data(), 16u) == 0 && mem.bytes[19] == 0x55,
+		        "16B unaligned XMM store data");
+	}
+
+	// 5. Aligned 16-byte stores: MOVAPS & MOVNTDQ reject misaligned, accept aligned
+	for (int variant = 0; variant < 2; ++variant) {
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movaps(c.ptr[c.rax + 4], c.xmm5);
+			else c.movntdq(c.ptr[c.rax + 4], c.xmm5);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(5, lo_pat.data());
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 4,
+		                                    MockMemory::WriteCb, &mem),
+		        "16B aligned store rejects misaligned");
+
+		mem.bytes.fill(0x55);
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.movaps(c.ptr[c.rax + 16], c.xmm5);
+			else c.movntdq(c.ptr[c.rax + 16], c.xmm5);
+		});
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "16B aligned store accepts aligned");
+		Require(std::memcmp(mem.bytes.data() + 16, lo_pat.data(), 16u) == 0,
+		        "16B aligned store data");
+	}
+
+	// 6. VEX 256-bit stores: VMOVDQU & VMOVAPS (aligned + misaligned)
+	{
+		TestContext tc;
+		if (tc.has_avx_xstate) {
+			mem.bytes.fill(0x55);
+			Assemble(cg, [](auto& c) { c.vmovdqu(c.ptr[c.rax + 35], c.ymm5); });
+			tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+			tc.Gpr(0) = MockMemory::Base;
+			tc.SetXmm(5, lo_pat.data());
+			tc.SetUpperYmm(5, hi_pat.data());
+			Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 50,
+			                                   MockMemory::WriteCb, &mem),
+			        "VEX 256B VMOVDQU store");
+			Require(std::memcmp(mem.bytes.data() + 35, lo_pat.data(), 16u) == 0 &&
+			            std::memcmp(mem.bytes.data() + 51, hi_pat.data(), 16u) == 0,
+			        "VEX 256B VMOVDQU store data");
+
+			Assemble(cg, [](auto& c) { c.vmovaps(c.ptr[c.rax + 16], c.ymm5); });
+			tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+			Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+			                                    MockMemory::WriteCb, &mem),
+			        "VEX 256B VMOVAPS rejects 16B-only alignment");
+
+			mem.bytes.fill(0x55);
+			Assemble(cg, [](auto& c) { c.vmovaps(c.ptr[c.rax + 32], c.ymm5); });
+			tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+			Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 32,
+			                                   MockMemory::WriteCb, &mem),
+			        "VEX 256B VMOVAPS accepts 32B alignment");
+			Require(std::memcmp(mem.bytes.data() + 32, lo_pat.data(), 16u) == 0 &&
+			            std::memcmp(mem.bytes.data() + 48, hi_pat.data(), 16u) == 0,
+			        "VEX 256B VMOVAPS data");
+		}
+	}
+
+	// 7. 3-operand lane-extract stores: PEXTRD / VPEXTRD
+	for (int variant = 0; variant < 2; ++variant) {
+		mem.bytes.fill(0x55);
+		const int lane = (variant == 0) ? 2 : 3;
+		Assemble(cg, [&](auto& c) {
+			if (variant == 0) c.pextrd(c.dword[c.rax + 16], c.xmm6, 2);
+			else c.vpextrd(c.dword[c.rax + 16], c.xmm6, 3);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		tc.SetXmm(6, lo_pat.data());
+		Require(TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                   MockMemory::WriteCb, &mem),
+		        "PEXTRD/VPEXTRD store");
+		Require(std::memcmp(mem.bytes.data() + 16, lo_pat.data() + lane * 4, 4u) == 0,
+		        "PEXTRD/VPEXTRD store lane data");
+	}
+}
+
+void TestWriteRejections() {
+	using namespace Loader::X64InstructionEmulator;
+	Xbyak::CodeGenerator cg(4096);
+	MockMemory           mem;
+
+	// 1. LOCK XADD rejected
+	{
+		Assemble(cg, [](auto& c) {
+			c.lock();
+			c.xadd(c.dword[c.rax + 16], c.ecx);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                    MockMemory::WriteCb, &mem),
+		        "write LOCK XADD rejected");
+		Require(tc.Rip() == reinterpret_cast<uint64_t>(cg.getCode()),
+		        "write LOCK XADD preserves RIP");
+	}
+	// 2. REP STOSB rejected
+	{
+		Assemble(cg, [](auto& c) {
+			c.rep();
+			c.stosb();
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(7) = MockMemory::Base + 16;
+		tc.Gpr(1) = 8;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                    MockMemory::WriteCb, &mem),
+		        "write REP STOSB rejected");
+	}
+	// 3. FS segment override rejected
+	{
+		Assemble(cg, [](auto& c) {
+			c.putSeg(c.fs);
+			c.mov(c.dword[c.rax + 16], c.ecx);
+		});
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                    MockMemory::WriteCb, &mem),
+		        "write FS segment rejected");
+	}
+	// 4. RMW ADD [mem], ecx rejected
+	{
+		Assemble(cg, [](auto& c) { c.add(c.dword[c.rax + 16], c.ecx); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                    MockMemory::WriteCb, &mem),
+		        "write RMW ADD rejected");
+	}
+	// 5. fault_vaddr outside operand span rejected
+	{
+		Assemble(cg, [](auto& c) { c.mov(c.dword[c.rax + 16], c.ecx); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0) = MockMemory::Base;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 20,
+		                                    MockMemory::WriteCb, &mem),
+		        "write fault_vaddr outside span rejected");
+	}
+	// 6. Callback returning false leaves RIP unchanged
+	{
+		Assemble(cg, [](auto& c) { c.mov(c.dword[c.rax + 16], c.ecx); });
+		TestContext tc;
+		tc.SetRip(reinterpret_cast<uint64_t>(cg.getCode()));
+		tc.Gpr(0)       = MockMemory::Base;
+		mem.allow_write = false;
+		Require(!TryEmulateCleanMemoryWrite(tc.Native(), MockMemory::Base + 16,
+		                                    MockMemory::WriteCb, &mem),
+		        "write callback false rejected");
+		Require(tc.Rip() == reinterpret_cast<uint64_t>(cg.getCode()),
+		        "write callback false leaves RIP untouched");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -543,6 +986,9 @@ int main() {
 	TestCmpAndTestFlags();
 	TestSseAndAvx();
 	TestRejections();
+	TestGprStores();
+	TestSseAndAvxStores();
+	TestWriteRejections();
 	std::printf("X64CleanMemoryEmulationTests: all checks passed\n");
 	return 0;
 }

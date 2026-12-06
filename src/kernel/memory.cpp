@@ -802,6 +802,10 @@ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
+bool TryWriteBacked(uint64_t vaddr, const void* data, uint64_t size) {
+	return g_guest_address_space->TryWriteBacked(vaddr, data, size);
+}
+
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
@@ -915,6 +919,20 @@ bool TryReadCleanGpuBufferMemory(uint64_t vaddr, void* data, uint64_t size) noex
 	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
 	       !Graphics::GuestGpu::IsGpuThread() &&
 	       g_gpu_resources->TryReadCleanBufferMemory(vaddr, data, size);
+}
+
+bool IsCleanSubpageWriteCandidate(uint64_t fault_vaddr) noexcept {
+	return g_gpu_resources != nullptr && IsGpuAddressRange(fault_vaddr, 1u) &&
+	       !Graphics::GuestGpu::IsGpuThread() &&
+	       !Graphics::CommandScheduler::InDeferredOperation() &&
+	       g_gpu_resources->GetBufferCache().IsRegionGpuModified(fault_vaddr, 1u);
+}
+
+bool TryWriteCleanGpuBufferMemory(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
+	       !Graphics::GuestGpu::IsGpuThread() &&
+	       !Graphics::CommandScheduler::InDeferredOperation() &&
+	       g_gpu_resources->TryWriteCleanBufferMemory(vaddr, data, size);
 }
 
 struct PrtAperture {

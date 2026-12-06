@@ -566,6 +566,19 @@ public:
 		return true;
 	}
 
+	// Writes backed guest bytes only when the entire span is direct-backed (no private mappings or holes).
+	bool TryWriteBacked(uint64_t vaddr, const void* data, uint64_t size) {
+		if (data == nullptr || !Owns(vaddr, size)) {
+			return false;
+		}
+		std::shared_lock state(g_memory_state_mutex);
+		if (OverlapsPrivateUnlocked(vaddr, size) || !m_backing->IsBacked(vaddr, size)) {
+			return false;
+		}
+		m_backing->WriteBacking(vaddr, data, size);
+		return true;
+	}
+
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadBacking(vaddr, data, size);
 	}

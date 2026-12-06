@@ -110,6 +110,8 @@ public:
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	[[nodiscard]] bool TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_t size) noexcept;
+	[[nodiscard]] bool TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
+	                                             uint64_t size) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool CanBindSpeculativeSnapshot(

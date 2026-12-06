@@ -569,6 +569,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	FlushPendingSubpageWrites();
 	if (is_written) {
 		{
 			std::unique_lock lock(m_gpu_modified_mutex);
@@ -588,6 +589,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
+			FlushPendingSubpageWrites();
 			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
 			return {&buffer, buffer.Offset(vaddr)};
 		}
@@ -642,6 +644,7 @@ void BufferCache::WriteData(uint64_t vaddr, const void* source, uint64_t size) {
 
 void BufferCache::WriteRegisteredBuffers(uint64_t vaddr, const void* source, uint64_t size) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || source == nullptr);
+	FlushPendingSubpageWrites();
 	const auto* bytes = static_cast<const uint8_t*>(source);
 	const auto  end   = vaddr + size;
 	auto        it    = m_buffers.upper_bound(vaddr);
@@ -777,6 +780,66 @@ bool BufferCache::TryReadCleanSubpage(uint64_t vaddr, void* data, uint64_t size)
 	return LibKernel::Memory::TryReadBacking(vaddr, data, size);
 }
 
+bool BufferCache::WriteCleanSubpageOnGpuThread(uint64_t vaddr, const void* data, uint64_t size) {
+	if (HasGpuDirtyBytes(vaddr, size)) {
+		return false;
+	}
+	if (!LibKernel::Memory::TryWriteBacked(vaddr, data, size)) {
+		return false;
+	}
+	m_pending_subpage_writes.Add(vaddr, size);
+	m_has_pending_subpage_writes = true;
+	return true;
+}
+
+void BufferCache::DiscardPendingSubpageWrites(uint64_t vaddr, uint64_t size) {
+	if (!m_has_pending_subpage_writes) {
+		return;
+	}
+	m_pending_subpage_writes.Subtract(vaddr, size);
+	m_has_pending_subpage_writes = !m_pending_subpage_writes.Empty();
+}
+
+void BufferCache::UploadSubpageWrites(const RangeSet& pending) {
+	if (pending.Empty()) {
+		return;
+	}
+	std::vector<vk::BufferCopy> copies;
+	std::vector<BufferUpload>   uploads;
+	uint64_t                    total_size = 0;
+	pending.ForEach([&](uint64_t start, uint64_t finish) {
+		ForgetColorMetadataChecks(start, finish - start);
+		auto it = m_buffers.upper_bound(start);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		for (; it != m_buffers.end() && it->first < finish; ++it) {
+			auto&      buffer = m_slot_buffers[it->second];
+			const auto first  = std::max(buffer.CpuAddress(), start);
+			const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
+			if (first < last) {
+				TouchBuffer(buffer);
+				if (uploads.empty() || uploads.back().buffer != &buffer) {
+					uploads.push_back({&buffer, 0});
+				}
+				copies.emplace_back(total_size, buffer.Offset(first), last - first);
+				uploads.back().end = copies.size();
+				total_size += last - first;
+			}
+		}
+	});
+	UploadCopies(uploads, copies, total_size);
+}
+
+void BufferCache::FlushPendingSubpageWrites() {
+	if (!m_has_pending_subpage_writes) {
+		return;
+	}
+	m_has_pending_subpage_writes = false;
+	const auto pending           = std::exchange(m_pending_subpage_writes, {});
+	UploadSubpageWrites(pending);
+}
+
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
@@ -852,40 +915,40 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		m_bda_sync_pending.store(false, std::memory_order_relaxed);
 		return std::exchange(m_bda_sync, {});
 	}();
-	if (queued.Empty()) {
-		return;
-	}
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
-	uint64_t                    total_size = 0;
-	queued.ForEach([&](uint64_t begin, uint64_t end) {
-		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
-			auto it = m_buffers.upper_bound(start);
-			if (it != m_buffers.begin()) {
-				--it;
-			}
-			for (; it != m_buffers.end() && it->first < finish; ++it) {
-				auto&      buffer = m_slot_buffers[it->second];
-				const auto first  = std::max(buffer.CpuAddress(), start);
-				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
-				if (first < last) {
-					// Reads follow every range's protection; a write in between re-queues its page.
-					m_memory_tracker.ForEachUploadRange(
-					    first, last - first, false,
-					    [&](uint64_t address, uint64_t bytes) noexcept {
-						    if (uploads.empty() || uploads.back().buffer != &buffer) {
-							    uploads.push_back({&buffer, 0});
-						    }
-						    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-						    uploads.back().end = copies.size();
-						    total_size += bytes;
-					    },
-					    []() noexcept {});
+	if (!queued.Empty()) {
+		std::vector<vk::BufferCopy> copies;
+		std::vector<BufferUpload>   uploads;
+		uint64_t                    total_size = 0;
+		queued.ForEach([&](uint64_t begin, uint64_t end) {
+			mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+				auto it = m_buffers.upper_bound(start);
+				if (it != m_buffers.begin()) {
+					--it;
 				}
-			}
+				for (; it != m_buffers.end() && it->first < finish; ++it) {
+					auto&      buffer = m_slot_buffers[it->second];
+					const auto first  = std::max(buffer.CpuAddress(), start);
+					const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
+					if (first < last) {
+						// Reads follow every range's protection; a write in between re-queues its page.
+						m_memory_tracker.ForEachUploadRange(
+						    first, last - first, false,
+						    [&](uint64_t address, uint64_t bytes) noexcept {
+							    if (uploads.empty() || uploads.back().buffer != &buffer) {
+								    uploads.push_back({&buffer, 0});
+							    }
+							    copies.emplace_back(total_size, buffer.Offset(address), bytes);
+							    uploads.back().end = copies.size();
+							    total_size += bytes;
+						    },
+						    []() noexcept {});
+					}
+				}
+			});
 		});
-	});
-	UploadCopies(uploads, copies, total_size);
+		UploadCopies(uploads, copies, total_size);
+	}
+	FlushPendingSubpageWrites();
 }
 
 } // namespace Libs::Graphics

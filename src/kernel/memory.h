@@ -136,6 +136,7 @@ int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+bool                   TryWriteBacked(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] bool     HasGpuDirtyBufferBytes(uint64_t vaddr, uint64_t size) noexcept;
@@ -156,6 +157,9 @@ void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void               InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool TryReadCleanGpuBufferMemory(uint64_t vaddr, void* data, uint64_t size) noexcept;
+[[nodiscard]] bool IsCleanSubpageWriteCandidate(uint64_t fault_vaddr) noexcept;
+[[nodiscard]] bool TryWriteCleanGpuBufferMemory(uint64_t vaddr, const void* data,
+                                                uint64_t size) noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
                                                const char* name);

@@ -99,10 +99,14 @@ public:
 	[[nodiscard]] bool FindCleanRange(uint64_t vaddr, uint64_t size, uint64_t bound_lo,
 	                                  uint64_t bound_hi, uint64_t& out_lo,
 	                                  uint64_t& out_hi) const;
-	// Thread-safe clean sub-page read on GPU-tracked buffer pages without stalling the GPU.
+	// Thread-safe clean sub-page read; GPU-thread-serialized clean sub-page write.
 	[[nodiscard]] bool TryReadCleanSubpage(uint64_t vaddr, void* data, uint64_t size) const;
+	[[nodiscard]] bool WriteCleanSubpageOnGpuThread(uint64_t vaddr, const void* data,
+	                                                uint64_t size);
+	void               FlushPendingSubpageWrites();
+	void               DiscardPendingSubpageWrites(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasPendingBdaSync() const noexcept {
-		return m_bda_sync_pending.load(std::memory_order_acquire);
+		return m_bda_sync_pending.load(std::memory_order_acquire) || m_has_pending_subpage_writes;
 	}
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
@@ -164,6 +168,7 @@ private:
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
+	void UploadSubpageWrites(const RangeSet& pending);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
@@ -182,6 +187,9 @@ private:
 	mutable std::shared_mutex                         m_gpu_modified_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	RangeSet                                          m_gpu_downloading_ranges;
+	// GPU-thread-only clean sub-page guest writes pending batched upload to registered buffers.
+	RangeSet                                          m_pending_subpage_writes;
+	bool                                              m_has_pending_subpage_writes = false;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

@@ -106,6 +106,43 @@ bool RenderContext::TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_
 	return m_buffer_cache.TryReadCleanSubpage(vaddr, data, size);
 }
 
+bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
+                                              uint64_t size) noexcept {
+	if (data == nullptr || size == 0 || size > 32 || !(GuestRange {vaddr, size}.Valid())) {
+		return false;
+	}
+	if (((vaddr ^ (vaddr + size - 1u)) & ~(TRACKER_PAGE_SIZE - 1u)) != 0u) {
+		return false;
+	}
+	if (!HasGpu() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	    m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ||
+	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    m_texture_cache.IsRegionRegistered(vaddr, size)) {
+		return false;
+	}
+	// Serialize the clean sub-page write with GuestGpu's command queue so it cannot overtake
+	// earlier submitted command buffers, without waiting on host GPU hardware or downloading
+	// GPU-dirty bytes on the same page.
+	bool ok = false;
+	GetGpu().SendCommandSync([this, vaddr, data, size, &ok] {
+		if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+		    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+		    m_texture_cache.IsRegionRegistered(vaddr, size)) {
+			return;
+		}
+		if (!m_buffer_cache.WriteCleanSubpageOnGpuThread(vaddr, data, size)) {
+			return;
+		}
+		m_image_heap.InvalidateMemory(vaddr, size);
+		NotifyRayTracingMemoryWrite(vaddr, size);
+		ok = true;
+	});
+	return ok;
+}
+
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
 	if (tick == 0) {
@@ -168,8 +205,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
-		std::lock_guard lock(m_mapped_ranges_mutex);
-		m_mapped_ranges.Subtract(vaddr, size);
+		{
+			std::lock_guard lock(m_mapped_ranges_mutex);
+			m_mapped_ranges.Subtract(vaddr, size);
+		}
+		m_buffer_cache.DiscardPendingSubpageWrites(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.

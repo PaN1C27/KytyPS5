@@ -708,6 +708,35 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			t_clean_streak    = 0;
 			t_last_clean_page = 0;
+		} else if (access == GpuAccess::Write &&
+		           Libs::LibKernel::Memory::IsCleanSubpageWriteCandidate(
+		               info->access_violation_vaddr)) {
+			using Clock = std::chrono::steady_clock;
+			thread_local uint64_t          t_last_clean_write_page = 0;
+			thread_local uint32_t          t_clean_write_streak    = 0;
+			thread_local Clock::time_point t_clean_write_window {};
+			const uint64_t                 page = info->access_violation_vaddr >> 14u;
+			const auto                     now  = Clock::now();
+			if (page == t_last_clean_write_page &&
+			    (now - t_clean_write_window) < std::chrono::milliseconds(2)) {
+				++t_clean_write_streak;
+			} else {
+				t_last_clean_write_page = page;
+				t_clean_write_streak    = 1u;
+				t_clean_write_window    = now;
+			}
+			constexpr uint32_t kCleanSubpageWriteBurstLimit = 32u;
+			if (t_clean_write_streak <= kCleanSubpageWriteBurstLimit &&
+			    Loader::X64InstructionEmulator::TryEmulateCleanMemoryWrite(
+			        info->native_context, info->access_violation_vaddr,
+			        [](void*, uint64_t addr, const void* in, size_t size) {
+				        return Libs::LibKernel::Memory::TryWriteCleanGpuBufferMemory(addr, in,
+				                                                                     size);
+			        })) {
+				return true;
+			}
+			t_clean_write_streak    = 0;
+			t_last_clean_write_page = 0;
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

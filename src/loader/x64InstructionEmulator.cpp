@@ -460,6 +460,29 @@ struct Context {
 		std::memcpy(&ymm[index], in + 16u, 16u);
 		return true;
 	}
+
+	[[nodiscard]] bool TryReadYmm(uint8_t index, uint8_t out[32]) const {
+		if (index >= 16u || (native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
+			return false;
+		}
+		DWORD64 features = 0;
+		if (!GetXStateFeaturesMask(native, &features)) {
+			return false;
+		}
+		std::memcpy(out, Xmm(index), 16u);
+		if ((features & XSTATE_MASK_AVX) == 0) {
+			// An absent AVX component has the architectural initial value (all zeroes).
+			std::memset(out + 16u, 0, 16u);
+			return true;
+		}
+		DWORD size = 0;
+		auto* ymm  = static_cast<const M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
+		if (ymm == nullptr || size < (index + 1u) * sizeof(M128A)) {
+			return false;
+		}
+		std::memcpy(out + 16u, &ymm[index], 16u);
+		return true;
+	}
 #elif defined(__APPLE__)
 	ucontext_t* native;
 
@@ -524,6 +547,17 @@ struct Context {
 		auto* ymmh = &avx->__fs.__fpu_ymmh0;
 		std::memcpy(Xmm(index), in, 16u);
 		std::memcpy(&ymmh[index], in + 16u, 16u);
+		return true;
+	}
+
+	[[nodiscard]] bool TryReadYmm(uint8_t index, uint8_t out[32]) const {
+		if (index >= 16u || native->uc_mcsize < sizeof(_STRUCT_MCONTEXT_AVX64)) {
+			return false;
+		}
+		auto* avx  = reinterpret_cast<const _STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
+		auto* ymmh = &avx->__fs.__fpu_ymmh0;
+		std::memcpy(out, Xmm(index), 16u);
+		std::memcpy(out + 16u, &ymmh[index], 16u);
 		return true;
 	}
 #else
@@ -603,6 +637,29 @@ struct Context {
 		}
 		std::memcpy(Xmm(index), in, 16u);
 		std::memcpy(state + 576 + index * 16u, in + 16u, 16u);
+		return true;
+	}
+
+	[[nodiscard]] bool TryReadYmm(uint8_t index, uint8_t out[32]) const {
+		if (index >= 16u || native->uc_mcontext.fpregs == nullptr) {
+			return false;
+		}
+		const auto* state    = reinterpret_cast<const uint8_t*>(native->uc_mcontext.fpregs);
+		uint32_t    magic    = 0;
+		uint32_t    size     = 0;
+		uint64_t    features = 0;
+		std::memcpy(&magic, state + 464, sizeof(magic));
+		std::memcpy(&size, state + 480, sizeof(size));
+		if (magic != 0x46505853 || size < 832) {
+			return false;
+		}
+		std::memcpy(&features, state + 512, sizeof(features));
+		std::memcpy(out, Xmm(index), 16u);
+		if ((features & 4) == 0) {
+			std::memset(out + 16u, 0, 16u);
+		} else {
+			std::memcpy(out + 16u, state + 576 + index * 16u, 16u);
+		}
 		return true;
 	}
 #endif
@@ -1409,6 +1466,234 @@ bool TryEmulateCleanMemoryRead(void* native_context, uint64_t fault_vaddr,
 		return true;
 	}
 	return false;
+}
+
+bool TryEmulateCleanMemoryWrite(void* native_context, uint64_t fault_vaddr,
+                                CleanMemoryWriteCallback write, void* userdata) {
+	if (native_context == nullptr || write == nullptr) {
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Context context {static_cast<PCONTEXT>(native_context)};
+#elif defined(__APPLE__)
+	auto* saved_context = static_cast<ucontext_t*>(native_context);
+	if (saved_context->uc_mcontext == nullptr) {
+		return false;
+	}
+	Context context {saved_context};
+#else
+	Context context {static_cast<ucontext_t*>(native_context)};
+#endif
+
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction,
+	                                         operands))) {
+		return false;
+	}
+
+	constexpr ZydisInstructionAttributes kForbiddenAttribs =
+	    ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
+	    ZYDIS_ATTRIB_HAS_REPNE | ZYDIS_ATTRIB_HAS_XACQUIRE | ZYDIS_ATTRIB_HAS_XRELEASE;
+	if ((instruction.attributes & kForbiddenAttribs) != 0) {
+		return false;
+	}
+
+	if (instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+	    instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX) {
+		return false;
+	}
+
+	const uint8_t visible = instruction.operand_count_visible;
+	if (visible != 2u && visible != 3u) {
+		return false;
+	}
+	if (operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY) {
+		return false;
+	}
+	for (uint8_t i = 1; i < visible; ++i) {
+		if (operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+			return false;
+		}
+	}
+
+	const auto& mem_op = operands[0];
+	if (mem_op.mem.type != ZYDIS_MEMOP_TYPE_MEM || mem_op.mem.segment == ZYDIS_REGISTER_FS ||
+	    mem_op.mem.segment == ZYDIS_REGISTER_GS) {
+		return false;
+	}
+	if ((mem_op.size & 7u) != 0u) {
+		return false;
+	}
+	const size_t mem_bytes = mem_op.size / 8u;
+	if (mem_bytes == 0 || mem_bytes > 32u) {
+		return false;
+	}
+
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16u; ++i) {
+		const auto value                         = static_cast<uint64_t>(context.Gpr(i));
+		registers.values[ZYDIS_REGISTER_RAX + i] = value;
+		registers.values[ZYDIS_REGISTER_EAX + i] = static_cast<uint32_t>(value);
+	}
+	uint64_t mem_addr = 0;
+	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &mem_op, context.Rip(), &registers,
+	                                             &mem_addr))) {
+		return false;
+	}
+	if (fault_vaddr < mem_addr || (fault_vaddr - mem_addr) >= mem_bytes) {
+		return false;
+	}
+	if (RequiresAlignment(instruction.mnemonic) && (mem_addr & (mem_bytes - 1u)) != 0u) {
+		return false;
+	}
+
+	const auto mnemonic = instruction.mnemonic;
+	const bool is_vex   = instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+
+	alignas(32) uint8_t buffer[32] {};
+	bool                prepared = false;
+
+	if (visible == 2u) {
+		if (mnemonic == ZYDIS_MNEMONIC_MOV || mnemonic == ZYDIS_MNEMONIC_MOVNTI) {
+			if (operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+				uint64_t val      = 0;
+				uint32_t src_bits = 0;
+				if (mem_bytes <= 8u && ReadGpr(context, operands[1].reg.value, val, src_bits) &&
+				    mem_bytes * 8u == src_bits &&
+				    (mnemonic == ZYDIS_MNEMONIC_MOV || mem_bytes == 4u || mem_bytes == 8u)) {
+					std::memcpy(buffer, &val, mem_bytes);
+					prepared = true;
+				}
+			} else if (mnemonic == ZYDIS_MNEMONIC_MOV &&
+			           operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+			           (mem_bytes == 1u || mem_bytes == 2u || mem_bytes == 4u || mem_bytes == 8u)) {
+				const uint64_t val = DecodeImmediate(operands[1]);
+				std::memcpy(buffer, &val, mem_bytes);
+				prepared = true;
+			}
+		} else if (operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+			uint8_t reg_idx = 0;
+			switch (mnemonic) {
+				case ZYDIS_MNEMONIC_MOVSS:
+				case ZYDIS_MNEMONIC_VMOVSS:
+				case ZYDIS_MNEMONIC_MOVD:
+				case ZYDIS_MNEMONIC_VMOVD:
+					if (mem_bytes == 4u && GetXmmIndex(operands[1].reg.value, reg_idx)) {
+						if (const auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+							std::memcpy(buffer, xmm, 4u);
+							prepared = true;
+						}
+					}
+					break;
+
+				case ZYDIS_MNEMONIC_MOVSD:
+				case ZYDIS_MNEMONIC_VMOVSD:
+				case ZYDIS_MNEMONIC_MOVQ:
+				case ZYDIS_MNEMONIC_VMOVQ:
+				case ZYDIS_MNEMONIC_MOVLPS:
+				case ZYDIS_MNEMONIC_VMOVLPS:
+				case ZYDIS_MNEMONIC_MOVLPD:
+				case ZYDIS_MNEMONIC_VMOVLPD:
+					if (mem_bytes == 8u && GetXmmIndex(operands[1].reg.value, reg_idx)) {
+						if (const auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+							std::memcpy(buffer, xmm, 8u);
+							prepared = true;
+						}
+					}
+					break;
+
+				case ZYDIS_MNEMONIC_MOVHPS:
+				case ZYDIS_MNEMONIC_VMOVHPS:
+				case ZYDIS_MNEMONIC_MOVHPD:
+				case ZYDIS_MNEMONIC_VMOVHPD:
+					if (mem_bytes == 8u && GetXmmIndex(operands[1].reg.value, reg_idx)) {
+						if (const auto* xmm = static_cast<const uint8_t*>(context.Xmm(reg_idx));
+						    xmm != nullptr) {
+							std::memcpy(buffer, xmm + 8u, 8u);
+							prepared = true;
+						}
+					}
+					break;
+
+				case ZYDIS_MNEMONIC_MOVAPS:
+				case ZYDIS_MNEMONIC_MOVUPS:
+				case ZYDIS_MNEMONIC_MOVAPD:
+				case ZYDIS_MNEMONIC_MOVUPD:
+				case ZYDIS_MNEMONIC_MOVDQA:
+				case ZYDIS_MNEMONIC_MOVDQU:
+				case ZYDIS_MNEMONIC_MOVNTPS:
+				case ZYDIS_MNEMONIC_MOVNTPD:
+				case ZYDIS_MNEMONIC_MOVNTDQ:
+					if (mem_bytes == 16u && GetXmmIndex(operands[1].reg.value, reg_idx)) {
+						if (const auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+							std::memcpy(buffer, xmm, 16u);
+							prepared = true;
+						}
+					}
+					break;
+
+				case ZYDIS_MNEMONIC_VMOVAPS:
+				case ZYDIS_MNEMONIC_VMOVUPS:
+				case ZYDIS_MNEMONIC_VMOVAPD:
+				case ZYDIS_MNEMONIC_VMOVUPD:
+				case ZYDIS_MNEMONIC_VMOVDQA:
+				case ZYDIS_MNEMONIC_VMOVDQU:
+				case ZYDIS_MNEMONIC_VMOVNTPS:
+				case ZYDIS_MNEMONIC_VMOVNTPD:
+				case ZYDIS_MNEMONIC_VMOVNTDQ:
+					if (!is_vex) break;
+					if (mem_bytes == 16u && GetXmmIndex(operands[1].reg.value, reg_idx)) {
+						if (const auto* xmm = context.Xmm(reg_idx); xmm != nullptr) {
+							std::memcpy(buffer, xmm, 16u);
+							prepared = true;
+						}
+					} else if (mem_bytes == 32u && GetYmmIndex(operands[1].reg.value, reg_idx)) {
+						prepared = context.TryReadYmm(reg_idx, buffer);
+					}
+					break;
+
+				default: break;
+			}
+		}
+	} else if (visible == 3u && operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+	           operands[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+		size_t expected_bytes = 0;
+		switch (mnemonic) {
+			case ZYDIS_MNEMONIC_PEXTRB:
+			case ZYDIS_MNEMONIC_VPEXTRB: expected_bytes = 1u; break;
+			case ZYDIS_MNEMONIC_PEXTRW:
+			case ZYDIS_MNEMONIC_VPEXTRW: expected_bytes = 2u; break;
+			case ZYDIS_MNEMONIC_PEXTRD:
+			case ZYDIS_MNEMONIC_VPEXTRD:
+			case ZYDIS_MNEMONIC_EXTRACTPS:
+			case ZYDIS_MNEMONIC_VEXTRACTPS: expected_bytes = 4u; break;
+			case ZYDIS_MNEMONIC_PEXTRQ:
+			case ZYDIS_MNEMONIC_VPEXTRQ: expected_bytes = 8u; break;
+			default: break;
+		}
+		uint8_t reg_idx = 0;
+		if (expected_bytes != 0 && mem_bytes == expected_bytes &&
+		    GetXmmIndex(operands[1].reg.value, reg_idx)) {
+			if (const auto* xmm = static_cast<const uint8_t*>(context.Xmm(reg_idx));
+			    xmm != nullptr) {
+				const size_t lane = static_cast<size_t>(DecodeImmediate(operands[2])) &
+				                    ((16u / expected_bytes) - 1u);
+				std::memcpy(buffer, xmm + lane * expected_bytes, expected_bytes);
+				prepared = true;
+			}
+		}
+	}
+
+	if (!prepared || !write(userdata, mem_addr, buffer, mem_bytes)) {
+		return false;
+	}
+	context.Advance(instruction.length);
+	return true;
 }
 
 } // namespace Loader::X64InstructionEmulator
