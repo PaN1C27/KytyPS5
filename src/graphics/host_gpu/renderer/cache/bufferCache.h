@@ -104,6 +104,7 @@ public:
 	[[nodiscard]] bool WriteCleanSubpageOnGpuThread(uint64_t vaddr, const void* data,
 	                                                uint64_t size);
 	void               FlushPendingSubpageWrites();
+	void               FlushPendingSubpageWrites(uint64_t vaddr, uint64_t size);
 	void               DiscardPendingSubpageWrites(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasPendingBdaSync() const noexcept {
 		return m_bda_sync_pending.load(std::memory_order_acquire) || m_has_pending_subpage_writes;

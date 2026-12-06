@@ -1209,6 +1209,28 @@ void TestFaultOnProtectedStack() {
 }
 #endif
 
+void TestRangeSetScopedExtraction() {
+  RangeSet pending;
+  pending.Add(0x1000, 0x100);
+  pending.Add(0x2000, 0x200);
+  pending.Add(0x4000, 0x100);
+
+  RangeSet matched;
+  pending.ForEachInRange(0x1080, 0x1080, [&](uint64_t a, uint64_t b) {
+    matched.Add(a, b - a);
+  });
+  pending.Subtract(0x1080, 0x1080);
+
+  Check(matched.Contains(0x1080, 0x80), "matched tail of first interval");
+  Check(matched.Contains(0x2000, 0x100), "matched head of second interval");
+  Check(!matched.Intersects(0x1000, 0x80), "matched excludes prefix of first");
+  Check(!matched.Intersects(0x2100, 0x100), "matched excludes suffix of second");
+  Check(pending.Contains(0x1000, 0x80), "pending keeps prefix of first");
+  Check(pending.Contains(0x2100, 0x100), "pending keeps suffix of second");
+  Check(pending.Contains(0x4000, 0x100), "pending keeps unrelated third interval");
+  Check(!pending.Intersects(0x1080, 0x1080), "pending subtracted queried range");
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1230,6 +1252,7 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestRangeSetScopedExtraction();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();

@@ -298,6 +298,7 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	const auto& program = stage.module->info;
 	const auto  dword   = program.bindings.ray_query_dword;
 	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
+	context.PrepareBda();
 	const auto& flat       = stage.resources->flattened_srt;
 	const auto [low, high] = program.info.ray_query_tlas;
 	const auto address = context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u);
