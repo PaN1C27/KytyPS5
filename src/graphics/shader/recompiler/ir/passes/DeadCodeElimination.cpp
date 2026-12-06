@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -389,14 +390,12 @@ std::optional<bool> EvalPredicate(const std::vector<DominatedFact>& facts, Value
 } // namespace
 
 void RemoveIdentities(Program& program) {
-	// Resolve metadata before deleting its identity nodes; retain only folded native constants.
+	// Read scalar writes before dead-code elimination removes their SetScalarRegister.
 	for (auto& write: program.scalar_writes) {
-		const auto value = write.value.Resolve();
-		write.value = value.IsImmediate() && value.GetType() == Type::U32 ? value : Value {};
-	}
-	for (auto* block: program.blocks) {
-		block->condition       = block->condition.Resolve();
-		block->indirect_target = block->indirect_target.Resolve();
+		if (const auto* set = std::exchange(write.set, nullptr); set != nullptr) {
+			const auto value = set->Arg(1).Resolve();
+			write.value = value.IsImmediate() && value.GetType() == Type::U32 ? value : Value {};
+		}
 	}
 	for (auto* block: program.blocks) {
 		auto& instructions = block->Instructions();
@@ -446,7 +445,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 		for (auto* block: blocks) {
 			const auto& term = block->terminator;
 			if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header ||
-			    block->condition.IsImmediate()) continue;
+			    block->Condition().IsImmediate()) continue;
 			for (const bool take_true: {false, true}) {
 				const auto* empty = take_true ? term.false_block : term.true_block;
 				const auto* merge = take_true ? term.true_block : term.false_block;
@@ -458,12 +457,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 					    return inst.GetOpcode() == ValueOpcode::Phi;
 				    })) continue;
 				// Keep the CFG and SSA edges intact; only the empty detour's predicate is dead.
-				for (auto& inst: *block) {
-					if (inst.GetOpcode() == ValueOpcode::Reference &&
-					    inst.Arg(0).Resolve() == block->condition.Resolve())
-						inst.SetArg(0, Value(take_true));
-				}
-				block->condition = Value(take_true);
+				block->SetCondition(Value(take_true));
 				changed = true;
 				break;
 			}
@@ -480,7 +474,7 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 	size_t dynamic_branches = 0u;
 	for (const auto* block: blocks) {
 		if (block != nullptr && block->terminator.kind == CFG::TerminatorKind::ConditionalBranch &&
-		    !block->condition.Resolve().IsImmediate()) {
+		    !block->Condition().Resolve().IsImmediate()) {
 			++dynamic_branches;
 		}
 	}
@@ -498,7 +492,7 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 		    u->terminator.true_block == u->terminator.false_block) {
 			return false;
 		}
-		const auto cond = u->condition.Resolve();
+		const auto cond = u->Condition().Resolve();
 		if (!cond.IsImmediate() || cond.GetType() != Type::U1) {
 			return false;
 		}
@@ -571,10 +565,10 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 		const auto* d    = blocks[d_idx];
 		const auto& term = d->terminator;
 		if (term.kind != CFG::TerminatorKind::ConditionalBranch ||
-		    term.true_block == term.false_block || d->condition.Resolve().IsImmediate()) {
+		    term.true_block == term.false_block || d->Condition().Resolve().IsImmediate()) {
 			continue;
 		}
-		const auto d_cond = UnwrapScalarCondition(d->condition);
+		const auto d_cond = UnwrapScalarCondition(d->Condition());
 		if (!d_cond.valid) {
 			continue;
 		}
@@ -621,10 +615,10 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 		}
 		auto* b = blocks[b_idx];
 		if (b->terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
-		    b->terminator.loop_header || b->condition.Resolve().IsImmediate()) {
+		    b->terminator.loop_header || b->Condition().Resolve().IsImmediate()) {
 			continue;
 		}
-		const auto b_cond = UnwrapScalarCondition(b->condition);
+		const auto b_cond = UnwrapScalarCondition(b->Condition());
 		if (!b_cond.valid) {
 			continue;
 		}
@@ -642,15 +636,8 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 			continue;
 		}
 		const bool branch_taken = *pred_result != b_cond.negated;
-		const auto old_cond     = b->condition.Resolve();
-		for (auto& inst: *b) {
-			if (inst.GetOpcode() == ValueOpcode::Reference &&
-			    inst.Arg(0).Resolve() == old_cond) {
-				inst.SetArg(0, Value(branch_taken));
-			}
-		}
-		b->condition = Value(branch_taken);
-		changed      = true;
+		b->SetCondition(Value(branch_taken));
+		changed = true;
 	}
 	return changed;
 }

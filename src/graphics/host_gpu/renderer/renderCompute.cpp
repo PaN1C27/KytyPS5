@@ -85,51 +85,68 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
+	// Image and address writes reach memory other than metadata.
+	if (program.has_address_writes ||
+	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
+		return false;
+	}
 	auto& cache = buffer.GetContext().GetTextureCache();
 	if (group_x != 0 &&
 	    resources.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer) {
-		ShaderBufferResource descriptor;
-		uint32_t             packed_clear = 0;
-		uint32_t             keep_mask    = 0;
-		uint64_t             size         = 0;
-		if (ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor,
-		                             packed_clear, size, &keep_mask) &&
-		    cache.IsMeta(descriptor.Base48())) {
-			const auto aspects = DecodeHtileClearAspects(keep_mask, packed_clear);
-			if (aspects && cache.ClearMeta(descriptor.Base48(), aspects, size)) {
-				static std::atomic<uint32_t> logged_htile_clears {0};
-				if (logged_htile_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
-					LOGF("GraphicsRenderDispatchDirect: compute htile clear "
-					     "shader=0x%016" PRIx64 " addr=0x%016" PRIx64
-					     " size=0x%016" PRIx64 " keep=0x%08" PRIx32 " value=0x%08" PRIx32
-					     " aspects=0x%x\n",
-					     program.shader_hash, descriptor.Base48(), size, keep_mask,
-					     packed_clear, static_cast<uint32_t>(aspects));
-				}
-				return true;
+		bool writes_other_buffer = false;
+		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+			if (i != resources.uniform_fill.resource && program.info.buffers[i].written) {
+				writes_other_buffer = true;
+				break;
 			}
-			return false;
 		}
+		if (!writes_other_buffer) {
+			ShaderBufferResource descriptor;
+			uint32_t             packed_clear = 0;
+			uint32_t             keep_mask    = 0;
+			uint64_t             size         = 0;
+			if (ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor,
+			                             packed_clear, size, &keep_mask) &&
+			    cache.IsMeta(descriptor.Base48())) {
+				const auto aspects = DecodeHtileClearAspects(keep_mask, packed_clear);
+				if (aspects && cache.ClearMeta(descriptor.Base48(), aspects, size)) {
+					static std::atomic<uint32_t> logged_htile_clears {0};
+					if (logged_htile_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
+						LOGF("GraphicsRenderDispatchDirect: compute htile clear "
+						     "shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+						     " size=0x%016" PRIx64 " keep=0x%08" PRIx32 " value=0x%08" PRIx32
+						     " aspects=0x%x\n",
+						     program.shader_hash, descriptor.Base48(), size, keep_mask,
+						     packed_clear, static_cast<uint32_t>(aspects));
+					}
+					return true;
+				}
+				return false;
+			}
+		}
+	}
+	// A whole-surface clear needs no XOR-swizzled tile addresses.
+	if (program.info.has_bitwise_xor) {
+		return false;
 	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		// A metadata resource that is also read is not proven to be a full overwrite. Execute it
-		// conservatively instead of replacing the dispatch with a coarse full-surface clear.
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
+		const bool  meta       = cache.IsMeta(descriptor.Base48());
+		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
+		// fully overwritten, and writes to other memory must still happen.
+		if (resource.written != meta || (meta && resource.read)) {
 			return false;
 		}
 	}
 
-	if (!program.info.has_bitwise_xor) {
-		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-			const auto& resource = program.info.buffers[i];
-			if (resource.written) {
-				const auto descriptor =
-				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-				if (cache.ClearMeta(descriptor.Base48())) {
-					return true;
-				}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (resource.written) {
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (cache.ClearMeta(descriptor.Base48())) {
+				return true;
 			}
 		}
 	}

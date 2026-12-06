@@ -606,7 +606,7 @@ void TestNarrowedExecConjunctDescriptorRead() {
   const auto active = emit(entry, ValueOpcode::LogicalAnd,
       {emit(entry, ValueOpcode::LogicalNot, {out_of_range}), outer});
   const auto cond = emit(entry, ValueOpcode::ConditionRef, {active});
-  program.blocks[0]->condition = cond;
+  program.blocks[0]->SetCondition(cond);
   program.blocks[0]->terminator.kind = TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = &work;
   program.blocks[0]->terminator.false_block = &exit_blk;
@@ -683,7 +683,7 @@ void TestWrittenDescriptorPredicateReads(bool memory_condition) {
        Value(memory_condition ? 0x8000u : 4u)});
   auto &store_block = AddValueBlock(program);
   AddValueBlock(program);
-  program.blocks[0]->condition = Value(&condition);
+  program.blocks[0]->SetCondition(Value(&condition));
   program.blocks[0]->terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = program.blocks[1];
@@ -765,7 +765,7 @@ void TestSharedControlPredicates() {
     condition = emit(ValueOpcode::ConditionRef, {condition});
     for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
     for (uint32_t i = 0; i < 2; ++i) {
-      program.blocks[i]->condition = condition;
+      program.blocks[i]->SetCondition(condition);
       program.blocks[i]->terminator.kind = TerminatorKind::ConditionalBranch;
       program.blocks[i]->terminator.true_block = program.blocks[i == 0 ? 1 : 3];
       program.blocks[i]->terminator.false_block = program.blocks[2];
@@ -822,7 +822,7 @@ void TestNestedExecPredicatesReuseReads() {
     condition = emit(ValueOpcode::LogicalAnd,
         {mask, emit(ValueOpcode::LogicalOr, {condition, condition})});
   }
-  entry.condition = condition;
+  entry.SetCondition(condition);
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use;
   entry.terminator.false_block = &exit;
@@ -975,7 +975,7 @@ void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool count
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -1119,7 +1119,7 @@ void TestCyclicControlPredicatesRemainUnknown() {
   q.AddPhiOperand(&entry, Value(true));
   q.AddPhiOperand(&left, a);
   const auto branch = [](Block &block, Value condition, Block &yes, Block &no) {
-    block.condition = condition;
+    block.SetCondition(condition);
     block.terminator.kind = TerminatorKind::ConditionalBranch;
     block.terminator.true_block = &yes;
     block.terminator.false_block = &no;
@@ -1155,7 +1155,7 @@ void TestBackEdgeReachesPhiPredecessor() {
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -1506,6 +1506,18 @@ void TestSignedStorageSpecialization() {
     image.written = true;
     image.read = false;
   }
+  // A 32-bit atomic accepts a k8UInt T# only where every use is an OR whose result is unused.
+  auto &image = plan.info.images[0];
+  image.read = image.atomic = true;
+  for (const bool unread_or : {false, true}) {
+    image.unread_or_only = unread_or;
+    for (const auto format : {F::k8UInt, F::k16UInt, F::k8SInt}) {
+      data[0] = uint32_t(format) << 20u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) ==
+                (unread_or && format == F::k8UInt),
+            "a 32-bit image atomic accepted a format it cannot update, or rejected an unread OR");
+    }
+  }
 }
 
 // One descriptor serves a store, an atomic that a user-data condition guards, and an image no
@@ -1543,7 +1555,7 @@ void TestUnreachedImageIgnoresSharedDescriptor(bool atomic64) {
   guarded.AppendNewInst(atomic64 ? ValueOpcode::ImageAtomicUMax64 : ValueOpcode::ImageAtomicUMax32,
                         {Value(0u), Value(0u), Value(0u), Value(true)})
       .SetFlags(MemoryFlags{.index = 1});
-  entry.condition = Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)}));
+  entry.SetCondition(Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)})));
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &guarded;
   entry.terminator.false_block = &done;
@@ -1683,7 +1695,7 @@ void TestSpeculativeControlFlowDefersGpuDirtyPredicate() {
   counter_val.SetFlags(MemoryFlags{.index = 0});
   auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
                                    {Value(&counter_val), Value(0u)});
-  entry.condition = Value(&cond);
+  entry.SetCondition(Value(&cond));
   entry.terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &true_block;
@@ -1795,7 +1807,7 @@ void TestSpeculativeControlFlowFallsBackWhenPredicateAlsoFeedsDescriptor() {
   shared.SetFlags(MemoryFlags{.index = 0});
   auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
                                    {Value(&shared), Value(0u)});
-  entry.condition = Value(&cond);
+  entry.SetCondition(Value(&cond));
   entry.terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use_block;
@@ -1866,7 +1878,7 @@ void TestSpeculativeControlFlowFallsBackWhenSrtReadDependsOnDeferredPredicate() 
   shared.SetFlags(MemoryFlags{.index = 0});
   auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
                                    {Value(&shared), Value(0u)});
-  entry.condition = Value(&cond);
+  entry.SetCondition(Value(&cond));
   entry.terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use_block;
@@ -2354,7 +2366,7 @@ void TestStrictOpChecksNonReadOperandBeforeMemoryRead() {
       blk.terminator.kind = f ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
       blk.terminator.true_block = &t;
       blk.terminator.false_block = f;
-      blk.condition = cond;
+      if (!cond.IsEmpty()) blk.SetCondition(cond);
       blk.AddBranch(&t);
       if (f) blk.AddBranch(f);
     };
@@ -2456,7 +2468,7 @@ void TestStrictOpChecksNonReadOperandBeforeMemoryRead() {
     const auto val_read =
         emit(entry, ValueOpcode::LoadAddressU32, {base, Value(0u), Value(0u), Value(true)});
     val_read.Instruction()->SetFlags(MemoryFlags{.index = 0});
-    entry.condition = emit(entry, ValueOpcode::UGreaterThan32, {val_read, Value(5u)});
+    entry.SetCondition(emit(entry, ValueOpcode::UGreaterThan32, {val_read, Value(5u)}));
     entry.terminator = {.kind = TerminatorKind::ConditionalBranch,
                         .true_block = &use,
                         .false_block = &exit};
@@ -2848,7 +2860,7 @@ void TestSpeculativeValidatorDeferredControlScope() {
   pred_val.SetFlags(MemoryFlags{.index = 0});
   auto &cond = entry.AppendNewInst(ValueOpcode::INotEqual32,
                                    {Value(&pred_val), Value(0u)});
-  entry.condition = Value(&cond);
+  entry.SetCondition(Value(&cond));
   entry.terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &taken;
@@ -2987,7 +2999,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
 
     program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
     auto &undef_u1 = entry.AppendNewInst(ValueOpcode::UndefU1);
-    entry.condition = Value(&undef_u1);
+    entry.SetCondition(Value(&undef_u1));
     entry.terminator.kind = TerminatorKind::ConditionalBranch;
     entry.terminator.true_block = &def_branch;
     entry.terminator.false_block = &dirty_branch;
@@ -3003,7 +3015,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
     dirty_val.SetFlags(MemoryFlags{.index = 0});
     auto &dirty_cond =
         dirty_branch.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
-    dirty_branch.condition = Value(&dirty_cond);
+    dirty_branch.SetCondition(Value(&dirty_cond));
     dirty_branch.terminator.kind = TerminatorKind::ConditionalBranch;
     dirty_branch.terminator.true_block = &spec_only;
     dirty_branch.terminator.false_block = &merge;
@@ -3015,7 +3027,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
     phi.AddPhiOperand(&def_branch, Value(&undef_u32));
     phi.AddPhiOperand(&dirty_branch, Value(&dirty_val));
     auto &merge_cond = merge.AppendNewInst(ValueOpcode::IEqual32, {Value(3u), Value(&phi)});
-    merge.condition = Value(&merge_cond);
+    merge.SetCondition(Value(&merge_cond));
     merge.terminator.kind = TerminatorKind::ConditionalBranch;
     merge.terminator.true_block = &def_use;
     merge.terminator.false_block = &exit_blk;
@@ -3110,19 +3122,19 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
     dirty_val.SetFlags(MemoryFlags{.index = 0});
     auto &shared_cond =
         entry.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
-    entry.condition = Value(&undef_u1);
+    entry.SetCondition(Value(&undef_u1));
     entry.terminator.kind = TerminatorKind::ConditionalBranch;
     entry.terminator.true_block = &b1;
     entry.terminator.false_block = &b2;
 
-    b1.condition = Value(&shared_cond);
+    b1.SetCondition(Value(&shared_cond));
     b1.terminator.kind = TerminatorKind::ConditionalBranch;
     b1.terminator.true_block = &s1;
     b1.terminator.false_block = &end;
     s1.terminator.kind = TerminatorKind::Branch;
     s1.terminator.true_block = &end;
 
-    b2.condition = Value(&shared_cond);
+    b2.SetCondition(Value(&shared_cond));
     b2.terminator.kind = TerminatorKind::ConditionalBranch;
     b2.terminator.true_block = &s2;
     b2.terminator.false_block = &end;
@@ -3180,7 +3192,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
 
     program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
     auto &undef_u1 = entry.AppendNewInst(ValueOpcode::UndefU1);
-    entry.condition = Value(&undef_u1);
+    entry.SetCondition(Value(&undef_u1));
     entry.terminator.kind = TerminatorKind::ConditionalBranch;
     entry.terminator.true_block = &a;
     entry.terminator.false_block = &b;
@@ -3190,7 +3202,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
         ValueOpcode::LoadAddressU32, {Value(&dirty_addr), Value(0u), Value(0u), Value(true)});
     dirty_val.SetFlags(MemoryFlags{.index = 0});
     auto &dirty_cond = a.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
-    a.condition = Value(&dirty_cond);
+    a.SetCondition(Value(&dirty_cond));
     a.terminator.kind = TerminatorKind::ConditionalBranch;
     a.terminator.true_block = &a1;
     a.terminator.false_block = &m;
@@ -3260,7 +3272,7 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
     dirty_val.SetFlags(MemoryFlags{.index = 0});
     auto &dirty_cond =
         entry.AppendNewInst(ValueOpcode::INotEqual32, {Value(&dirty_val), Value(0u)});
-    entry.condition = Value(&dirty_cond);
+    entry.SetCondition(Value(&dirty_cond));
     entry.terminator.kind = TerminatorKind::ConditionalBranch;
     entry.terminator.true_block = &empty_pass;
     entry.terminator.false_block = &post;

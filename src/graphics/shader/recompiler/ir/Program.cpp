@@ -190,7 +190,7 @@ bool IsUnreachablePhiEdge(const Block* pred, const Block* merge) {
 		}
 		if (from->terminator.kind == CFG::TerminatorKind::ConditionalBranch &&
 		    from->terminator.true_block != from->terminator.false_block) {
-			const auto cond = from->condition.Resolve();
+			const auto cond = from->Condition().Resolve();
 			if (cond.IsImmediate() && cond.GetType() == Type::U1) {
 				const auto* taken =
 				    cond.U1() ? from->terminator.true_block : from->terminator.false_block;
@@ -344,14 +344,7 @@ void ValidateProgram(const Program& program) {
 			expected_successors.insert(target);
 			return true;
 		};
-		const auto& terminator             = block->terminator;
-		const auto  validate_control_value = [&](Value value, Type type) {
-			if (value.IsEmpty() || value.GetType() != type) {
-				return false;
-			}
-			const auto* definition = value.TryInstruction();
-			return definition == nullptr || instruction_positions.contains(definition);
-		};
+		const auto& terminator = block->terminator;
 		switch (terminator.kind) {
 			case CFG::TerminatorKind::Branch:
 				if (!add_target(terminator.true_block)) {
@@ -362,12 +355,12 @@ void ValidateProgram(const Program& program) {
 				if (!add_target(terminator.true_block) || !add_target(terminator.false_block)) {
 					return Fail("value IR conditional branch target is missing");
 				}
-				if (!validate_control_value(block->condition, Type::U1)) {
+				if (block->Condition().IsEmpty()) {
 					return Fail("value IR conditional branch condition is invalid");
 				}
 				break;
 			case CFG::TerminatorKind::IndirectBranch: {
-				if (!validate_control_value(block->indirect_target, Type::U32)) {
+				if (block->IndirectTarget().IsEmpty()) {
 					return Fail("value IR indirect branch selector is invalid");
 				}
 				std::unordered_set<uint32_t> values;
@@ -670,14 +663,8 @@ void ValidateProgram(const Program& program) {
 	const auto dominates = [&](const Block* definition, const Block* use) {
 		return dominators[block_indices.at(use)][block_indices.at(definition)];
 	};
-	const auto control_dominates = [&](Value value, const Block* use) {
-		const auto* definition = value.TryInstruction();
-		return definition == nullptr || definition->Parent() == use ||
-		       dominates(definition->Parent(), use);
-	};
 
-	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
-		const auto* block = program.blocks[block_index];
+	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
 				const auto* definition = inst.Arg(arg_index).TryInstruction();
@@ -698,13 +685,6 @@ void ValidateProgram(const Program& program) {
 					return Fail("value IR instruction definition does not dominate its use");
 				}
 			}
-		}
-		const auto& info = *program.blocks[block_index];
-		if (!info.condition.IsEmpty() && !control_dominates(info.condition, block)) {
-			return Fail("value IR branch condition definition does not dominate its use");
-		}
-		if (!info.indirect_target.IsEmpty() && !control_dominates(info.indirect_target, block)) {
-			return Fail("value IR indirect selector definition does not dominate its use");
 		}
 	}
 }

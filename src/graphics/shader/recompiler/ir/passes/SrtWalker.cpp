@@ -290,6 +290,7 @@ private:
 		bool             require_uniform  = true;
 		RuntimeValueType type             = RuntimeValueType::Integer;
 		Value            saved_mask;
+		Value            phi_invariant;
 		bool             has_saved_mask       = false;
 		size_t           arg_index            = 0;
 		bool             in_visiting          = false;
@@ -662,9 +663,15 @@ private:
 					continue;
 				}
 				if (op == ValueOpcode::Phi) {
-					frame.step      = ValidateFrame::Step::AfterPhiArm;
-					frame.arg_index = 0;
-					last_result     = true;
+					const auto invariant = ResolveInvariantPhi(m_program, value);
+					if (invariant.IsEmpty()) {
+						finish_frame(frame, false);
+						continue;
+					}
+					frame.phi_invariant = invariant;
+					frame.step          = ValidateFrame::Step::AfterPhiArm;
+					frame.arg_index     = 0;
+					last_result         = true;
 					continue;
 				}
 				if (op == ValueOpcode::ReadFirstLane) {
@@ -820,14 +827,9 @@ private:
 						}
 					}
 					if (pushed) break;
-					const auto invariant = ResolveInvariantPhi(m_program, frame.value);
-					if (invariant.IsEmpty()) {
-						finish_frame(frame, false);
-						break;
-					}
 					frame.step      = ValidateFrame::Step::Enter;
 					frame.tail_only = true;
-					push_child(invariant, true, frame.type);
+					push_child(frame.phi_invariant, true, frame.type);
 					break;
 				}
 				case ValidateFrame::Step::AfterReadFirstLaneMask: {
@@ -896,7 +898,7 @@ private:
 // plus m_bias, r8 capture cursor.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code), m_memo(1) {}
 
 	void Compile(std::span<const Value> values);
 
@@ -948,6 +950,7 @@ private:
 		const auto found = std::ranges::find(m_masks, mask);
 		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
 		m_masks.push_back(mask);
+		m_memo.emplace_back();
 		return static_cast<uint32_t>(m_masks.size() - 1u);
 	}
 
@@ -971,7 +974,9 @@ private:
 	Xbyak::CodeGenerator&                             m_code;
 	std::vector<Value>                                m_masks {Value {}};
 	std::deque<Node>                                  m_nodes;
-	std::map<std::pair<const Inst*, uint32_t>, uint32_t> m_memo;
+	// Node index per value, per mask context.
+	std::vector<std::unordered_map<const Inst*, uint32_t>> m_memo;
+	std::unordered_map<const Inst*, Value>               m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
@@ -1254,13 +1259,14 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value root, uint32_t root_context) 
 							break;
 						case ValueOpcode::Phi:
 							if (!m_plan.control_phi_predecessors.contains(inst)) {
-								const auto invariant = ResolveInvariantPhi(m_plan, frame.value);
-								if (invariant.IsEmpty()) {
+								const auto [invariant, inserted] = m_invariant_phis.try_emplace(inst);
+								if (inserted) invariant->second = ResolveInvariantPhi(m_plan, frame.value);
+								if (invariant->second.IsEmpty()) {
 									finish_frame({});
 									done_or_pushed = true;
 									break;
 								}
-								frame.value = invariant;
+								frame.value = invariant->second;
 								frame.step  = FrameStep::Enter;
 								tail_chase  = true;
 								break;
@@ -1275,8 +1281,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value root, uint32_t root_context) 
 					}
 
 					const auto [found, inserted] =
-					    m_memo.try_emplace({inst, frame.context},
-					                       static_cast<uint32_t>(m_nodes.size()));
+					    m_memo[frame.context].try_emplace(inst, static_cast<uint32_t>(m_nodes.size()));
 					const auto index = found->second;
 					if (!inserted) {
 						auto& existing = m_nodes[index];

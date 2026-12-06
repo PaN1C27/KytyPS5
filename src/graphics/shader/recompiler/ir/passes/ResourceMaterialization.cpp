@@ -1204,7 +1204,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.cube      = DescriptorIsCube(descriptor);
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
-		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
+		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64) &&
+		    !DropsAtomicUpdates(base, format)) {
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));
@@ -1462,7 +1463,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 			case CFG::TerminatorKind::Branch: successors = std::span(targets).first(1); break;
 			case CFG::TerminatorKind::ConditionalBranch:
 				successors      = targets;
-				block.condition = info.condition;
+				block.condition = info.Condition();
 				break;
 			case CFG::TerminatorKind::IndirectBranch: successors = info.ImmSuccessors(); break;
 			case CFG::TerminatorKind::Return: break;
@@ -1753,34 +1754,53 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.keep_payload_scalar_reads_on_gpu = program.keep_payload_scalar_reads_on_gpu;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
+	std::unordered_map<const Inst*, Value> forwarded; // Unwrapped source for forwarded operations.
 	const auto unwrap_clone_source = [&](Value value) -> Value {
+		std::vector<const Inst*> chain;
+		const auto               finish = [&](Value result) -> Value {
+			for (const auto* inst: chain) {
+				forwarded[inst] = result;
+			}
+			return result;
+		};
 		for (;;) {
 			value              = value.Resolve();
 			const auto* source = value.TryInstruction();
 			if (source == nullptr) {
-				return value;
+				return finish(value);
+			}
+			if (const auto found = forwarded.find(source); found != forwarded.end()) {
+				return finish(found->second);
 			}
 			if (source->GetOpcode() == ValueOpcode::ReadConst) {
 				const auto slot = source->Arg(1).Resolve();
 				EXIT_IF(!slot.IsImmediate() || slot.GetType() != Type::U32 ||
 				        slot.U32() >= program.srt_reads.size());
+				chain.push_back(source);
 				value = program.srt_reads[slot.U32()].value;
 				continue;
 			}
-			if (source->GetOpcode() == ValueOpcode::ReadFirstLane &&
-			    ValidateRuntimeValue(program, source->Arg(0))) {
-				// Uniform values need no new EXEC context; preserve their shared evaluation memo.
-				value = source->Arg(0);
-				continue;
+			if (source->GetOpcode() == ValueOpcode::ReadFirstLane) {
+				if (ValidateRuntimeValue(program, source->Arg(0))) {
+					// Uniform values need no new EXEC context; preserve their shared evaluation memo.
+					chain.push_back(source);
+					value = source->Arg(0);
+					continue;
+				}
+				forwarded[source] = value;
+				return finish(value);
 			}
 			if (source->GetOpcode() == ValueOpcode::Phi) {
 				const auto invariant = ResolveInvariantPhi(program, value);
 				if (!invariant.IsEmpty() && invariant != value) {
+					chain.push_back(source);
 					value = invariant;
 					continue;
 				}
+				forwarded[source] = value;
+				return finish(value);
 			}
-			return value;
+			return finish(value);
 		}
 	};
 	const auto lookup_cloned = [&](Value value) -> Value {
@@ -1894,6 +1914,11 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		bool complete = false;
 	};
 	std::unordered_map<const Inst*, ControlValue> predicates;
+	std::unordered_map<const Block*, uint32_t>    block_indices;
+	block_indices.reserve(program.blocks.size());
+	for (uint32_t index = 0; index < program.blocks.size(); ++index) {
+		block_indices.emplace(program.blocks[index], index);
+	}
 	const auto lookup_predicate = [&](Value value) -> Value {
 		value = value.Resolve();
 		if (value.IsEmpty()) return {};
@@ -1985,12 +2010,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 				std::vector<uint32_t> predecessors;
 				bool                  missing_pred = false;
 				for (size_t index = 0; index < inst->NumArgs(); ++index) {
-					const auto predecessor = std::ranges::find(program.blocks, inst->PhiBlock(index));
-					if (predecessor == program.blocks.end()) {
+					const auto predecessor = block_indices.find(inst->PhiBlock(index));
+					if (predecessor == block_indices.end()) {
 						missing_pred = true;
 						break;
 					}
-					predecessors.push_back(static_cast<uint32_t>(predecessor - program.blocks.begin()));
+					predecessors.push_back(predecessor->second);
 				}
 				if (missing_pred) {
 					opaque();
