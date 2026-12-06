@@ -4,6 +4,7 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
-void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size = 64);
+void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size = 64,
+                             bool fold_implied_selects = false);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

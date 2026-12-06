@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+#include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -141,7 +142,7 @@ bool IsComplementPair(const Inst& inst, ValueOpcode negation) {
 	return false;
 }
 
-bool FoldSelect(Inst& inst) {
+bool FoldSelect(Inst& inst, bool fold_implied_selects) {
 	const auto condition   = Arg(inst, 0);
 	const auto true_value  = Arg(inst, 1);
 	const auto false_value = Arg(inst, 2);
@@ -152,6 +153,49 @@ bool FoldSelect(Inst& inst) {
 	if (true_value == false_value) {
 		Replace(inst, true_value);
 		return true;
+	}
+	if (!fold_implied_selects) {
+		return false;
+	}
+	if (const auto* t_sel = true_value.TryInstruction();
+	    t_sel != nullptr && t_sel->GetOpcode() == inst.GetOpcode()) {
+		if (ImpliesU1(condition, Arg(*t_sel, 0))) {
+			inst.SetArg(1, Arg(*t_sel, 1));
+			if (Arg(inst, 1) == Arg(inst, 2)) {
+				Replace(inst, Arg(inst, 1));
+			}
+			return true;
+		}
+		if (ImpliesNotU1(condition, Arg(*t_sel, 0))) {
+			inst.SetArg(1, Arg(*t_sel, 2));
+			if (Arg(inst, 1) == Arg(inst, 2)) {
+				Replace(inst, Arg(inst, 1));
+			}
+			return true;
+		}
+	}
+	if (const auto* f_sel = false_value.TryInstruction();
+	    f_sel != nullptr && f_sel->GetOpcode() == inst.GetOpcode()) {
+		const auto f_cond = Arg(*f_sel, 0);
+		if (ImpliesU1(f_cond, condition)) {
+			inst.SetArg(2, Arg(*f_sel, 2));
+			if (Arg(inst, 1) == Arg(inst, 2)) {
+				Replace(inst, Arg(inst, 1));
+			}
+			return true;
+		}
+		const auto* c_inst  = condition.TryInstruction();
+		const auto* fc_inst = f_cond.TryInstruction();
+		if ((c_inst != nullptr && c_inst->GetOpcode() == ValueOpcode::LogicalNot &&
+		     ImpliesU1(Arg(*c_inst, 0), f_cond)) ||
+		    (fc_inst != nullptr && fc_inst->GetOpcode() == ValueOpcode::LogicalNot &&
+		     ImpliesU1(Arg(*fc_inst, 0), condition))) {
+			inst.SetArg(2, Arg(*f_sel, 1));
+			if (Arg(inst, 1) == Arg(inst, 2)) {
+				Replace(inst, Arg(inst, 1));
+			}
+			return true;
+		}
 	}
 	return false;
 }
@@ -402,7 +446,7 @@ void FoldZeroComparison(Block& block, Block::iterator instruction, FoldWorklist&
 }
 
 void FoldInstruction(Block& block, Block::iterator instruction,
-	                      FoldWorklist& worklist) {
+	                      FoldWorklist& worklist, bool fold_implied_selects = false) {
 	auto& inst = *instruction;
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::StoreBufferU32: {
@@ -412,7 +456,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		}
 		case ValueOpcode::Phi: FoldPhi(inst); return;
 		case ValueOpcode::SelectU1:
-			if (!FoldSelect(inst) && IsImmediate(Arg(inst, 2), Type::U1) &&
+			if (!FoldSelect(inst, fold_implied_selects) && IsImmediate(Arg(inst, 2), Type::U1) &&
 			    !Arg(inst, 2).U1()) {
 				auto result = worklist.Prepend(block, instruction, ValueOpcode::LogicalAnd,
 				                                   {Arg(inst, 0), Arg(inst, 1)});
@@ -420,7 +464,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		case ValueOpcode::SelectU32:
-		case ValueOpcode::SelectF32: FoldSelect(inst); return;
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::SelectF64: FoldSelect(inst, fold_implied_selects); return;
 		case ValueOpcode::FPCmpClass32: {
 			const auto mask = Arg(inst, 1);
 			if (!IsImmediate(mask, Type::U32)) {
@@ -1082,7 +1127,8 @@ private:
 
 } // namespace
 
-void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
+void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size,
+                             bool fold_implied_selects) {
 	FoldWorklist worklist;
 	LaneMaskProjection mask_projection(worklist);
 	size_t instruction_count = 0;
@@ -1104,7 +1150,8 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 				operands.clear();
 				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) operands.push_back(inst->Arg(arg));
 				mask_projection.Fold(*inst, wave_size);
-				FoldInstruction(*inst->Parent(), location.instruction, worklist);
+				FoldInstruction(*inst->Parent(), location.instruction, worklist,
+				                fold_implied_selects);
 				bool changed = opcode != inst->GetOpcode() || operands.size() != inst->NumArgs();
 				for (size_t arg = 0; !changed && arg < operands.size(); ++arg)
 					changed = operands[arg] != inst->Arg(arg);

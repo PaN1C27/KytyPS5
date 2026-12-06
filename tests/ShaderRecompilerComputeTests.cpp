@@ -32986,23 +32986,26 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
 
   std::vector<u32> code;
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 7);
+  AppendVMovU32(&code, 30, 0);
+  AppendBufferLoadDword(&code, 12, 30); // Runtime inputs prevent folding.
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
-  AppendStoreVgpr(&code, 10, 0);
+  AppendStoreVgpr(&code, 10, 2);
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 64);
+  AppendVMovU32(&code, 30, sizeof(u32));
+  AppendBufferLoadDword(&code, 12, 30);
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
-  AppendStoreVgpr(&code, 10, 1);
+  AppendStoreVgpr(&code, 10, 3);
   AppendEnd(&code);
 
   TestCase test;
   test.name = "Vop2SdwaMinU32PreservesWordDestination";
   test.code = code;
-  test.expected = {0xa1b20007u, 0xa1b2001fu};
-  test.opcodes = {O::V_MOV_B32, O::V_MIN_U32, O::BUFFER_STORE_DWORD,
-                  O::S_ENDPGM};
+  test.initial = {7u, 64u, 0u, 0u};
+  test.expected = {7u, 64u, 0xa1b20007u, 0xa1b2001fu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MIN_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {" UMin ", "OpSelect"};
   return test;
 }
@@ -33042,19 +33045,21 @@ TestCase VectorVop3LshrrevB64Captured() {
   std::vector<u32> code;
   AppendSMovLiteral(&code, 106, 0x89abcdefu);
   AppendSMovLiteral(&code, 107, 0x01234567u);
-  AppendVMovU32(&code, 12, 68);
+  AppendVMovU32(&code, 30, 0);
+  AppendBufferLoadDword(&code, 12, 30); // Runtime shift count prevents folding.
   code.push_back(0xd7000001u);
   code.push_back(0x0000d50cu); // v_lshrrev_b64 v[1:2], v12, vcc
-  AppendStoreVgpr(&code, 1, 0);
-  AppendStoreVgpr(&code, 2, 1);
+  AppendStoreVgpr(&code, 1, 1);
+  AppendStoreVgpr(&code, 2, 2);
   AppendEnd(&code);
 
   TestCase test;
   test.name = "VectorVop3LshrrevB64Captured";
   test.code = std::move(code);
-  test.expected = {0x789abcdeu, 0x00123456u};
-  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_LSHRREV_B64,
-                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.initial = {68u, 0u, 0u};
+  test.expected = {68u, 0x789abcdeu, 0x00123456u};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::BUFFER_LOAD_DWORD,
+                  O::V_LSHRREV_B64, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {"OpShiftRightLogical"};
   return test;
 }
@@ -45564,6 +45569,94 @@ void CheckWave64WholeWaveResults() {
   Require(test.name, "whole-wave first-lane reuse",
           CountText(emulated_text, "OpGroupNonUniformShuffle ") == 6,
           "emulated halves repeated the first-active-lane broadcast");
+}
+
+void CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // s20 = 0 (loop counter), v1 = 100.0f (real loop-carried accumulator),
+  // v6 = float(lane), v7 = 2.0f, v8 = 1.0f.
+  code.push_back(EncodeSMovB32(20, InlineU32(0)));
+  AppendVMovLiteral(&code, 1, std::bit_cast<u32>(100.0f));
+  code.push_back(EncodeVop1(0x06, 6, Vgpr(0)));
+  AppendVMovLiteral(&code, 7, std::bit_cast<u32>(2.0f));
+  AppendVMovLiteral(&code, 8, std::bit_cast<u32>(1.0f));
+
+  const auto loop_head = code.size();
+  // vcc = (s20 < v0), save EXEC into s[10:11] and narrow EXEC &= vcc.
+  code.push_back(EncodeVopc(0xc1, 20, 0));
+  code.push_back(EncodeSop1(0x24, 10, 106));
+  // Temp float chain v2 -> v3 -> v4 used only under active EXEC.
+  code.push_back(EncodeVop2(0x08, 2, Vgpr(6), 7)); // v2 = 2.0f * lane
+  code.push_back(EncodeVop2(0x03, 3, Vgpr(2), 8)); // v3 = 2.0f * lane + 1.0f
+  code.push_back(EncodeVop2(0x08, 4, Vgpr(3), 7)); // v4 = 4.0f * lane + 2.0f
+  // Real loop-carried accumulator v1 += v4 (only active lanes accumulate).
+  code.push_back(EncodeVop2(0x03, 1, Vgpr(1), 4));
+  // Store temp v4 at out[lane] under narrowed EXEC.
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+  // Restore EXEC, increment s20, loop while s20 < 4.
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  code.push_back(EncodeSop2(0x00, 20, 20, InlineU32(1)));
+  code.push_back(EncodeSopc(0x0a, 20, InlineU32(4)));
+  const auto branch_offset =
+      static_cast<int32_t>(loop_head) - static_cast<int32_t>(code.size()) - 1;
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(branch_offset)));
+
+  // Store final accumulator v1 at out[64 + lane] with all 64 lanes active.
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 64);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators";
+  test.code = std::move(code);
+  test.initial.resize(128, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    const float per_iter = 4.0f * static_cast<float>(lane) + 2.0f;
+    test.expected.push_back(lane == 0u ? 0u : std::bit_cast<u32>(per_iter));
+  }
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    const u32 active_iters = std::min(lane, 4u);
+    const float per_iter = 4.0f * static_cast<float>(lane) + 2.0f;
+    const float acc = 100.0f + static_cast<float>(active_iters) * per_iter;
+    test.expected.push_back(std::bit_cast<u32>(acc));
+  }
+  test.opcodes = {O::S_MOV_B32,       O::V_MOV_B32,          O::V_CVT_F32_U32,
+                  O::V_CMP_LT_U32,    O::S_AND_SAVEEXEC_B64, O::V_MUL_F32,
+                  O::V_ADD_F32,       O::BUFFER_STORE_DWORD, O::S_MOV_B64,
+                  O::S_ADD_U32,       O::S_CMP_LT_U32,       O::S_CBRANCH_SCC1,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+
+  // Verify SPIR-V drops the temp chain's phantom OpPhi, OpSelect, and OpBitcast round-trips
+  // while preserving the real loop-carried accumulator.
+  const auto emulated = CompileCase(test, 32);
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+  std::string emulated_text;
+  Require(test.name, "disassembly", tools.Disassemble(emulated.spirv, &emulated_text),
+          "failed to disassemble masked loop shader");
+  const auto select_count = CountText(emulated_text, "OpSelect ");
+  const auto phi_count = CountText(emulated_text, "OpPhi ");
+  const auto bitcast_count = CountText(emulated_text, "OpBitcast ");
+  // 2 OpSelect for the live wave64 v1 accumulator + 4 for the two wave64 store address overflow clamps.
+  Require(test.name, "temp select elimination", select_count <= 6u,
+          "expected temp chain OpSelect instructions to be eliminated, got " +
+              std::to_string(select_count));
+  // 2 OpPhi for the loop counter s20 + 2 for the live wave64 v1 accumulator.
+  Require(test.name, "phantom phi elimination", phi_count <= 4u,
+          "expected phantom loop-carried OpPhi instructions to be eliminated, got " +
+              std::to_string(phi_count));
+  // 2 OpBitcast for storing v4 + 4 for loading/storing the live wave64 v1 accumulator.
+  Require(test.name, "bitcast cancellation", bitcast_count <= 6u,
+          "expected intermediate OpBitcast round-trips to cancel, got " +
+              std::to_string(bitcast_count));
+
+  // Verify bit-exact GPU execution across all 64 lanes.
+  RunCase(&vulkan, test);
 }
 
 TestCase WaveLdsWithoutBarrier(u32 wave_size, bool storage_lds = false) {
@@ -63351,8 +63444,9 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--wave64-only") == 0) {
     CheckWave64WholeWaveResults();
-  CheckWaveLdsWithoutBarrierBarrierCount();
+    CheckWaveLdsWithoutBarrierBarrierCount();
     VulkanHarness vulkan;
+    CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(vulkan);
     RunCase(&vulkan, Wave32VccMasksPreserveOtherHalf());
     RunCase(&vulkan, DsPermuteWave64UsesIndependentHalves());
     RunCase(&vulkan, DsBpermuteWave64UsesIndependentHalves());
@@ -64251,6 +64345,7 @@ int main(int argc, char **argv) {
   CheckFiniteInlineSamplerPhi(vulkan);
   CheckSamplerCandidateTables(vulkan);
   CheckWave64WholeWaveResults();
+  CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(vulkan);
   CheckWaveLdsWithoutBarrierBarrierCount();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();

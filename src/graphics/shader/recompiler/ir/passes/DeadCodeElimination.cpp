@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -640,6 +642,735 @@ bool FoldDominatedBranchConditions(const BlockList& blocks) {
 		changed = true;
 	}
 	return changed;
+}
+
+bool ImpliesU1(Value premise, Value conclusion, uint32_t depth) {
+	premise    = premise.Resolve();
+	conclusion = conclusion.Resolve();
+	if (premise.IsEmpty() || conclusion.IsEmpty() || premise.GetType() != Type::U1 ||
+	    conclusion.GetType() != Type::U1) {
+		return false;
+	}
+	if (premise == conclusion) {
+		return true;
+	}
+	if ((conclusion.IsImmediate() && conclusion.U1()) ||
+	    (premise.IsImmediate() && !premise.U1())) {
+		return true;
+	}
+	if (depth >= 8u) {
+		return false;
+	}
+	const auto* pi = premise.TryInstruction();
+	const auto* ci = conclusion.TryInstruction();
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalAnd) {
+		if (ImpliesU1(pi->Arg(0), conclusion, depth + 1u) ||
+		    ImpliesU1(pi->Arg(1), conclusion, depth + 1u)) {
+			return true;
+		}
+	}
+	if (ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalOr) {
+		if (ImpliesU1(premise, ci->Arg(0), depth + 1u) ||
+		    ImpliesU1(premise, ci->Arg(1), depth + 1u)) {
+			return true;
+		}
+	}
+	if (ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalAnd) {
+		if (ImpliesU1(premise, ci->Arg(0), depth + 1u) &&
+		    ImpliesU1(premise, ci->Arg(1), depth + 1u)) {
+			return true;
+		}
+	}
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalOr) {
+		if (ImpliesU1(pi->Arg(0), conclusion, depth + 1u) &&
+		    ImpliesU1(pi->Arg(1), conclusion, depth + 1u)) {
+			return true;
+		}
+	}
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalNot && ci != nullptr &&
+	    ci->GetOpcode() == ValueOpcode::LogicalNot) {
+		return ImpliesU1(ci->Arg(0), pi->Arg(0), depth + 1u);
+	}
+	return false;
+}
+
+bool ImpliesNotU1(Value premise, Value conclusion, uint32_t depth) {
+	premise    = premise.Resolve();
+	conclusion = conclusion.Resolve();
+	if (premise.IsEmpty() || conclusion.IsEmpty() || premise.GetType() != Type::U1 ||
+	    conclusion.GetType() != Type::U1) {
+		return false;
+	}
+	if ((premise.IsImmediate() && !premise.U1()) ||
+	    (conclusion.IsImmediate() && !conclusion.U1())) {
+		return true;
+	}
+	if (depth >= 8u) {
+		return false;
+	}
+	const auto* pi = premise.TryInstruction();
+	const auto* ci = conclusion.TryInstruction();
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalNot &&
+	    ImpliesU1(conclusion, pi->Arg(0), depth + 1u)) {
+		return true;
+	}
+	if (ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalNot &&
+	    ImpliesU1(premise, ci->Arg(0), depth + 1u)) {
+		return true;
+	}
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalAnd) {
+		if (ImpliesNotU1(pi->Arg(0), conclusion, depth + 1u) ||
+		    ImpliesNotU1(pi->Arg(1), conclusion, depth + 1u)) {
+			return true;
+		}
+	}
+	if (ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalAnd) {
+		if (ImpliesNotU1(premise, ci->Arg(0), depth + 1u) ||
+		    ImpliesNotU1(premise, ci->Arg(1), depth + 1u)) {
+			return true;
+		}
+	}
+	if (pi != nullptr && pi->GetOpcode() == ValueOpcode::LogicalOr) {
+		if (ImpliesNotU1(pi->Arg(0), conclusion, depth + 1u) &&
+		    ImpliesNotU1(pi->Arg(1), conclusion, depth + 1u)) {
+			return true;
+		}
+	}
+	if (ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalOr) {
+		if (ImpliesNotU1(premise, ci->Arg(0), depth + 1u) &&
+		    ImpliesNotU1(premise, ci->Arg(1), depth + 1u)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+namespace {
+
+enum class ObsKind : uint8_t { Bottom, Mask, Top };
+
+struct ObsMask {
+	ObsKind kind = ObsKind::Bottom;
+	Value   mask {};
+
+	bool operator==(const ObsMask& other) const {
+		if (kind != other.kind) {
+			return false;
+		}
+		return kind != ObsKind::Mask || mask == other.mask;
+	}
+};
+
+ObsMask MakeObsMask(Value m) {
+	m = m.Resolve();
+	if (m.IsEmpty() || m.GetType() != Type::U1) {
+		return {ObsKind::Top, {}};
+	}
+	if (m.IsImmediate()) {
+		return m.U1() ? ObsMask {ObsKind::Top, {}} : ObsMask {ObsKind::Bottom, {}};
+	}
+	return {ObsKind::Mask, m};
+}
+
+ObsMask JoinObs(ObsMask a, ObsMask b) {
+	if (a.kind == ObsKind::Bottom) return b;
+	if (b.kind == ObsKind::Bottom) return a;
+	if (a.kind == ObsKind::Top || b.kind == ObsKind::Top) return {ObsKind::Top, {}};
+	if (ImpliesU1(a.mask, b.mask)) return b;
+	if (ImpliesU1(b.mask, a.mask)) return a;
+	return {ObsKind::Top, {}};
+}
+
+ObsMask MeetMask(ObsMask a, Value cond) {
+	cond = cond.Resolve();
+	if (a.kind == ObsKind::Bottom) return {ObsKind::Bottom, {}};
+	if (cond.IsEmpty() || cond.GetType() != Type::U1) return a;
+	if (cond.IsImmediate()) return cond.U1() ? a : ObsMask {ObsKind::Bottom, {}};
+	if (a.kind == ObsKind::Top) return {ObsKind::Mask, cond};
+	if (ImpliesNotU1(a.mask, cond)) return {ObsKind::Bottom, {}};
+	if (ImpliesU1(a.mask, cond)) return a;
+	return {ObsKind::Mask, cond};
+}
+
+ObsMask MeetNotMask(ObsMask a, Value cond) {
+	cond = cond.Resolve();
+	if (a.kind == ObsKind::Bottom) return {ObsKind::Bottom, {}};
+	if (cond.IsEmpty() || cond.GetType() != Type::U1) return a;
+	if (cond.IsImmediate()) return cond.U1() ? ObsMask {ObsKind::Bottom, {}} : a;
+	const auto* ci     = cond.TryInstruction();
+	const bool  is_not = ci != nullptr && ci->GetOpcode() == ValueOpcode::LogicalNot;
+	if (a.kind == ObsKind::Mask) {
+		if (ImpliesU1(a.mask, cond)) return {ObsKind::Bottom, {}};
+		if (ImpliesNotU1(a.mask, cond)) return a;
+	}
+	if (is_not) {
+		return MakeObsMask(ci->Arg(0));
+	}
+	return {ObsKind::Top, {}};
+}
+
+bool IsSelectOpcode(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::SelectU1:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::SelectF64: return true;
+		default: return false;
+	}
+}
+
+bool IsLaneLocalMaskTransparent(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::Phi:
+		case ValueOpcode::Identity:
+		case ValueOpcode::BitCastU16F16:
+		case ValueOpcode::BitCastF16U16:
+		case ValueOpcode::BitCastU32F32:
+		case ValueOpcode::BitCastF32U32:
+		case ValueOpcode::BitCastU64F64:
+		case ValueOpcode::BitCastF64U64:
+		case ValueOpcode::ConvertU16U32:
+		case ValueOpcode::ConvertU32U16:
+		case ValueOpcode::ConvertU8U32:
+		case ValueOpcode::ConvertU32U8:
+		case ValueOpcode::ConvertF32F16:
+		case ValueOpcode::ConvertF16F32:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertF32S32:
+		case ValueOpcode::ConvertF64S32:
+		case ValueOpcode::ConvertF32F64:
+		case ValueOpcode::ConvertF64F32:
+		case ValueOpcode::ConvertF32U32:
+		case ValueOpcode::ConvertF64U32:
+		case ValueOpcode::CompositeConstructU64:
+		case ValueOpcode::CompositeConstructU32x2:
+		case ValueOpcode::CompositeConstructU32x3:
+		case ValueOpcode::CompositeConstructF32x2:
+		case ValueOpcode::CompositeConstructU32x4:
+		case ValueOpcode::CompositeExtractU64:
+		case ValueOpcode::CompositeExtractU32x2:
+		case ValueOpcode::CompositeExtractU32x3:
+		case ValueOpcode::CompositeExtractU32x4:
+		case ValueOpcode::PackHalf2x16:
+		case ValueOpcode::PackSnorm2x16:
+		case ValueOpcode::PackUnorm2x16:
+		case ValueOpcode::PackFloat2x16Rtz:
+		case ValueOpcode::MakeImageAddress:
+		case ValueOpcode::Bvh8Extract:
+		case ValueOpcode::FPAbs32:
+		case ValueOpcode::FPNeg32:
+		case ValueOpcode::FPSaturate32:
+		case ValueOpcode::BitFieldInsert:
+		case ValueOpcode::BitFieldUExtract:
+		case ValueOpcode::BitFieldSExtract:
+		case ValueOpcode::IAdd32:
+		case ValueOpcode::IAdd64:
+		case ValueOpcode::ISub32:
+		case ValueOpcode::ISub64:
+		case ValueOpcode::IMul32:
+		case ValueOpcode::SMulHi:
+		case ValueOpcode::UMulHi:
+		case ValueOpcode::IAbs32:
+		case ValueOpcode::ShiftLeftLogical32:
+		case ValueOpcode::ShiftLeftLogical64:
+		case ValueOpcode::ShiftRightLogical32:
+		case ValueOpcode::ShiftRightLogical64:
+		case ValueOpcode::ShiftRightArithmetic32:
+		case ValueOpcode::ShiftRightArithmetic64:
+		case ValueOpcode::BitwiseAnd32:
+		case ValueOpcode::BitwiseAnd64:
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+		case ValueOpcode::BitwiseNot32:
+		case ValueOpcode::BitReverse32:
+		case ValueOpcode::BitCount32:
+		case ValueOpcode::FindUMsb32:
+		case ValueOpcode::FindILsb32:
+		case ValueOpcode::SMin32:
+		case ValueOpcode::UMin32:
+		case ValueOpcode::SMax32:
+		case ValueOpcode::UMax32:
+		case ValueOpcode::SMinTri32:
+		case ValueOpcode::UMinTri32:
+		case ValueOpcode::SMaxTri32:
+		case ValueOpcode::UMaxTri32:
+		case ValueOpcode::SMedTri32:
+		case ValueOpcode::UMedTri32:
+		case ValueOpcode::SLessThan32:
+		case ValueOpcode::SLessThan64:
+		case ValueOpcode::SLessThanEqual64:
+		case ValueOpcode::ULessThanEqual64:
+		case ValueOpcode::UGreaterThanEqual64:
+		case ValueOpcode::ULessThan32:
+		case ValueOpcode::ULessThan64:
+		case ValueOpcode::IEqual32:
+		case ValueOpcode::IEqual64:
+		case ValueOpcode::SLessThanEqual32:
+		case ValueOpcode::ULessThanEqual32:
+		case ValueOpcode::SGreaterThan32:
+		case ValueOpcode::UGreaterThan32:
+		case ValueOpcode::UGreaterThan64:
+		case ValueOpcode::INotEqual32:
+		case ValueOpcode::INotEqual64:
+		case ValueOpcode::SGreaterThanEqual32:
+		case ValueOpcode::UGreaterThanEqual32:
+		case ValueOpcode::LogicalOr:
+		case ValueOpcode::LogicalAnd:
+		case ValueOpcode::LogicalXor:
+		case ValueOpcode::LogicalNot:
+		case ValueOpcode::FPOrdEqual32:
+		case ValueOpcode::FPOrdEqual64:
+		case ValueOpcode::FPOrdLessThanEqual64:
+		case ValueOpcode::FPOrdGreaterThanEqual64:
+		case ValueOpcode::FPOrdNotEqual64:
+		case ValueOpcode::FPOrdLessThan64:
+		case ValueOpcode::FPOrdGreaterThan64:
+		case ValueOpcode::FPUnordEqual64:
+		case ValueOpcode::FPUnordNotEqual64:
+		case ValueOpcode::FPUnordLessThan64:
+		case ValueOpcode::FPUnordGreaterThan64:
+		case ValueOpcode::FPUnordLessThanEqual64:
+		case ValueOpcode::FPUnordGreaterThanEqual64:
+		case ValueOpcode::FPUnordEqual32:
+		case ValueOpcode::FPOrdNotEqual32:
+		case ValueOpcode::FPUnordNotEqual32:
+		case ValueOpcode::FPOrdLessThan32:
+		case ValueOpcode::FPUnordLessThan32:
+		case ValueOpcode::FPOrdGreaterThan32:
+		case ValueOpcode::FPUnordGreaterThan32:
+		case ValueOpcode::FPOrdLessThanEqual32:
+		case ValueOpcode::FPUnordLessThanEqual32:
+		case ValueOpcode::FPOrdGreaterThanEqual32:
+		case ValueOpcode::FPUnordGreaterThanEqual32:
+		case ValueOpcode::FPIsNan32:
+		case ValueOpcode::FPIsNan64:
+		case ValueOpcode::FPCmpClass32:
+		case ValueOpcode::FPCmpClass16:
+		case ValueOpcode::FPAdd32:
+		case ValueOpcode::FPSub32:
+		case ValueOpcode::FPFma32:
+		case ValueOpcode::FPMad32:
+		case ValueOpcode::FPMul32:
+		case ValueOpcode::FPAdd64:
+		case ValueOpcode::FPMul64:
+		case ValueOpcode::FPFma64:
+		case ValueOpcode::FPRecip64:
+		case ValueOpcode::FPMin32:
+		case ValueOpcode::FPMax32:
+		case ValueOpcode::FPMin64:
+		case ValueOpcode::FPMax64:
+		case ValueOpcode::FPMinTri32:
+		case ValueOpcode::FPMaxTri32:
+		case ValueOpcode::FPMedTri32:
+		case ValueOpcode::FPRecip32:
+		case ValueOpcode::FPRecipIFlag32:
+		case ValueOpcode::FPRecipSqrt32:
+		case ValueOpcode::FPSqrt:
+		case ValueOpcode::FPSin:
+		case ValueOpcode::FPCos:
+		case ValueOpcode::FPExp2:
+		case ValueOpcode::FPLog2:
+		case ValueOpcode::FPLdexp:
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPFloor64:
+		case ValueOpcode::FPCeil64:
+		case ValueOpcode::FPTrunc64:
+		case ValueOpcode::FPFract32:
+		case ValueOpcode::FPFract64: return true;
+		default: return false;
+	}
+}
+
+bool PredicatedExecRange(const Inst& inst, std::span<const MemoryInfo> memory_info,
+                         size_t& first_guarded, size_t& exec_index) {
+	if (inst.NumArgs() < 2u) {
+		return false;
+	}
+	exec_index = inst.NumArgs() - 1u;
+	switch (inst.GetOpcode()) {
+		case ValueOpcode::LoadAddressU8:
+		case ValueOpcode::LoadAddressU16:
+		case ValueOpcode::LoadAddressU32:
+		case ValueOpcode::StoreAddressU8:
+		case ValueOpcode::StoreAddressU16:
+		case ValueOpcode::StoreAddressU32: {
+			// ScalarAddress loads (s_load_dword) ignore EXEC and execute unconditionally.
+			const auto mem_idx = inst.Flags<MemoryFlags>().index;
+			if (mem_idx >= memory_info.size() ||
+			    memory_info[mem_idx].kind == ResourceKind::ScalarAddress) {
+				return false;
+			}
+			first_guarded = 1u;
+			return true;
+		}
+		case ValueOpcode::LoadBufferU8:
+		case ValueOpcode::LoadBufferU16:
+		case ValueOpcode::LoadBufferU32:
+		case ValueOpcode::LoadBufferU32x2:
+		case ValueOpcode::LoadBufferU32x3:
+		case ValueOpcode::LoadBufferU32x4:
+		case ValueOpcode::StoreBufferU8:
+		case ValueOpcode::StoreBufferU16:
+		case ValueOpcode::StoreBufferU32:
+		case ValueOpcode::StoreBufferU32x2:
+		case ValueOpcode::StoreBufferU32x3:
+		case ValueOpcode::StoreBufferU32x4:
+		case ValueOpcode::BufferAtomicSwap32:
+		case ValueOpcode::BufferAtomicCmpSwap32:
+		case ValueOpcode::BufferAtomicSwap64:
+		case ValueOpcode::BufferAtomicIAdd32:
+		case ValueOpcode::BufferAtomicIAdd64:
+		case ValueOpcode::BufferAtomicISub32:
+		case ValueOpcode::BufferAtomicSMin32:
+		case ValueOpcode::BufferAtomicUMin32:
+		case ValueOpcode::BufferAtomicUMin64:
+		case ValueOpcode::BufferAtomicSMax32:
+		case ValueOpcode::BufferAtomicUMax32:
+		case ValueOpcode::BufferAtomicAnd32:
+		case ValueOpcode::BufferAtomicAnd64:
+		case ValueOpcode::BufferAtomicOr32:
+		case ValueOpcode::BufferAtomicOr64:
+		case ValueOpcode::BufferAtomicXor32:
+		case ValueOpcode::BufferAtomicFMin32:
+		case ValueOpcode::BufferAtomicFMax32:
+		case ValueOpcode::ImageRead:
+		case ValueOpcode::ImageWrite:
+		case ValueOpcode::ImageAtomicCompareSwap32:
+		case ValueOpcode::ImageAtomicSwap32:
+		case ValueOpcode::ImageAtomicSwap64:
+		case ValueOpcode::ImageAtomicIAdd32:
+		case ValueOpcode::ImageAtomicIAdd64:
+		case ValueOpcode::ImageAtomicSMin32:
+		case ValueOpcode::ImageAtomicUMin32:
+		case ValueOpcode::ImageAtomicUMin64:
+		case ValueOpcode::ImageAtomicSMax32:
+		case ValueOpcode::ImageAtomicUMax32:
+		case ValueOpcode::ImageAtomicUMax64:
+		case ValueOpcode::ImageAtomicAnd32:
+		case ValueOpcode::ImageAtomicAnd64:
+		case ValueOpcode::ImageAtomicOr32:
+		case ValueOpcode::ImageAtomicOr64:
+		case ValueOpcode::ImageAtomicXor32:
+		case ValueOpcode::ImageAtomicXor64:
+		case ValueOpcode::ImageAtomicFMin32:
+		case ValueOpcode::ImageAtomicFMax32:
+		case ValueOpcode::BvhIntersect:
+		case ValueOpcode::Bvh8Intersect:
+			first_guarded = 1u;
+			return true;
+		case ValueOpcode::LoadDeviceAddressU32:
+		case ValueOpcode::LoadSharedU8:
+		case ValueOpcode::LoadSharedU16:
+		case ValueOpcode::LoadSharedU32:
+		case ValueOpcode::LoadSharedU32x2:
+		case ValueOpcode::LoadSharedU32x3:
+		case ValueOpcode::LoadSharedU32x4:
+		case ValueOpcode::WriteSharedU8:
+		case ValueOpcode::WriteSharedU16:
+		case ValueOpcode::WriteSharedU32:
+		case ValueOpcode::WriteSharedU32x2:
+		case ValueOpcode::WriteSharedU32x3:
+		case ValueOpcode::WriteSharedU32x4:
+		case ValueOpcode::SharedAtomicFMin32:
+		case ValueOpcode::SharedAtomicFMax32:
+		case ValueOpcode::SharedAtomicSwap32:
+		case ValueOpcode::SharedAtomicIAdd32:
+		case ValueOpcode::SharedAtomicIAdd64:
+		case ValueOpcode::SharedAtomicISub32:
+		case ValueOpcode::SharedAtomicInc32:
+		case ValueOpcode::SharedAtomicDec32:
+		case ValueOpcode::SharedAtomicSMin32:
+		case ValueOpcode::SharedAtomicUMin32:
+		case ValueOpcode::SharedAtomicSMax32:
+		case ValueOpcode::SharedAtomicUMax32:
+		case ValueOpcode::SharedAtomicUMax64:
+		case ValueOpcode::SharedAtomicCmpSwap32:
+		case ValueOpcode::SharedAtomicCmpSwap64:
+		case ValueOpcode::SharedAtomicAnd32:
+		case ValueOpcode::SharedAtomicOr32:
+		case ValueOpcode::SharedAtomicOr64:
+		case ValueOpcode::SharedAtomicXor32:
+		case ValueOpcode::SharedAtomicMaskedOr32:
+		case ValueOpcode::SetAttribute:
+		case ValueOpcode::GetTessellationAttribute:
+		case ValueOpcode::SetTessellationAttribute:
+		case ValueOpcode::RayQueryInitialize:
+		case ValueOpcode::BvhStack:
+			first_guarded = 0u;
+			return true;
+		default: return false;
+	}
+}
+
+ObsMask OperandObsMask(const Inst& u, ObsMask u_obs, size_t arg_idx,
+                       std::span<const MemoryInfo> memory_info) {
+	if (u_obs.kind == ObsKind::Bottom) {
+		return {ObsKind::Bottom, {}};
+	}
+	if (IsSelectOpcode(u.GetOpcode())) {
+		if (arg_idx == 1u) return MeetMask(u_obs, u.Arg(0));
+		if (arg_idx == 2u) return MeetNotMask(u_obs, u.Arg(0));
+		return u_obs;
+	}
+	if (IsLaneLocalMaskTransparent(u.GetOpcode())) {
+		return u_obs;
+	}
+	size_t first_guarded = 0u;
+	size_t exec_idx      = 0u;
+	if (PredicatedExecRange(u, memory_info, first_guarded, exec_idx)) {
+		// Any live predicated memory/image/BVH op executes on all lanes where its own
+		// exec_idx predicate is true (even if its result is only consumed under a narrower mask).
+		if (arg_idx == exec_idx) return {ObsKind::Top, {}};
+		if (arg_idx >= first_guarded && arg_idx < exec_idx) {
+			return MakeObsMask(u.Arg(exec_idx));
+		}
+		return {ObsKind::Top, {}};
+	}
+	return {ObsKind::Top, {}};
+}
+
+} // namespace
+
+bool SimplifyLaneMasks(const Program& program) {
+	const auto&                       blocks      = program.blocks;
+	const std::span<const MemoryInfo> memory_info = program.memory_info;
+	const size_t                      n           = blocks.size();
+	if (n == 0u) {
+		return false;
+	}
+	bool has_select = false;
+	for (const auto* block: blocks) {
+		if (block == nullptr || block->terminator.kind == CFG::TerminatorKind::IndirectBranch) {
+			return false;
+		}
+		if (!has_select) {
+			for (const auto& inst: *block) {
+				if (IsSelectOpcode(inst.GetOpcode())) {
+					has_select = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!has_select) {
+		return false;
+	}
+
+	std::unordered_map<const Block*, size_t> block_index;
+	block_index.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		block_index.emplace(blocks[i], i);
+	}
+
+	const size_t          words = (n + 63u) / 64u;
+	std::vector<bool>     reachable(n, false);
+	std::vector<uint64_t> dom(n * words, 0u);
+	reachable[0] = true;
+	dom[0]       = 1u;
+
+	std::vector<uint64_t> intersected(words);
+	bool                  dom_changed = true;
+	while (dom_changed) {
+		dom_changed = false;
+		for (size_t i = 1; i < n; ++i) {
+			const auto* block    = blocks[i];
+			bool        has_pred = false;
+			for (const auto* pred: block->ImmPredecessors()) {
+				const auto found = block_index.find(pred);
+				if (found == block_index.end()) {
+					continue;
+				}
+				const size_t p = found->second;
+				if (!reachable[p]) {
+					continue;
+				}
+				if (!has_pred) {
+					std::copy_n(&dom[p * words], words, intersected.data());
+					has_pred = true;
+				} else {
+					for (size_t w = 0; w < words; ++w) {
+						intersected[w] &= dom[p * words + w];
+					}
+				}
+			}
+			if (!has_pred) {
+				continue;
+			}
+			intersected[i / 64u] |= uint64_t {1} << (i % 64u);
+			if (!reachable[i] ||
+			    !std::equal(intersected.begin(), intersected.end(), &dom[i * words])) {
+				reachable[i] = true;
+				std::copy(intersected.begin(), intersected.end(), &dom[i * words]);
+				dom_changed = true;
+			}
+		}
+	}
+
+	const auto dominates_block = [&](size_t a, size_t b) {
+		return reachable[a] && reachable[b] &&
+		       ((dom[b * words + (a / 64u)] >> (a % 64u)) & 1u) != 0u;
+	};
+
+	std::unordered_map<const Inst*, uint32_t> inst_id;
+	std::unordered_map<const Inst*, uint32_t> inst_pos;
+	size_t                                    total_insts = 0u;
+	for (size_t i = 0; i < n; ++i) {
+		if (reachable[i]) {
+			total_insts += blocks[i]->Instructions().size();
+		}
+	}
+	inst_id.reserve(total_insts);
+	inst_pos.reserve(total_insts);
+	uint32_t next_id = 0u;
+	for (size_t i = 0; i < n; ++i) {
+		if (!reachable[i]) {
+			continue;
+		}
+		uint32_t pos = 0u;
+		for (const auto& inst: *blocks[i]) {
+			inst_id.emplace(&inst, next_id++);
+			inst_pos.emplace(&inst, pos++);
+		}
+	}
+
+	const auto dominates_value = [&](Value mask, const Inst* dst) {
+		mask = mask.Resolve();
+		if (mask.IsImmediate()) {
+			return true;
+		}
+		const auto* mi = mask.TryInstruction();
+		if (mi == nullptr || mi->Parent() == nullptr || dst == nullptr || dst->Parent() == nullptr) {
+			return false;
+		}
+		const auto m_found = block_index.find(mi->Parent());
+		const auto d_found = block_index.find(dst->Parent());
+		if (m_found == block_index.end() || d_found == block_index.end()) {
+			return false;
+		}
+		const size_t mb = m_found->second;
+		const size_t db = d_found->second;
+		if (!reachable[mb] || !reachable[db]) {
+			return false;
+		}
+		if (dst->GetOpcode() == ValueOpcode::Phi) {
+			return mb != db && dominates_block(mb, db);
+		}
+		if (mb != db) {
+			return dominates_block(mb, db);
+		}
+		const auto mp = inst_pos.find(mi);
+		const auto dp = inst_pos.find(dst);
+		return mp != inst_pos.end() && dp != inst_pos.end() && mp->second < dp->second;
+	};
+
+	std::vector<ObsMask>      obs(next_id);
+	std::vector<uint8_t>      in_queue(next_id, 0u);
+	std::vector<const Inst*>  worklist;
+	worklist.reserve(next_id);
+
+	const auto propagate = [&](const Inst* dst, ObsMask contrib) {
+		if (dst == nullptr || dst->Parent() == nullptr || contrib.kind == ObsKind::Bottom) {
+			return;
+		}
+		const auto found = inst_id.find(dst);
+		if (found == inst_id.end()) {
+			return;
+		}
+		const uint32_t id = found->second;
+		if (contrib.kind == ObsKind::Mask && !dominates_value(contrib.mask, dst)) {
+			contrib = {ObsKind::Top, {}};
+		}
+		const auto joined = JoinObs(obs[id], contrib);
+		if (!(joined == obs[id])) {
+			obs[id] = joined;
+			if (!in_queue[id]) {
+				in_queue[id] = 1u;
+				worklist.push_back(dst);
+			}
+		}
+	};
+
+	for (size_t i = 0; i < n; ++i) {
+		if (!reachable[i]) {
+			continue;
+		}
+		for (const auto& inst: *blocks[i]) {
+			const bool external_or_unreachable_use = std::ranges::any_of(
+			    inst.Uses(), [&](const Use& use) {
+				    const auto* parent = use.user->Parent();
+				    if (parent == nullptr) {
+					    return true;
+				    }
+				    const auto found = block_index.find(parent);
+				    return found == block_index.end() || !reachable[found->second];
+			    });
+			if (inst.MayHaveSideEffects() || external_or_unreachable_use) {
+				propagate(&inst, {ObsKind::Top, {}});
+			}
+		}
+	}
+
+	while (!worklist.empty()) {
+		const auto* u  = worklist.back();
+		worklist.pop_back();
+		const uint32_t id = inst_id.at(u);
+		in_queue[id]      = 0u;
+		const auto u_obs  = obs[id];
+		for (size_t k = 0; k < u->NumArgs(); ++k) {
+			const auto  arg_mask = OperandObsMask(*u, u_obs, k, memory_info);
+			const auto* arg_inst = u->Arg(k).Resolve().TryInstruction();
+			if (arg_inst != nullptr) {
+				propagate(arg_inst, arg_mask);
+			}
+		}
+	}
+
+	std::vector<std::tuple<Inst*, size_t, Value>> rewrites;
+	for (size_t i = 0; i < n; ++i) {
+		if (!reachable[i]) {
+			continue;
+		}
+		for (auto& u: *blocks[i]) {
+			const auto u_obs = obs[inst_id.at(&u)];
+			if (u_obs.kind == ObsKind::Bottom || u.GetOpcode() == ValueOpcode::Identity ||
+			    u.GetOpcode() == ValueOpcode::Void) {
+				continue;
+			}
+			for (size_t k = 0; k < u.NumArgs(); ++k) {
+				const auto use_mask = OperandObsMask(u, u_obs, k, memory_info);
+				if (use_mask.kind != ObsKind::Mask) {
+					continue;
+				}
+				const Value original = u.Arg(k).Resolve();
+				Value       cur      = original;
+				for (uint32_t depth = 0; depth < 256u; ++depth) {
+					const auto* sel = cur.TryInstruction();
+					if (sel == nullptr || !IsSelectOpcode(sel->GetOpcode())) {
+						break;
+					}
+					if (ImpliesU1(use_mask.mask, sel->Arg(0))) {
+						cur = sel->Arg(1).Resolve();
+					} else if (ImpliesNotU1(use_mask.mask, sel->Arg(0))) {
+						cur = sel->Arg(2).Resolve();
+					} else {
+						break;
+					}
+				}
+				if (cur != original) {
+					rewrites.emplace_back(&u, k, cur);
+				}
+			}
+		}
+	}
+
+	for (const auto& [user, arg_idx, replacement]: rewrites) {
+		user->SetArg(arg_idx, replacement);
+	}
+	return !rewrites.empty();
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

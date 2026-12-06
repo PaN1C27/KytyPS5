@@ -724,6 +724,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			     stage, ir.shader_hash, traced);
 		}
 	}
+	IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
+	IR::RemoveIdentities(ir);
+	IR::EliminateDeadCode(ir.blocks);
+	for (uint32_t round = 0; round < 2u && IR::SimplifyLaneMasks(ir); ++round) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;

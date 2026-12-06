@@ -11239,6 +11239,359 @@ void TestInductivePhiFoldingPreservesSsaDominance() {
         "dominating Phi arm should still fold across an unreachable CFG edge");
 }
 
+void TestFoldSelectImpliedConditions() {
+  Fixture fixture;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto a = fixture.UserData(2);
+  const auto b = fixture.UserData(3);
+  const auto d = fixture.UserData(4);
+  const auto p = fixture.Emit(ValueOpcode::IEqual32, {ud0, Value(1u)});
+  const auto q = fixture.Emit(ValueOpcode::IEqual32, {ud1, Value(2u)});
+  const auto pq = fixture.Emit(ValueOpcode::LogicalAnd, {p, q});
+  const auto not_p = fixture.Emit(ValueOpcode::LogicalNot, {p});
+
+  const auto inner1 = fixture.Emit(ValueOpcode::SelectU32, {p, b, d});
+  const auto s1 = fixture.Emit(ValueOpcode::SelectU32, {p, a, inner1});
+  const auto r1 = fixture.Emit(ValueOpcode::ReferenceU32, {s1});
+
+  const auto inner2 = fixture.Emit(ValueOpcode::SelectU32, {pq, b, d});
+  const auto s2 = fixture.Emit(ValueOpcode::SelectU32, {p, a, inner2});
+  const auto r2 = fixture.Emit(ValueOpcode::ReferenceU32, {s2});
+
+  const auto inner3 = fixture.Emit(ValueOpcode::SelectU32, {p, a, b});
+  const auto s3 = fixture.Emit(ValueOpcode::SelectU32, {pq, inner3, d});
+  const auto r3 = fixture.Emit(ValueOpcode::ReferenceU32, {s3});
+
+  const auto inner4 = fixture.Emit(ValueOpcode::SelectU32, {p, b, d});
+  const auto s4 = fixture.Emit(ValueOpcode::SelectU32, {not_p, a, inner4});
+  const auto r4 = fixture.Emit(ValueOpcode::ReferenceU32, {s4});
+
+  const auto inner5 = fixture.Emit(ValueOpcode::SelectU32, {not_p, a, b});
+  const auto s5 = fixture.Emit(ValueOpcode::SelectU32, {pq, inner5, d});
+  const auto r5 = fixture.Emit(ValueOpcode::ReferenceU32, {s5});
+
+  ConstantPropagationPass(fixture.program.blocks, 64, /*fold_implied_selects=*/true);
+  RemoveIdentities(fixture.program);
+  EliminateDeadCode(fixture.program.blocks);
+  ValidateProgram(fixture.program);
+
+  const auto check_sel = [](Value ref, Value expected_true, Value expected_false,
+                            const char *msg) {
+    const auto *sel = ref.TryInstruction()->Arg(0).Resolve().TryInstruction();
+    Check(sel != nullptr && sel->GetOpcode() == ValueOpcode::SelectU32, msg);
+    Check(sel->Arg(1).Resolve() == expected_true, msg);
+    Check(sel->Arg(2).Resolve() == expected_false, msg);
+  };
+  check_sel(r1, a, d, "Select(p, a, Select(p, b, d)) must fold false arm to d");
+  check_sel(r2, a, d, "Select(p, a, Select(p&q, b, d)) must fold false arm to d");
+  check_sel(r3, a, d, "Select(p&q, Select(p, a, b), d) must fold true arm to a");
+  check_sel(r4, a, b, "Select(!p, a, Select(p, b, d)) must fold false arm to b");
+  check_sel(r5, b, d, "Select(p&q, Select(!p, a, b), d) must fold true arm to b");
+}
+
+void TestSimplifyLaneMasksEliminatesIntermediateSelectsAndBitcasts() {
+  Fixture fixture;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto ud2 = fixture.UserData(2);
+  const auto exec = fixture.Emit(ValueOpcode::IEqual32, {ud0, Value(1u)});
+  const auto buf = fixture.Buffer({ud0, ud1, ud2, Value(0u)});
+  const auto mem = fixture.AddMemory({.kind = ResourceKind::Buffer}, 0);
+
+  const auto f0 = fixture.Emit(ValueOpcode::BitCastF32U32, {ud2});
+  const auto f1 = fixture.Emit(ValueOpcode::FPAdd32, {f0, Value::F32(1.0f)});
+  const auto u1 = fixture.Emit(ValueOpcode::BitCastU32F32, {f1});
+  const auto sel1 = fixture.Emit(ValueOpcode::SelectU32, {exec, u1, ud1});
+  const auto f2 = fixture.Emit(ValueOpcode::BitCastF32U32, {sel1});
+  const auto f3 = fixture.Emit(ValueOpcode::FPMul32, {f2, Value::F32(2.0f)});
+  const auto u2 = fixture.Emit(ValueOpcode::BitCastU32F32, {f3});
+  const auto sel2 = fixture.Emit(ValueOpcode::SelectU32, {exec, u2, sel1});
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+               {buf, Value(0u), Value(0u), Value(0u), sel2, exec}, mem);
+
+  for (uint32_t round = 0; round < 2u; ++round) {
+    if (!SimplifyLaneMasks(fixture.program)) {
+      break;
+    }
+    ConstantPropagationPass(fixture.program.blocks, 64, /*fold_implied_selects=*/true);
+    RemoveIdentities(fixture.program);
+    EliminateDeadCode(fixture.program.blocks);
+  }
+  ValidateProgram(fixture.program);
+
+  uint32_t selects = 0;
+  uint32_t bitcasts = 0;
+  for (const auto *blk : fixture.program.blocks) {
+    for (const auto &inst : *blk) {
+      if (inst.GetOpcode() == ValueOpcode::SelectU32) {
+        ++selects;
+      } else if (inst.GetOpcode() == ValueOpcode::BitCastF32U32 ||
+                 inst.GetOpcode() == ValueOpcode::BitCastU32F32) {
+        ++bitcasts;
+      }
+    }
+  }
+  Check(selects == 0u,
+        "SimplifyLaneMasks must eliminate redundant intermediate EXEC selects");
+  Check(bitcasts == 2u,
+        "Eliminating intermediate EXEC selects must let round-trip BitCast pairs fold");
+}
+
+void TestSimplifyLaneMasksEliminatesPhantomLoopPhi() {
+  Fixture fixture;
+  auto *entry = fixture.block;
+  auto *loop_hdr = fixture.AddBlock();
+  auto *loop_body = fixture.AddBlock();
+  auto *exit_blk = fixture.AddBlock();
+
+  entry->AddBranch(loop_hdr);
+  entry->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch,
+      .true_block = loop_hdr};
+  loop_body->AddBranch(loop_hdr);
+  loop_body->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch,
+      .true_block = loop_hdr};
+  exit_blk->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return};
+
+  fixture.block = entry;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto exec = fixture.Emit(ValueOpcode::IEqual32, {ud0, Value(1u)});
+  const auto buf = fixture.Buffer({ud0, ud1, Value(0u), Value(0u)});
+  const auto mem = fixture.AddMemory({.kind = ResourceKind::Buffer}, 0);
+
+  auto &ind = loop_hdr->AppendNewInst(ValueOpcode::Phi);
+  ind.SetFlags(Type::U32);
+  auto &phantom_phi = loop_hdr->AppendNewInst(ValueOpcode::Phi);
+  phantom_phi.SetFlags(Type::U32);
+  const auto loop_cond = fixture.Emit(ValueOpcode::ULessThan32,
+                                      {Value(&ind), Value(8u)}, 0, loop_hdr);
+  loop_hdr->AddBranch(loop_body);
+  loop_hdr->AddBranch(exit_blk);
+  loop_hdr->SetCondition(loop_cond);
+  loop_hdr->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch,
+      .true_block = loop_body,
+      .false_block = exit_blk};
+
+  fixture.block = loop_body;
+  const auto ind_next = fixture.Emit(ValueOpcode::IAdd32, {Value(&ind), Value(1u)});
+  const auto computed = fixture.Emit(ValueOpcode::IAdd32, {ud1, Value(&ind)});
+  const auto masked =
+      fixture.Emit(ValueOpcode::SelectU32, {exec, computed, Value(&phantom_phi)});
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+               {buf, Value(&ind), Value(0u), Value(0u), masked, exec}, mem);
+  ind.AddPhiOperand(entry, Value(0u));
+  ind.AddPhiOperand(loop_body, ind_next);
+  phantom_phi.AddPhiOperand(entry, Value(0u));
+  phantom_phi.AddPhiOperand(loop_body, masked);
+
+  for (uint32_t round = 0; round < 2u; ++round) {
+    if (!SimplifyLaneMasks(fixture.program)) {
+      break;
+    }
+    ConstantPropagationPass(fixture.program.blocks, 64, /*fold_implied_selects=*/true);
+    RemoveIdentities(fixture.program);
+    EliminateDeadCode(fixture.program.blocks);
+  }
+  ValidateProgram(fixture.program);
+
+  uint32_t phis = 0;
+  uint32_t selects = 0;
+  for (const auto *blk : fixture.program.blocks) {
+    for (const auto &inst : *blk) {
+      if (inst.GetOpcode() == ValueOpcode::Phi) {
+        ++phis;
+      } else if (inst.GetOpcode() == ValueOpcode::SelectU32) {
+        ++selects;
+      }
+    }
+  }
+  Check(phis == 1u, "SimplifyLaneMasks must eliminate phantom loop-carried Phi");
+  Check(selects == 0u, "SimplifyLaneMasks must eliminate phantom loop SelectU32");
+}
+
+void TestSimplifyLaneMasksPreservesLiveLoopCarriedPhi() {
+  Fixture fixture;
+  auto *entry = fixture.block;
+  auto *loop_hdr = fixture.AddBlock();
+  auto *loop_body = fixture.AddBlock();
+  auto *exit_blk = fixture.AddBlock();
+
+  entry->AddBranch(loop_hdr);
+  entry->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch,
+      .true_block = loop_hdr};
+  loop_body->AddBranch(loop_hdr);
+  loop_body->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch,
+      .true_block = loop_hdr};
+  exit_blk->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return};
+
+  fixture.block = entry;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto buf = fixture.Buffer({ud0, ud1, Value(0u), Value(0u)});
+  const auto mem = fixture.AddMemory({.kind = ResourceKind::Buffer}, 0);
+
+  auto &ind = loop_hdr->AppendNewInst(ValueOpcode::Phi);
+  ind.SetFlags(Type::U32);
+  auto &acc_phi = loop_hdr->AppendNewInst(ValueOpcode::Phi);
+  acc_phi.SetFlags(Type::U32);
+  const auto loop_cond = fixture.Emit(ValueOpcode::ULessThan32,
+                                      {Value(&ind), Value(8u)}, 0, loop_hdr);
+  loop_hdr->AddBranch(loop_body);
+  loop_hdr->AddBranch(exit_blk);
+  loop_hdr->SetCondition(loop_cond);
+  loop_hdr->terminator = {
+      .kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch,
+      .true_block = loop_body,
+      .false_block = exit_blk};
+
+  fixture.block = loop_body;
+  const auto ind_next = fixture.Emit(ValueOpcode::IAdd32, {Value(&ind), Value(1u)});
+  const auto loop_exec = fixture.Emit(ValueOpcode::IEqual32, {Value(&ind), ud1});
+  const auto acc_next = fixture.Emit(ValueOpcode::IAdd32, {Value(&acc_phi), ud0});
+  const auto masked =
+      fixture.Emit(ValueOpcode::SelectU32, {loop_exec, acc_next, Value(&acc_phi)});
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+               {buf, Value(&ind), Value(0u), Value(0u), masked, loop_exec}, mem);
+  ind.AddPhiOperand(entry, Value(0u));
+  ind.AddPhiOperand(loop_body, ind_next);
+  acc_phi.AddPhiOperand(entry, Value(0u));
+  acc_phi.AddPhiOperand(loop_body, masked);
+
+  for (uint32_t round = 0; round < 2u; ++round) {
+    if (!SimplifyLaneMasks(fixture.program)) {
+      break;
+    }
+    ConstantPropagationPass(fixture.program.blocks, 64, /*fold_implied_selects=*/true);
+    RemoveIdentities(fixture.program);
+    EliminateDeadCode(fixture.program.blocks);
+  }
+  ValidateProgram(fixture.program);
+
+  uint32_t phis = 0;
+  uint32_t selects = 0;
+  for (const auto *blk : fixture.program.blocks) {
+    for (const auto &inst : *blk) {
+      if (inst.GetOpcode() == ValueOpcode::Phi) {
+        ++phis;
+      } else if (inst.GetOpcode() == ValueOpcode::SelectU32) {
+        ++selects;
+      }
+    }
+  }
+  Check(phis == 2u,
+        "SimplifyLaneMasks must preserve live loop-carried accumulator Phi under loop-varying EXEC");
+  Check(selects == 1u,
+        "SimplifyLaneMasks must preserve SelectU32 updating live loop-carried accumulator");
+}
+
+void TestSimplifyLaneMasksPreservesCrossLaneAndImplicitDerivativeUses() {
+  Fixture fixture;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto ud2 = fixture.UserData(2);
+  const auto ud3 = fixture.UserData(3);
+  const auto ud4 = fixture.UserData(4);
+  const auto exec = fixture.Emit(ValueOpcode::IEqual32, {ud0, Value(1u)});
+  const auto cond_a = fixture.Emit(ValueOpcode::IEqual32, {ud1, Value(2u)});
+  const auto cond_b = fixture.Emit(ValueOpcode::IEqual32, {ud2, Value(3u)});
+
+  const auto sel_readlane = fixture.Emit(ValueOpcode::SelectU32, {exec, ud1, ud2});
+  const auto readlane = fixture.Emit(ValueOpcode::ReadLane, {sel_readlane, Value(0u)});
+  fixture.Emit(ValueOpcode::ReferenceU32, {readlane});
+
+  const auto sel_ballot = fixture.Emit(ValueOpcode::SelectU1, {exec, cond_a, cond_b});
+  const auto ballot = fixture.Emit(ValueOpcode::Ballot, {sel_ballot});
+  const auto ballot_lo =
+      fixture.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(0u)});
+  fixture.Emit(ValueOpcode::ReferenceU32, {ballot_lo});
+
+  const auto sel_dpp = fixture.Emit(ValueOpcode::SelectU32, {exec, ud1, ud3});
+  const auto dpp = fixture.Emit(ValueOpcode::DppMoveU32, {sel_dpp, exec});
+  fixture.Emit(ValueOpcode::ReferenceU32, {dpp});
+
+  const auto img =
+      fixture.Image({ud0, ud1, ud2, ud3, ud4, Value(0u), Value(0u), Value(0u)});
+  const auto smp = fixture.Sampler({ud0, ud1, ud2, ud3});
+  const auto sel_sample = fixture.Emit(ValueOpcode::SelectU32, {exec, ud1, ud4});
+  const auto addr = fixture.Emit(
+      ValueOpcode::MakeImageAddress,
+      {sel_sample, Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u)});
+  const auto mem = fixture.AddMemory({.kind = ResourceKind::Image}, 0);
+  const auto sampled =
+      fixture.Emit(ValueOpcode::ImageSampleRaw, {img, smp, addr, exec}, mem);
+  const auto sampled_x =
+      fixture.Emit(ValueOpcode::CompositeExtractU32x4, {sampled, Value(0u)});
+  fixture.Emit(ValueOpcode::ReferenceU32, {sampled_x});
+
+  const bool changed = SimplifyLaneMasks(fixture.program);
+  ValidateProgram(fixture.program);
+
+  Check(!changed,
+        "SimplifyLaneMasks must not strip Selects feeding cross-lane or implicit-derivative ops");
+  Check(readlane.TryInstruction()->Arg(0).Resolve() == sel_readlane,
+        "ReadLane must keep its masked Select operand");
+  Check(ballot.TryInstruction()->Arg(0).Resolve() == sel_ballot,
+        "Ballot must keep its masked Select operand");
+  Check(dpp.TryInstruction()->Arg(0).Resolve() == sel_dpp,
+        "DppMoveU32 must keep its masked Select operand");
+  Check(addr.TryInstruction()->Arg(0).Resolve() == sel_sample,
+        "ImageSampleRaw address must keep its masked Select operand");
+}
+
+void TestSimplifyLaneMasksPreservesPredicatedLoadExecAndScalarAddress() {
+  Fixture fixture;
+  const auto ud0 = fixture.UserData(0);
+  const auto ud1 = fixture.UserData(1);
+  const auto ud2 = fixture.UserData(2);
+  const auto ud3 = fixture.UserData(3);
+  const auto exec_outer = fixture.Emit(ValueOpcode::IEqual32, {ud0, Value(1u)});
+  const auto cond = fixture.Emit(ValueOpcode::IEqual32, {ud1, Value(2u)});
+  const auto exec_use = fixture.Emit(ValueOpcode::LogicalAnd, {exec_outer, cond});
+
+  // Case A: LoadDeviceAddressU32 consumed under a strictly narrower exec_use.
+  // Neither its exec predicate nor its offset Select may be narrowed to exec_use.
+  const auto exec_load_sel =
+      fixture.Emit(ValueOpcode::SelectU1, {exec_use, Value(true), exec_outer});
+  const auto offset_sel = fixture.Emit(ValueOpcode::SelectU32, {exec_use, ud1, ud2});
+  const auto loaded = fixture.Emit(ValueOpcode::LoadDeviceAddressU32,
+                                   {ud0, ud1, offset_sel, exec_load_sel});
+  const auto buf = fixture.Buffer({ud0, ud1, ud2, ud3});
+  const auto buf_mem = fixture.AddMemory({.kind = ResourceKind::Buffer}, 0);
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+               {buf, Value(0u), Value(0u), Value(0u), loaded, exec_use}, buf_mem);
+
+  // Case B: ScalarAddress LoadAddressU32 ignores EXEC and runs unconditionally.
+  const auto addr = fixture.Address(ud0, ud1);
+  const auto scalar_mem = fixture.AddMemory({.kind = ResourceKind::ScalarAddress}, 0);
+  const auto scalar_off = fixture.Emit(ValueOpcode::SelectU32, {exec_outer, ud2, ud3});
+  const auto sloaded = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                    {addr, scalar_off, Value(0u), exec_outer}, scalar_mem);
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+               {buf, Value(4u), Value(0u), Value(0u), sloaded, exec_outer}, buf_mem);
+
+  const bool changed = SimplifyLaneMasks(fixture.program);
+  ValidateProgram(fixture.program);
+
+  Check(!changed,
+        "SimplifyLaneMasks must not strip Selects on predicated load exec/address or ScalarAddress loads");
+  Check(loaded.TryInstruction()->Arg(2).Resolve() == offset_sel,
+        "LoadDeviceAddressU32 offset must not be peeled under a narrower consumer mask");
+  Check(loaded.TryInstruction()->Arg(3).Resolve() == exec_load_sel,
+        "LoadDeviceAddressU32 exec predicate must not be peeled under a narrower consumer mask");
+  Check(sloaded.TryInstruction()->Arg(1).Resolve() == scalar_off,
+        "ScalarAddress LoadAddressU32 offset must not be peeled under EXEC");
+}
+
 } // namespace
 
 int main() {
@@ -11345,6 +11698,16 @@ int main() {
     Run("deep multi-loop inductive selector", TestInductiveSelectorConvergenceOnDeepMultiLoopDag);
     Run("validate runtime value SCC and masked DAG", TestValidateRuntimeValueSccAndMaskedDag);
     Run("inductive phi folding preserves SSA dominance", TestInductivePhiFoldingPreservesSsaDominance);
+    Run("FoldSelect implied conditions", TestFoldSelectImpliedConditions);
+    Run("SimplifyLaneMasks intermediate selects and bitcasts",
+        TestSimplifyLaneMasksEliminatesIntermediateSelectsAndBitcasts);
+    Run("SimplifyLaneMasks phantom loop phi", TestSimplifyLaneMasksEliminatesPhantomLoopPhi);
+    Run("SimplifyLaneMasks preserves live loop-carried phi",
+        TestSimplifyLaneMasksPreservesLiveLoopCarriedPhi);
+    Run("SimplifyLaneMasks preserves cross-lane and implicit-derivative uses",
+        TestSimplifyLaneMasksPreservesCrossLaneAndImplicitDerivativeUses);
+    Run("SimplifyLaneMasks preserves predicated load exec and ScalarAddress",
+        TestSimplifyLaneMasksPreservesPredicatedLoadExecAndScalarAddress);
   } catch (const std::exception &exception) {
     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
     return 1;
