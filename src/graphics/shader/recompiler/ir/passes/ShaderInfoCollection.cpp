@@ -269,6 +269,9 @@ struct InputUsage {
 	std::array<StageInputKind, static_cast<size_t>(StageInputKind::Parameter)> builtins {};
 	uint32_t builtin_mask = 0;
 	uint32_t builtin_count = 0;
+	bool     has_coherent_load         = false;
+	bool     has_buffer_write          = false;
+	bool     has_data_cache_invalidate = false;
 
 	void AddBuiltin(StageInputKind kind) {
 		const auto bit = 1u << static_cast<uint32_t>(kind);
@@ -326,7 +329,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			} else if (address_access == AddressAccess::Write) {
 				return Fail("writable FLAT/GLOBAL addresses require GPU ownership tracking");
 			} else {
-				info.coherent_buffers |= memory.coherent;
+				inputs.has_coherent_load |= memory.coherent && address_access == AddressAccess::Read;
 				info.uses_dma |= !memory.planning_only;
 			}
 		}
@@ -334,9 +337,14 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			if (kind == ResourceKind::IndirectBuffer) {
 				info.uses_dma = true;
 				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
+				inputs.has_coherent_load |= memory.coherent && buffer_access == BufferAccess::Read;
+				inputs.has_buffer_write |=
+				    buffer_access == BufferAccess::Write || buffer_access == BufferAccess::Atomic;
 			}
 			if (kind == ResourceKind::Buffer) {
-				info.coherent_buffers |= memory.coherent;
+				inputs.has_coherent_load |= memory.coherent && buffer_access == BufferAccess::Read;
+				inputs.has_buffer_write |=
+				    buffer_access == BufferAccess::Write || buffer_access == BufferAccess::Atomic;
 				info.buffer_int64_atomics |= memory.IsCoherentBufferPairLoad(op);
 				if (memory.resource >= info.buffers.size()) {
 					return Fail("buffer operation has invalid resource metadata");
@@ -528,7 +536,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::ReadConst: info.uses_flattened_srt = true; break;
 		case ValueOpcode::BitwiseXor32: info.has_bitwise_xor = true; break;
 		case ValueOpcode::StoreCompletion: info.subgroup_barrier = true; break;
-		case ValueOpcode::DataCacheInvalidate: info.coherent_buffers = true; break;
+		case ValueOpcode::DataCacheInvalidate: inputs.has_data_cache_invalidate = true; break;
 		case ValueOpcode::BvhIntersect: info.bvh = info.uses_dma = true; break;
 		case ValueOpcode::Bvh8Intersect: info.bvh8 = info.uses_dma = true; break;
 		case ValueOpcode::BvhStack: info.bvh_stack = true; break;
@@ -613,6 +621,9 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 			Visit(program, input_info, inputs, inst);
 		}
 	}
+	info.coherent_buffers =
+	    inputs.has_data_cache_invalidate ||
+	    (inputs.has_coherent_load && (inputs.has_buffer_write || program.has_address_writes));
 	for (uint32_t index = 0; index < inputs.user_data.size(); index++) {
 		if (inputs.user_data[index]) info.user_data_registers.push_back(index);
 	}

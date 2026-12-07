@@ -5375,6 +5375,35 @@ public:
                   sizeof(read_third));
       const auto faults_after_third =
           Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      constexpr std::array<float, 4> texel4{12.0f, 13.0f, 14.0f, 15.0f};
+      constexpr auto written4 = std::bit_cast<std::array<uint32_t, 4>>(texel4);
+      std::binary_semaphore release_interrupt_fired{0};
+      bool release_download_queued = false;
+      gpu.SendCommandSync([&] {
+        (void)write_linear(auto_linear_address, texel4);
+        texture_cache.ProcessDownloadImages();
+        release_download_queued =
+            !TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
+            texture_cache.WriteBackTick(auto_linear_address,
+                                        sizeof(written4)) != 0 &&
+            !texture_cache.HasReadTrackedImage(auto_linear_address,
+                                               sizeof(written4));
+        scheduler.DeferPriorityOperation(
+            [&] { release_interrupt_fired.release(); });
+        scheduler.Flush();
+      });
+      release_interrupt_fired.acquire();
+      const bool release_writeback_cleared =
+          texture_cache.WriteBackTick(auto_linear_address, sizeof(written4)) ==
+          0;
+      const auto faults_before_fourth =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      std::array<uint32_t, 4> read_fourth{};
+      std::memcpy(read_fourth.data(),
+                  reinterpret_cast<const void *>(auto_linear_address),
+                  sizeof(read_fourth));
+      const auto faults_after_fourth =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
       Common::DebugCounters::SetEnabled(false);
 
       ImageId write_img{};
@@ -5422,6 +5451,12 @@ public:
                   faults_after_third == faults_before_third,
               "WriteBackImages did not flush a promoted cpu_read linear image "
               "asynchronously");
+      Require("GpuCommandLane", "auto linear ReleaseMem interrupt publish",
+              release_download_queued && release_writeback_cleared &&
+                  read_fourth == written4 &&
+                  faults_after_fourth == faults_before_fourth,
+              "ProcessDownloadImages before an interrupt did not publish a "
+              "promoted cpu_read linear image before the interrupt fired");
       Require("GpuCommandLane", "auto linear adjacent and partial CPU write",
               preserved_after_adjacent == written1 && adjacent_not_promoted &&
                   partial_head == written1 && partial_tail == written2,
@@ -44274,6 +44309,81 @@ TestCase FlatLoadDlcCaptured(u32 wave_size) {
   return test;
 }
 
+TestCase MubufDlcStoreOnlyNoCoherentBuffers() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "MubufDlcStoreOnlyNoCoherentBuffers";
+  auto &code = test.code;
+  AppendVMovU32(&code, 10, 8);
+  // Plain non-coherent load
+  code.push_back(EncodeMubuf0(0x0cu, 0, false, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 10));
+  code.push_back(EncodeVop2(0x25u, 0, InlineU32(1), 0));
+  AppendVMovU32(&code, 11, 0);
+  // BUFFER_STORE_DWORD v0, v11, s[0:3], 0 offen dlc=1 glc=0 (store-only coherent flag)
+  code.push_back(EncodeMubuf0(0x1cu, 0, false, true, false) | (1u << 15u));
+  code.push_back(EncodeMubuf1(0, 0, 11));
+  AppendEnd(&code);
+  test.initial = {0u, 0u, 0x12345678u, 0u};
+  test.expected = {0x12345679u, 0u, 0x12345678u, 0u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_ADD_NC_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.decoded_counts = {{"dlc=1", 1}};
+  test.required_spirv = {"Volatile"};
+  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached"};
+  return test;
+}
+
+TestCase MubufGlcStoreOnlyNoCoherentBuffers() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "MubufGlcStoreOnlyNoCoherentBuffers";
+  auto &code = test.code;
+  AppendVMovU32(&code, 10, 8);
+  // Plain non-coherent load
+  code.push_back(EncodeMubuf0(0x0cu, 0, false, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 10));
+  AppendVMovU32(&code, 11, 0);
+  // GLC=1 store only (no coherent loads, no DataCacheInvalidate)
+  code.push_back(EncodeMubuf0(0x1cu, 0, false, true, true));
+  code.push_back(EncodeMubuf1(0, 0, 11));
+  AppendEnd(&code);
+  test.initial = {0u, 0u, 0xabcdef01u, 0u};
+  test.expected = {0xabcdef01u, 0u, 0xabcdef01u, 0u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"Volatile"};
+  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached"};
+  return test;
+}
+
+TestCase MubufCoherentLoadWithStoreKeepsCoherent() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "MubufCoherentLoadWithStoreKeepsCoherent";
+  auto &code = test.code;
+  AppendVMovU32(&code, 10, 8);
+  // Plain load
+  code.push_back(EncodeMubuf0(0x0cu, 0, false, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 10));
+  AppendVMovU32(&code, 11, 12);
+  // Coherent GLC=1 load paired with a store -> must keep single %buffers Coherent
+  code.push_back(EncodeMubuf0(0x0cu, 0, false, true, true));
+  code.push_back(EncodeMubuf1(1, 0, 11));
+  code.push_back(EncodeVop2(0x25u, 2, Vgpr(0), 1));
+  AppendVMovU32(&code, 12, 0);
+  // Plain store
+  code.push_back(EncodeMubuf0(0x1cu, 0, false, true, false));
+  code.push_back(EncodeMubuf1(2, 0, 12));
+  AppendEnd(&code);
+  test.initial = {0u, 0u, 0x11110000u, 0x00002222u};
+  test.expected = {0x11112222u, 0u, 0x11110000u, 0x00002222u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_ADD_NC_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpDecorate %buffers Coherent", "Volatile"};
+  test.forbidden_spirv = {"buffers_cached"};
+  return test;
+}
+
 TestCase FlatStoreSlcCaptured() {
   TestCase test;
   test.name = "FlatStoreSlcCaptured";
@@ -55787,6 +55897,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(TBufferStoreVariants);
   cases.push_back(FlatLoadDlcCaptured(32));
   cases.push_back(FlatLoadDlcCaptured(64));
+  AddCase(MubufDlcStoreOnlyNoCoherentBuffers);
+  AddCase(MubufGlcStoreOnlyNoCoherentBuffers);
+  AddCase(MubufCoherentLoadWithStoreKeepsCoherent);
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
   AddCase(FlatSubdwordLoadsApplyByteOffset);
