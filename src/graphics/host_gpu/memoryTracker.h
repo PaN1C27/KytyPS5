@@ -24,19 +24,52 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool IsRegionGpuWriteBack(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	void               BeginAsyncDownload(uint64_t vaddr, uint64_t size);
+	void               FinishAsyncDownload(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
+	template <typename Flush, typename WaitWriteBack>
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
+	                      WaitWriteBack&& on_wait_writeback) noexcept {
+		static_assert(std::is_invocable_v<Flush&>);
+		static_assert(std::is_invocable_v<WaitWriteBack&>);
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			for (;;) {
+				enum class Action { Done, FlushGpu, WaitPending };
+				const Action action = [&] {
+					// Perform both the GPU state check and CPU state change with the lock in
+					// case the GPU thread is racing to mark the page modified or start write-back.
+					std::scoped_lock lock(manager->lock);
+					if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+						return Action::FlushGpu;
+					}
+					if (manager->IsGpuWriteBack(offset, bytes)) {
+						return Action::WaitPending;
+					}
+					manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+					return Action::Done;
+				}();
+				if (action == Action::Done) {
+					return;
+				}
+				if (action == Action::FlushGpu) {
+					on_flush();
+					return;
+				}
+				on_wait_writeback();
+			}
+		});
+	}
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
-				// Perform both the GPU modification check and CPU state change with the lock in
-				// case the GPU thread is racing to mark the page modified. If a flush is needed,
-				// on_flush performs the CPU state change.
 				std::scoped_lock lock(manager->lock);
-				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+				if (manager->IsModified<DirtySource::Gpu>(offset, bytes) ||
+				    manager->IsGpuWriteBack(offset, bytes)) {
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
@@ -56,6 +89,15 @@ public:
 	void ValidateGpuDirtyPages(const RangeSet&, uint64_t, uint64_t, const char*) const noexcept {}
 	void ValidateGpuDirtyOwnership(const RangeSet&, uint64_t, uint64_t, const char*) {}
 #endif
+
+	template <typename Func>
+	void ForEachAsyncDownloadCandidate(uint64_t vaddr, uint64_t size, Func&& func) {
+		static_assert(std::is_nothrow_invocable_v<Func&, uint64_t, uint64_t>);
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			manager->ForEachAsyncDownloadCandidate(offset, bytes, func);
+		});
+	}
 
 	template <bool clear, typename Func>
 	void ForEachDownloadRange(uint64_t vaddr, uint64_t size, Func&& func) {

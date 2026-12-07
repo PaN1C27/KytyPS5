@@ -81,7 +81,8 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
 		if (!m_texture_cache.ReadMemory(fault_vaddr, fault_size) ||
-		    m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		    m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size) ||
+		    m_buffer_cache.WriteBackTick(fault_vaddr, fault_size) != 0) {
 			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 		}
 	}
@@ -100,6 +101,7 @@ bool RenderContext::TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_
 		return false;
 	}
 	if (m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 	    m_texture_cache.HasReadTrackedImage(vaddr, size)) {
 		return false;
 	}
@@ -120,6 +122,7 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
 	    m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ||
 	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 	    m_texture_cache.IsRegionRegistered(vaddr, size)) {
 		return false;
 	}
@@ -130,6 +133,7 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	GetGpu().SendCommandSync([this, vaddr, data, size, &ok] {
 		if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
 		    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+		    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 		    m_texture_cache.IsRegionRegistered(vaddr, size)) {
 			return;
 		}
@@ -144,12 +148,13 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 }
 
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
-	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
+	const auto tick = std::max(m_texture_cache.WriteBackTick(vaddr, size),
+	                           m_buffer_cache.WriteBackTick(vaddr, size));
 	if (tick == 0) {
 		return false;
 	}
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
-	if (GuestGpu::IsGpuThread()) {
+	if (GuestGpu::IsGpuThread() || !HasGpu()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
 		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
@@ -210,6 +215,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_mapped_ranges.Subtract(vaddr, size);
 		}
 		m_buffer_cache.DiscardPendingSubpageWrites(vaddr, size);
+		m_buffer_cache.ForgetHotReadbackRange(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.

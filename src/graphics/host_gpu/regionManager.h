@@ -90,11 +90,16 @@ public:
 		return GetBits<source>().Any(start, end);
 	}
 
+	[[nodiscard]] bool IsGpuWriteBack(uint64_t offset, uint64_t size) const {
+		const auto [start, end] = GetPageRange(offset, size);
+		return m_gpu_writeback.Any(start, end);
+	}
+
 	template <DirtySource source, bool enable>
 	void ChangeState(uint64_t offset, uint64_t size) {
 		const auto [start, end] = GetPageRange(offset, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
-			if (m_gpu_dirty.Any(start, end)) {
+			if (m_gpu_dirty.Any(start, end) || m_gpu_writeback.Any(start, end)) {
 				EXIT("CPU dirty state conflicts with GPU dirty state\n");
 			}
 		}
@@ -131,6 +136,44 @@ public:
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
+	}
+
+	template <typename Func>
+	void ForEachAsyncDownloadCandidate(uint64_t offset, uint64_t size, Func&& func) const {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_gpu_dirty.Any(start, end)) {
+			return;
+		}
+		RegionBits mask(m_gpu_dirty, start, end);
+		if (m_gpu_writeback.Any(start, end)) {
+			for (const auto [first, last]: RegionBits(m_gpu_writeback, start, end)) {
+				mask.UnsetRange(first, last);
+			}
+		}
+		for (const auto [first, last]: mask) {
+			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		}
+	}
+
+	void BeginAsyncDownload(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		// Every page in [start, end) was selected as GPU-dirty and not already in write-back.
+		// Moving ownership 1-for-1 from m_gpu_dirty to m_gpu_writeback keeps PageManager's
+		// read-watcher refcount unchanged, avoiding redundant protection updates on the GPU thread.
+		RegionBits missing(~m_gpu_dirty, start, end);
+		EXIT_IF(!missing.None() || m_gpu_writeback.Any(start, end));
+		m_gpu_dirty.UnsetRange(start, end);
+		m_gpu_writeback.SetRange(start, end);
+	}
+
+	void FinishAsyncDownload(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		RegionBits changed(m_gpu_writeback, start, end);
+		if (changed.None()) {
+			return;
+		}
+		m_gpu_writeback.UnsetRange(start, end);
+		UpdateProtection<false, true>(changed);
 	}
 
 	TrackingSpinLock lock;
@@ -171,6 +214,7 @@ private:
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
+	RegionBits   m_gpu_writeback;
 };
 
 } // namespace Libs::Graphics

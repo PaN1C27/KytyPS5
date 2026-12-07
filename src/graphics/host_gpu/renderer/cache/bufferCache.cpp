@@ -279,21 +279,369 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
-	if (!m_gpu_modified_ranges.Empty() || !m_gpu_downloading_ranges.Empty()) {
+	if (!m_gpu_modified_ranges.Empty() || !m_gpu_downloading_ranges.Empty() ||
+	    !m_write_backs.empty() || m_pending_write_backs.load(std::memory_order_acquire) != 0) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
 	}
 	for (const auto& [vaddr, id]: m_buffers) {
 		(void)vaddr;
 		const auto& buffer = m_slot_buffers[id];
-		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size())) {
+		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
+		    m_memory_tracker.IsRegionGpuWriteBack(buffer.CpuAddress(), buffer.Size())) {
 			EXIT("BufferCache: destroyed with GPU-modified buffer\n");
 		}
 	}
 }
 
+uint64_t BufferCache::WriteBackTick(uint64_t address, uint64_t size) const {
+	if (m_pending_write_backs.load(std::memory_order_acquire) == 0 || size == 0) {
+		return 0;
+	}
+	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	uint64_t   tick  = 0;
+
+	std::scoped_lock lock(m_write_back_mutex);
+	for (const auto& write_back: m_write_backs) {
+		if (write_back.min_address >= end || begin >= write_back.max_end) {
+			continue;
+		}
+		for (const auto& range: write_back.ranges) {
+			if (range.address < end && begin < range.End()) {
+				tick = std::max(tick, write_back.tick);
+				break;
+			}
+		}
+	}
+	return tick;
+}
+
+bool BufferCache::WaitWriteBack(uint64_t address, uint64_t size) {
+	const auto tick = WriteBackTick(address, size);
+	if (tick == 0) {
+		return false;
+	}
+	if (GuestGpu::IsGpuThread() || !m_scheduler.Context().HasGpu()) {
+		m_scheduler.Wait(tick);
+	} else if (tick == m_scheduler.CurrentTick()) {
+		m_scheduler.Context().GetGpu().SendCommandSync([this, tick] { m_scheduler.Wait(tick); });
+	}
+	m_scheduler.WaitPriorityOperations(tick);
+	return true;
+}
+
+void BufferCache::RecordHotReadbackRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, HotBlockSize);
+	const auto end   = Common::AlignUp(vaddr + size, HotBlockSize);
+	if (end <= begin || (end - begin) > MaxProactiveDownloadPerFlush) {
+		return;
+	}
+	for (auto block = begin; block < end; block += HotBlockSize) {
+		if (auto it = m_hot_readback_blocks.find(block); it != m_hot_readback_blocks.end()) {
+			it->second = m_writeback_epoch;
+			continue;
+		}
+		if (m_hot_readback_blocks.size() >= MaxHotReadbackBlocks) {
+			for (auto it = m_hot_readback_blocks.begin(); it != m_hot_readback_blocks.end();) {
+				if (m_writeback_epoch - it->second > HotBlockTtlEpochs) {
+					it = m_hot_readback_blocks.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+		if (m_hot_readback_blocks.size() >= MaxHotReadbackBlocks) {
+			auto oldest = m_hot_readback_blocks.begin();
+			for (auto it = std::next(oldest); it != m_hot_readback_blocks.end(); ++it) {
+				if (it->second < oldest->second) {
+					oldest = it;
+				}
+			}
+			m_hot_readback_blocks.erase(oldest);
+		}
+		m_hot_readback_blocks.emplace(block, m_writeback_epoch);
+	}
+}
+
+void BufferCache::TouchHotReadbackRange(uint64_t vaddr, uint64_t size) {
+	if (m_hot_readback_blocks.empty() || size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, HotBlockSize);
+	const auto end   = Common::AlignUp(vaddr + size, HotBlockSize);
+	for (auto it = m_hot_readback_blocks.lower_bound(begin);
+	     it != m_hot_readback_blocks.end() && it->first < end; ++it) {
+		it->second = m_writeback_epoch;
+	}
+}
+
+void BufferCache::ForgetHotReadbackRange(uint64_t vaddr, uint64_t size) {
+	if (m_hot_readback_blocks.empty() || size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, HotBlockSize);
+	const auto end   = Common::AlignUp(vaddr + size, HotBlockSize);
+	for (auto it = m_hot_readback_blocks.lower_bound(begin);
+	     it != m_hot_readback_blocks.end() && it->first < end;) {
+		it = m_hot_readback_blocks.erase(it);
+	}
+}
+
+bool BufferCache::WriteBackHotBuffers() {
+	if (m_hot_readback_blocks.empty() || !m_scheduler.Active()) {
+		return false;
+	}
+	{
+		std::shared_lock lock(m_gpu_modified_mutex);
+		if (m_gpu_modified_ranges.Empty()) {
+			return false;
+		}
+	}
+
+	std::vector<std::pair<uint64_t, uint64_t>> hot_runs;
+	hot_runs.reserve(m_hot_readback_blocks.size());
+	for (auto it = m_hot_readback_blocks.begin(); it != m_hot_readback_blocks.end();) {
+		if (m_writeback_epoch - it->second > HotBlockTtlEpochs) {
+			it = m_hot_readback_blocks.erase(it);
+			continue;
+		}
+		const auto block_begin = it->first;
+		const auto block_end   = block_begin + HotBlockSize;
+		if (!hot_runs.empty() && hot_runs.back().second == block_begin) {
+			hot_runs.back().second = block_end;
+		} else {
+			hot_runs.emplace_back(block_begin, block_end);
+		}
+		++it;
+	}
+	if (hot_runs.empty()) {
+		return false;
+	}
+
+	struct BufferBatch {
+		Buffer*                     buffer         = nullptr;
+		uint64_t                    min_src_offset = UINT64_MAX;
+		uint64_t                    max_src_end    = 0;
+		std::vector<vk::BufferCopy> copies;
+	};
+	struct PublishCopy {
+		uint64_t guest_addr     = 0;
+		uint64_t staging_offset = 0;
+		uint64_t size           = 0;
+	};
+
+	std::vector<BufferBatch>                   batches;
+	std::vector<PublishCopy>                   publish_copies;
+	std::vector<std::pair<uint64_t, uint64_t>> downloaded_ranges;
+	std::vector<GuestRange>                    watched_ranges;
+	uint64_t                                   total_size     = 0;
+	bool                                       budget_reached = false;
+
+	for (const auto& [run_begin, run_end]: hot_runs) {
+		if (budget_reached) {
+			break;
+		}
+		{
+			std::shared_lock lock(m_gpu_modified_mutex);
+			if (!m_gpu_modified_ranges.Intersects(run_begin, run_end - run_begin)) {
+				continue;
+			}
+		}
+		auto it = m_buffers.upper_bound(run_begin);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		for (; it != m_buffers.end() && it->first < run_end && !budget_reached; ++it) {
+			auto&      buffer    = m_slot_buffers[it->second];
+			const auto buf_begin = buffer.CpuAddress();
+			const auto buf_end   = buf_begin + buffer.Size();
+			if (buf_end <= run_begin) {
+				continue;
+			}
+			const auto seg_begin = std::max(run_begin, buf_begin);
+			const auto seg_end   = std::min(run_end, buf_end);
+			if (seg_begin >= seg_end) {
+				continue;
+			}
+			m_memory_tracker.ForEachAsyncDownloadCandidate(
+			    seg_begin, seg_end - seg_begin,
+			    [&](uint64_t page_addr, uint64_t page_bytes) noexcept {
+				    if (budget_reached) {
+					    return;
+				    }
+				    std::vector<std::pair<uint64_t, uint64_t>> run_ranges;
+				    uint64_t                                   run_bytes = 0;
+				    {
+					    std::shared_lock lock(m_gpu_modified_mutex);
+					    m_memory_tracker.ValidateGpuDirtyPages(
+					        m_gpu_modified_ranges, page_addr, page_bytes,
+					        "proactive buffer download");
+					    m_gpu_modified_ranges.ForEachInRange(
+					        page_addr, page_bytes, [&](uint64_t start, uint64_t end) {
+						        const auto range_size = end - start;
+						        run_ranges.emplace_back(start, range_size);
+						        run_bytes += Common::AlignUp(range_size, 64);
+					        });
+				    }
+				    if (run_ranges.empty()) {
+					    return;
+				    }
+				    if (total_size + run_bytes > MaxProactiveDownloadPerFlush) {
+					    if (total_size > 0) {
+						    budget_reached = true;
+					    }
+					    return;
+				    }
+				    if (batches.empty() || batches.back().buffer != &buffer) {
+					    batches.push_back({.buffer = &buffer});
+				    }
+				    auto& batch = batches.back();
+				    for (const auto& [start, range_size]: run_ranges) {
+					    const auto src_offset = start - buf_begin;
+					    batch.min_src_offset  = std::min(batch.min_src_offset, src_offset);
+					    batch.max_src_end     = std::max(batch.max_src_end, src_offset + range_size);
+					    batch.copies.emplace_back(src_offset, total_size, range_size);
+					    publish_copies.push_back({start, total_size, range_size});
+					    downloaded_ranges.emplace_back(start, range_size);
+					    total_size += Common::AlignUp(range_size, 64);
+				    }
+				    watched_ranges.push_back({page_addr, page_bytes});
+			    });
+		}
+	}
+	if (batches.empty() || total_size == 0) {
+		return false;
+	}
+
+	const auto [mapped, download_offset] = m_download_buffer.Map(total_size, 64, false);
+	if (mapped == nullptr) {
+		return false;
+	}
+	m_download_buffer.Commit();
+
+	const auto tick  = m_scheduler.CurrentTick();
+	const auto wb_id = ++m_next_write_back_id;
+	uint64_t   min_address = UINT64_MAX;
+	uint64_t   max_end     = 0;
+	for (const auto& range: watched_ranges) {
+		min_address = std::min(min_address, range.address);
+		max_end     = std::max(max_end, range.End());
+	}
+	{
+		std::scoped_lock lock(m_write_back_mutex);
+		m_write_backs.push_back({wb_id, tick, min_address, max_end, watched_ranges});
+		m_pending_write_backs.fetch_add(1, std::memory_order_release);
+	}
+	for (const auto& range: watched_ranges) {
+		m_memory_tracker.BeginAsyncDownload(range.address, range.size);
+		{
+			std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.Subtract(range.address, range.size);
+		}
+		ForgetColorMetadataChecks(range.address, range.size);
+	}
+	{
+		std::unique_lock lock(m_gpu_modified_mutex);
+		for (const auto& [start, range_size]: downloaded_ranges) {
+			m_gpu_downloading_ranges.Add(start, range_size);
+		}
+	}
+
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+
+	std::vector<vk::BufferMemoryBarrier> before_barriers;
+	before_barriers.reserve(batches.size());
+	for (auto& batch: batches) {
+		for (auto& copy: batch.copies) {
+			copy.dstOffset += download_offset;
+		}
+		before_barriers.push_back(vk::BufferMemoryBarrier {
+		    .srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask       = vk::AccessFlagBits::eTransferRead,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = batch.buffer->Handle(),
+		    .offset              = batch.min_src_offset,
+		    .size                = batch.max_src_end - batch.min_src_offset,
+		});
+	}
+
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
+	                       static_cast<uint32_t>(before_barriers.size()), before_barriers.data(), 0,
+	                       nullptr);
+	for (const auto& batch: batches) {
+		native.copyBuffer(batch.buffer->Handle(), m_download_buffer.Handle(),
+		                  static_cast<uint32_t>(batch.copies.size()), batch.copies.data());
+	}
+
+	std::vector<vk::BufferMemoryBarrier> after_barriers;
+	after_barriers.reserve(batches.size() + 1);
+	after_barriers.push_back(vk::BufferMemoryBarrier {
+	    .srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask       = vk::AccessFlagBits::eHostRead,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .buffer              = m_download_buffer.Handle(),
+	    .offset              = download_offset,
+	    .size                = total_size,
+	});
+	for (const auto& batch: batches) {
+		after_barriers.push_back(vk::BufferMemoryBarrier {
+		    .srcAccessMask       = vk::AccessFlagBits::eTransferRead,
+		    .dstAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = batch.buffer->Handle(),
+		    .offset              = batch.min_src_offset,
+		    .size                = batch.max_src_end - batch.min_src_offset,
+		});
+	}
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 0, nullptr, static_cast<uint32_t>(after_barriers.size()),
+	                       after_barriers.data(), 0, nullptr);
+
+	m_scheduler.DeferPriorityOperation(
+	    [this, wb_id, mapped, download_offset, total_size,
+	     publish_copies    = std::move(publish_copies),
+	     downloaded_ranges = std::move(downloaded_ranges),
+	     watched_ranges    = std::move(watched_ranges)] {
+		    m_download_buffer.Invalidate(download_offset, total_size);
+		    for (const auto& copy: publish_copies) {
+			    Libs::LibKernel::Memory::WriteBacking(copy.guest_addr,
+			                                          mapped + copy.staging_offset, copy.size);
+		    }
+		    {
+			    std::unique_lock lock(m_gpu_modified_mutex);
+			    for (const auto& [start, range_size]: downloaded_ranges) {
+				    m_gpu_downloading_ranges.Subtract(start, range_size);
+			    }
+		    }
+		    for (const auto& range: watched_ranges) {
+			    m_memory_tracker.FinishAsyncDownload(range.address, range.size);
+		    }
+		    {
+			    std::scoped_lock lock(m_write_back_mutex);
+			    EXIT_IF(m_write_backs.empty() || m_write_backs.front().id != wb_id);
+			    m_write_backs.pop_front();
+			    m_pending_write_backs.fetch_sub(1, std::memory_order_release);
+		    }
+	    });
+	return true;
+}
+
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true); },
+	    [this, vaddr, size] { (void)WaitWriteBack(vaddr, size); });
 	QueueBdaSync(vaddr, size);
 	if (size != 0 && size <= UINT64_MAX - vaddr) {
 		const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
@@ -314,13 +662,24 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
+		if (const auto wb_tick = WriteBackTick(vaddr, size); wb_tick != 0) {
+			RecordHotReadbackRange(vaddr, size);
+			m_scheduler.Wait(wb_tick);
+			m_scheduler.WaitPriorityOperations(wb_tick);
+		}
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
+			RecordHotReadbackRange(vaddr, size);
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
-			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
+			if (const auto win_wb_tick = WriteBackTick(start, end - start); win_wb_tick != 0) {
+				m_scheduler.Wait(win_wb_tick);
+				m_scheduler.WaitPriorityOperations(win_wb_tick);
+			}
+			if (IsRegionGpuModified(start, end - start) &&
+			    DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
 		}
@@ -344,7 +703,13 @@ void BufferCache::ReadMemoryExactPages(uint64_t vaddr, uint64_t size) {
 		    std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer.CpuAddress());
 		const auto end = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE),
 		                          buffer.CpuAddress() + buffer.Size());
+		if (const auto wb_tick = WriteBackTick(start, end - start); wb_tick != 0) {
+			RecordHotReadbackRange(start, end - start);
+			m_scheduler.Wait(wb_tick);
+			m_scheduler.WaitPriorityOperations(wb_tick);
+		}
 		if (IsRegionGpuModified(start, end - start)) {
+			RecordHotReadbackRange(start, end - start);
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
@@ -473,6 +838,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    const BufferUpload upload {&buffer, copies.size()};
 		    UploadCopies({&upload, 1}, copies, total_size);
 	    });
+	if (is_written && total_size != 0) {
+		TouchHotReadbackRange(vaddr, size);
+	}
 	if (is_texel_buffer && !is_written) {
 		return SynchronizeBufferFromImage(buffer, vaddr, size);
 	}
@@ -587,6 +955,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	    !m_memory_tracker.IsRegionGpuWriteBack(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		// Within one draw window the guest has no signal to rewrite the range. A copy made in this
 		// tick at most an eighth of a lap ago is nearly a lap ahead of the ring's writes, like a
@@ -641,7 +1010,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 			return {&buffer, buffer.Offset(vaddr)};
 		}
 	}
-	if (IsRegionGpuModified(vaddr, size)) {
+	if (IsRegionGpuModified(vaddr, size) || m_memory_tracker.IsRegionGpuWriteBack(vaddr, size)) {
 		return ObtainBuffer(vaddr, size, false, false);
 	}
 
@@ -669,7 +1038,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
 	(void)m_texture_cache.ClearMeta(vaddr);
-	if (!IsRegionGpuModified(vaddr, size)) {
+	if (!IsRegionGpuModified(vaddr, size) && !m_memory_tracker.IsRegionGpuWriteBack(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
@@ -733,7 +1102,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		return;
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
-	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+	    !IsRegionGpuModified(src_vaddr, size) &&
+	    !m_memory_tracker.IsRegionGpuWriteBack(dst_vaddr, size) &&
+	    !m_memory_tracker.IsRegionGpuWriteBack(src_vaddr, size) &&
+	    !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		m_scheduler.Context().NotifyRayTracingMemoryWrite(dst_vaddr, size);
@@ -924,6 +1296,13 @@ void BufferCache::RunGarbageCollector() {
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
+		if (const auto wb_tick = WriteBackTick(buffer.CpuAddress(), buffer.Size()); wb_tick != 0) {
+			if (!aggressive) {
+				return false;
+			}
+			m_scheduler.Wait(wb_tick);
+			m_scheduler.WaitPriorityOperations(wb_tick);
+		}
 		{
 			std::shared_lock lock(m_gpu_modified_mutex);
 			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),

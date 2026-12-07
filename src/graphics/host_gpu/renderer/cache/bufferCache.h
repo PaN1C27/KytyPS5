@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -111,6 +112,13 @@ public:
 	}
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	// The tick of the latest async buffer write-back pending over the range's pages, or 0.
+	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size) const;
+	bool                   WaitWriteBack(uint64_t address, uint64_t size);
+	// Proactively records async downloads for GPU-dirty bytes in hot CPU-accessed blocks.
+	[[nodiscard]] bool     WriteBackHotBuffers();
+	void                   AdvanceWriteBackEpoch() noexcept { ++m_writeback_epoch; }
+	void                   ForgetHotReadbackRange(uint64_t vaddr, uint64_t size);
 	// Color metadata the GPU found free of the clear keys in `keys` (bits of code >> 5) stays so
 	// until a GPU write or download.
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
@@ -152,6 +160,18 @@ private:
 		uint64_t position = 0;
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
+	static constexpr uint64_t HotBlockSize = 256 * 1024;
+	static constexpr size_t   MaxHotReadbackBlocks = 512;
+	static constexpr uint64_t HotBlockTtlEpochs = 600;
+	static constexpr uint64_t MaxProactiveDownloadPerFlush = 16 * 1024 * 1024;
+
+	struct WriteBack {
+		uint64_t                id          = 0;
+		uint64_t                tick        = 0;
+		uint64_t                min_address = 0;
+		uint64_t                max_end     = 0;
+		std::vector<GuestRange> ranges;
+	};
 
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
@@ -175,6 +195,8 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               RecordHotReadbackRange(uint64_t vaddr, uint64_t size);
+	void               TouchHotReadbackRange(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -188,6 +210,13 @@ private:
 	mutable std::shared_mutex                         m_gpu_modified_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	RangeSet                                          m_gpu_downloading_ranges;
+	mutable std::mutex                                m_write_back_mutex;
+	std::deque<WriteBack>                             m_write_backs;
+	std::atomic<uint32_t>                             m_pending_write_backs {0};
+	uint64_t                                          m_next_write_back_id = 0;
+	// GPU-thread-only map of 256 KiB blocks recently faulted by the CPU -> last confirmed epoch.
+	std::map<uint64_t, uint64_t>                      m_hot_readback_blocks;
+	uint64_t                                          m_writeback_epoch = 0;
 	// GPU-thread-only clean sub-page guest writes pending batched upload to registered buffers.
 	RangeSet                                          m_pending_subpage_writes;
 	bool                                              m_has_pending_subpage_writes = false;

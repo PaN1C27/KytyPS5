@@ -1231,6 +1231,91 @@ void TestRangeSetScopedExtraction() {
   Check(!pending.Intersects(0x1080, 0x1080), "pending subtracted queried range");
 }
 
+void TestAsyncDownloadWriteBackTracking() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 4;
+  constexpr uint64_t size = pages * page_size;
+  auto *memory = Allocate(pages);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+
+  tracker.ForEachUploadRange(
+      address, size, true, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {});
+  Check(tracker.IsRegionGpuModified(address, size) &&
+            !tracker.IsRegionGpuWriteBack(address, size) &&
+            Protection(memory) == PAGE_NOACCESS,
+        "async download setup did not establish GPU ownership");
+
+  std::vector<std::pair<uint64_t, uint64_t>> candidates;
+  tracker.ForEachAsyncDownloadCandidate(
+      address, size, [&](uint64_t start, uint64_t bytes) noexcept {
+        candidates.emplace_back(start, bytes);
+      });
+  Check(candidates.size() == 1 && candidates[0].first == address &&
+            candidates[0].second == size,
+        "ForEachAsyncDownloadCandidate did not report full GPU-dirty range");
+
+  // Move the middle two pages to in-flight GPU write-back; protection stays NOACCESS.
+  const uint64_t wb_addr = address + page_size;
+  const uint64_t wb_size = 2 * page_size;
+  tracker.BeginAsyncDownload(wb_addr, wb_size);
+  Check(!tracker.IsRegionGpuModified(wb_addr, wb_size) &&
+            tracker.IsRegionGpuWriteBack(wb_addr, wb_size) &&
+            tracker.IsRegionGpuModified(address, page_size) &&
+            tracker.IsRegionGpuModified(address + 3 * page_size, page_size) &&
+            Protection(memory + page_size) == PAGE_NOACCESS &&
+            Protection(memory + 2 * page_size) == PAGE_NOACCESS,
+        "BeginAsyncDownload did not transfer ownership while preserving NOACCESS");
+
+  // Re-marking page 1 as GPU-dirty on a newer tick must keep it excluded from new candidates.
+  tracker.ForEachUploadRange(
+      wb_addr, page_size, true, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {});
+  Check(tracker.IsRegionGpuModified(wb_addr, page_size) &&
+            tracker.IsRegionGpuWriteBack(wb_addr, page_size),
+        "re-marking GPU dirty on write-back page failed");
+
+  candidates.clear();
+  tracker.ForEachAsyncDownloadCandidate(
+      address, size, [&](uint64_t start, uint64_t bytes) noexcept {
+        candidates.emplace_back(start, bytes);
+      });
+  Check(candidates.size() == 2 && candidates[0].first == address &&
+            candidates[0].second == page_size &&
+            candidates[1].first == address + 3 * page_size &&
+            candidates[1].second == page_size,
+        "ForEachAsyncDownloadCandidate did not exclude active write-back pages");
+
+  // Finishing page 1 keeps NOACCESS (still GPU-dirty); finishing page 2 restores READONLY.
+  tracker.FinishAsyncDownload(wb_addr, page_size);
+  Check(!tracker.IsRegionGpuWriteBack(wb_addr, page_size) &&
+            tracker.IsRegionGpuModified(wb_addr, page_size) &&
+            Protection(memory + page_size) == PAGE_NOACCESS,
+        "FinishAsyncDownload dropped NOACCESS while newer GPU write remained dirty");
+
+  // 4-arg InvalidateRegion on page 2 invokes on_wait_writeback, then marks CPU dirty.
+  uint32_t flushes = 0;
+  uint32_t waits = 0;
+  tracker.InvalidateRegion(
+      address + 2 * page_size + 16, 32, [&] { flushes++; },
+      [&] {
+        waits++;
+        tracker.FinishAsyncDownload(address + 2 * page_size, page_size);
+      });
+  Check(flushes == 0 && waits == 1 &&
+            !tracker.IsRegionGpuWriteBack(address + 2 * page_size, page_size) &&
+            tracker.IsRegionCpuModified(address + 2 * page_size, page_size) &&
+            Protection(memory + 2 * page_size) == PAGE_READWRITE,
+        "4-arg InvalidateRegion did not wait for write-back and transition to CPU dirty");
+
+  // Clean up remaining GPU-dirty pages so PageManager destructor sees zero watchers.
+  tracker.UnmarkRegionAsGpuModified(address, size);
+  tracker.MarkRegionAsCpuModified(address, size);
+  Release(memory);
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1269,6 +1354,7 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestAsyncDownloadWriteBackTracking();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

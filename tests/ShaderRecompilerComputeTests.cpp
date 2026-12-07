@@ -6824,6 +6824,186 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  void CheckBufferCacheProactiveAsyncReadback() {
+    constexpr const char *name = "BufferCacheProactiveAsyncReadback";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t hot_offset = 0x10000;
+    constexpr uint64_t other_offset = 0x80000;
+    constexpr uint32_t val_stale = 0x0badc0deu;
+    constexpr uint32_t val1 = 0x11223344u;
+    constexpr uint32_t val2 = 0x55667788u;
+    constexpr uint32_t val3 = 0x99aabbccu;
+    constexpr uint32_t val4 = 0xddeeff00u;
+    constexpr uint32_t val5 = 0x13572468u;
+    constexpr uint32_t val_other = 0xcafebabeu;
+
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "async-readback direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "async-readback fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    const uint64_t hot_addr = base + hot_offset;
+    const uint64_t other_addr = base + other_offset;
+    std::memcpy(memory + hot_offset, &val_stale, sizeof(val_stale));
+    std::memcpy(memory + other_offset, &val_stale, sizeof(val_stale));
+
+    {
+      auto &cache = context.GetBufferCache();
+      context.MapMemory(base, allocation_size);
+
+      auto gpu_write = [&](uint64_t addr, uint32_t value) {
+        (void)cache.ObtainBuffer(addr, sizeof(value), true, false);
+        cache.FillBuffer(addr, sizeof(value), value, false);
+      };
+
+      // Case 1: Cold fault learns hot block -> proactive async readback eliminates sync stall.
+      context.GetGpu().SendCommandSync([&] { gpu_write(hot_addr, val1); });
+      Require(name, "case1 cold read fault",
+              context.HandleFault(PageFaultAccess::Read, hot_addr),
+              "cold read fault failed");
+      uint32_t read_back = 0;
+      std::memcpy(&read_back, memory + hot_offset, sizeof(read_back));
+      Require(name, "case1 cold read value", read_back == val1,
+              "cold read fault returned wrong value");
+
+      uint64_t wb_tick1 = 0;
+      bool queued1 = false;
+      context.GetGpu().SendCommandSync([&] {
+        gpu_write(hot_addr, val2);
+        queued1 = cache.WriteBackHotBuffers();
+        wb_tick1 = cache.WriteBackTick(hot_addr, sizeof(val2));
+        scheduler.Flush();
+      });
+      Require(name, "case1 proactive queue",
+              queued1 && wb_tick1 != 0 &&
+                  !cache.IsRegionGpuModified(hot_addr, sizeof(val2)),
+              "WriteBackHotBuffers did not queue proactive async download");
+      scheduler.WaitPriorityOperations(wb_tick1);
+      std::memcpy(&read_back, memory + hot_offset, sizeof(read_back));
+      const auto tick_before_write = scheduler.CurrentTick();
+      Require(name, "case1 published value and fast write fault",
+              read_back == val2 &&
+                  cache.WriteBackTick(hot_addr, sizeof(val2)) == 0 &&
+                  !cache.HasGpuDirtyBytes(hot_addr, sizeof(val2)) &&
+                  context.HandleFault(PageFaultAccess::Write, hot_addr) &&
+                  cache.IsRegionCpuModified(hot_addr, sizeof(val2)) &&
+                  scheduler.CurrentTick() == tick_before_write,
+              "proactive async download did not publish cleanly or stalled on CPU write fault");
+
+      // Case 2: CPU fault while async readback is still in flight waits only on older tick.
+      std::binary_semaphore block2_entered{0};
+      std::binary_semaphore block2_release{0};
+      uint64_t wb_tick2 = 0;
+      uint64_t current_tick_after_flush2 = 0;
+      bool queued2 = false;
+      context.GetGpu().SendCommandSync([&] {
+        gpu_write(hot_addr, val3);
+        scheduler.DeferPriorityOperation([&] {
+          block2_entered.release();
+          block2_release.acquire();
+        });
+        queued2 = cache.WriteBackHotBuffers();
+        wb_tick2 = cache.WriteBackTick(hot_addr, sizeof(val3));
+        scheduler.Flush();
+        current_tick_after_flush2 = scheduler.CurrentTick();
+        // Record uncommitted work on the new CurrentTick() to verify it is NOT flushed.
+        gpu_write(other_addr, val_other);
+      });
+      Require(name, "case2 in-flight setup",
+              queued2 && wb_tick2 != 0 && current_tick_after_flush2 == wb_tick2 + 1,
+              "case2 failed to queue in-flight async readback");
+      std::jthread releaser2([&] {
+        block2_entered.acquire();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        block2_release.release();
+      });
+      Require(name, "case2 fault waits for older tick",
+              context.HandleFault(PageFaultAccess::Read, hot_addr),
+              "case2 HandleFault returned false");
+      releaser2.join();
+      std::memcpy(&read_back, memory + hot_offset, sizeof(read_back));
+      Require(name, "case2 value without flushing CurrentTick",
+              read_back == val3 &&
+                  cache.WriteBackTick(hot_addr, sizeof(val3)) == 0 &&
+                  scheduler.CurrentTick() == current_tick_after_flush2,
+              "in-flight async readback fault returned wrong data or flushed newer CurrentTick");
+
+      // Case 3: GPU rewrite on T+1 while T async readback is in flight never corrupts T+1 data.
+      std::binary_semaphore block3_entered{0};
+      std::binary_semaphore block3_release{0};
+      uint64_t wb_tick3 = 0;
+      bool queued3 = false;
+      bool duplicate_queued = true;
+      context.GetGpu().SendCommandSync([&] {
+        gpu_write(hot_addr, val4);
+        scheduler.DeferPriorityOperation([&] {
+          block3_entered.release();
+          block3_release.acquire();
+        });
+        queued3 = cache.WriteBackHotBuffers();
+        wb_tick3 = cache.WriteBackTick(hot_addr, sizeof(val4));
+        scheduler.Flush();
+      });
+      block3_entered.acquire();
+      context.GetGpu().SendCommandSync([&] {
+        gpu_write(hot_addr, val5);
+        duplicate_queued = cache.WriteBackHotBuffers();
+      });
+      Require(name, "case3 skips overlapping write-back",
+              queued3 && wb_tick3 != 0 && !duplicate_queued &&
+                  cache.IsRegionGpuModified(hot_addr, sizeof(val5)),
+              "overlapping async readback was not skipped while prior write-back was active");
+      block3_release.release();
+      scheduler.WaitPriorityOperations(wb_tick3);
+      uint32_t after_t3_backing = 0;
+      Libs::LibKernel::Memory::TryReadBacking(hot_addr, &after_t3_backing,
+                                              sizeof(after_t3_backing));
+      Require(name, "case3 preserves newer GPU dirty state after older publish",
+              after_t3_backing == val4 &&
+                  cache.WriteBackTick(hot_addr, sizeof(val5)) == 0 &&
+                  cache.IsRegionGpuModified(hot_addr, sizeof(val5)),
+              "older publish cleared newer GPU-dirty ownership");
+      cache.ReadMemory(hot_addr, sizeof(val5));
+      std::memcpy(&read_back, memory + hot_offset, sizeof(read_back));
+      Require(name, "case3 reads newer GPU value",
+              read_back == val5 && !cache.IsRegionGpuModified(hot_addr, sizeof(val5)),
+              "newer GPU write was clobbered by older async readback");
+
+      // Case 4: Unmap purges hot blocks and shuts down with zero leaked watchers.
+      context.UnmapMemory(base, allocation_size);
+      context.GetGpu().SendCommandSync([&] { scheduler.Finish(); });
+    }
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "async-readback direct-memory mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "async-readback direct-memory allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckResidentImageHeap() {
     constexpr const char *name = "ResidentImageHeap";
     constexpr uintptr_t base = 0x0000000206800000ull;
@@ -65119,6 +65299,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    vulkan.CheckBufferCacheProactiveAsyncReadback();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
@@ -65454,6 +65635,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    vulkan.CheckBufferCacheProactiveAsyncReadback();
   } else {
     skipped_device_checks = true;
   }

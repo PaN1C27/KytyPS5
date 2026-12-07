@@ -862,7 +862,8 @@ bool TryGetCleanBufferBackingWindow(uint64_t vaddr, uint64_t size, uint64_t& out
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
 	    !Graphics::GuestGpu::IsGpuThread() ||
-	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
+	    (!GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) &&
+	     GetGpuResources().GetBufferCache().WriteBackTick(vaddr, size) == 0) ||
 	    GetGpuResources().GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
 	    GetGpuResources().GetTextureCache().HasReadTrackedImage(vaddr, size) ||
 	    !TryReadBufferBacking(vaddr, data, size)) {

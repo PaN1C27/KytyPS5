@@ -224,6 +224,7 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -313,6 +314,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		const uint32_t* write_src = write_one_address ? &src[dw_num - 1u] : src;
 		if (GuestRange {dst, write_size}.Valid() && m_renderer.IsMapped(dst, write_size) &&
 		    m_renderer.GetTextureCache().WriteBackTick(dst, write_size) == 0 &&
+		    m_renderer.GetBufferCache().WriteBackTick(dst, write_size) == 0 &&
 		    !m_renderer.GetTextureCache().HasReadTrackedImage(dst, write_size)) {
 			auto& buffers = m_renderer.GetBufferCache();
 			if (buffers.IsRegionGpuModified(dst, write_size)) {
@@ -1029,6 +1031,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		auto&      buffers = m_renderer.GetBufferCache();
 		if (GuestRange {vaddr, size}.Valid() && buffers.IsRegionGpuModified(vaddr, size) &&
 		    !buffers.HasGpuDirtyBytes(vaddr, size) &&
+		    buffers.WriteBackTick(vaddr, size) == 0 &&
 		    !m_renderer.GetTextureCache().HasReadTrackedImage(vaddr, size) &&
 		    LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			buffers.WriteRegisteredBuffers(vaddr, value, size);
@@ -1058,6 +1061,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
 	if (interrupt) {
+		(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
@@ -1069,6 +1073,7 @@ void CommandProcessor::WriteBackImages() {
 	// GPU-written images are copied back without holding any signal: a held signal exposes the host
 	// GPU's speed. Guest accesses to them wait for the copies.
 	if (m_renderer.GetTextureCache().WriteBackImages()) {
+		(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 		GetScheduler().Flush();
 	}
 }
@@ -1171,6 +1176,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
+	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
+	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
 	GetScheduler().Flush();
@@ -1180,6 +1187,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
+	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
