@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -49,6 +50,10 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	if (device_checkpoints_enabled) {
+		m_device_checkpoints = std::make_unique<DeviceCheckpoint[]>(DEVICE_CHECKPOINT_RING_SIZE);
+		m_device_checkpoint_next.store(0, std::memory_order_relaxed);
+	}
 	return true;
 }
 
@@ -74,6 +79,173 @@ void GraphicContext::LogMemoryBudget() const {
 		     i, static_cast<uint64_t>(budgets[i].usage), static_cast<uint64_t>(budgets[i].budget),
 		     static_cast<uint64_t>(budgets[i].statistics.allocationBytes),
 		     static_cast<uint64_t>(budgets[i].statistics.blockBytes));
+	}
+}
+
+void GraphicContext::RecordDeviceCheckpoint(vk::CommandBuffer       cmd,
+                                            const DeviceCheckpoint& checkpoint) {
+	if (!device_checkpoints_enabled || cmd == nullptr || !m_device_checkpoints ||
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV == nullptr) {
+		return;
+	}
+	const uint64_t seq = m_device_checkpoint_next.fetch_add(1, std::memory_order_relaxed);
+	m_device_checkpoints[seq % DEVICE_CHECKPOINT_RING_SIZE] = checkpoint;
+	cmd.setCheckpointNV(reinterpret_cast<const void*>(static_cast<uintptr_t>(seq + 1)));
+}
+
+void GraphicContext::LogDeviceFaultInfo() {
+	if (m_fault_logged.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+
+	if (device_fault_enabled && device != nullptr &&
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT != nullptr) {
+		vk::DeviceFaultCountsEXT counts {};
+		const auto               count_res = device.getFaultInfoEXT(&counts, nullptr);
+		if (count_res != vk::Result::eSuccess && count_res != vk::Result::eIncomplete) {
+			Log::WriteToConsoleAndLog(fmt::format("Vulkan device fault query failed: {}\n",
+			                                      vk::to_string(count_res)));
+		} else {
+			counts.vendorBinarySize = 0;
+			std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+			std::vector<vk::DeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
+			vk::DeviceFaultInfoEXT                     info {};
+			info.pAddressInfos     = addresses.empty() ? nullptr : addresses.data();
+			info.pVendorInfos      = vendors.empty() ? nullptr : vendors.data();
+			info.pVendorBinaryData = nullptr;
+
+			const auto info_res = device.getFaultInfoEXT(&counts, &info);
+			if (info_res != vk::Result::eSuccess && info_res != vk::Result::eIncomplete) {
+				Log::WriteToConsoleAndLog(fmt::format("Vulkan device fault read failed: {}\n",
+				                                      vk::to_string(info_res)));
+			} else {
+				const auto safe_str = [](const auto& arr) -> std::string {
+					const size_t len = strnlen(arr.data(), arr.size());
+					return std::string(arr.data(), len);
+				};
+				Log::WriteToConsoleAndLog(
+				    fmt::format("Vulkan device fault: description='{}' addresses={} vendors={}\n",
+				                safe_str(info.description), counts.addressInfoCount,
+				                counts.vendorInfoCount));
+				for (uint32_t i = 0; i < counts.addressInfoCount && i < addresses.size(); ++i) {
+					const auto& addr = addresses[i];
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "  fault address[{}]: type={} addr=0x{:016x} precision=0x{:x}\n", i,
+					    vk::to_string(addr.addressType), static_cast<uint64_t>(addr.reportedAddress),
+					    static_cast<uint64_t>(addr.addressPrecision)));
+				}
+				for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
+					const auto& vendor = vendors[i];
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "  fault vendor[{}]: code=0x{:016x} data=0x{:016x} desc='{}'\n", i,
+					    vendor.vendorFaultCode, vendor.vendorFaultData,
+					    safe_str(vendor.description)));
+				}
+			}
+		}
+	}
+
+	if (!device_checkpoints_enabled || queue == nullptr || !m_device_checkpoints) {
+		return;
+	}
+
+	const auto kind_name = [](DeviceCheckpointKind kind) -> const char* {
+		switch (kind) {
+			case DeviceCheckpointKind::ComputeDirect: return "ComputeDirect";
+			case DeviceCheckpointKind::ComputeIndirect: return "ComputeIndirect";
+			case DeviceCheckpointKind::Draw: return "Draw";
+			case DeviceCheckpointKind::RayTracing: return "RayTracing";
+			case DeviceCheckpointKind::Submit: return "Submit";
+			case DeviceCheckpointKind::None:
+			default: return "None";
+		}
+	};
+
+	const auto format_checkpoint = [&](uint64_t seq) -> std::string {
+		const auto& cp = m_device_checkpoints[seq % DEVICE_CHECKPOINT_RING_SIZE];
+		return fmt::format("seq={} tick={} kind={} primary=0x{:016x} secondary=0x{:016x} "
+		                   "args=({},{},{})",
+		                   seq, cp.tick, kind_name(cp.kind), cp.primary_hash, cp.secondary_hash,
+		                   cp.arg0, cp.arg1, cp.arg2);
+	};
+
+	Common::LockGuard lock(queue_mutex);
+	const uint64_t    head = m_device_checkpoint_next.load(std::memory_order_acquire);
+	const uint64_t    tail =
+	    head > DEVICE_CHECKPOINT_RING_SIZE ? head - DEVICE_CHECKPOINT_RING_SIZE : 0;
+
+	struct ReportedCheckpoint {
+		std::string stage;
+		const void* marker = nullptr;
+	};
+	std::vector<ReportedCheckpoint> reported;
+	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointData2NV != nullptr) {
+		uint32_t count = 0;
+		queue.getCheckpointData2NV(&count, nullptr);
+		std::vector<vk::CheckpointData2NV> data(count);
+		if (count > 0) {
+			queue.getCheckpointData2NV(&count, data.data());
+		}
+		reported.reserve(count);
+		for (uint32_t i = 0; i < count && i < data.size(); ++i) {
+			reported.push_back(
+			    {vk::to_string(data[i].stage), data[i].pCheckpointMarker});
+		}
+	} else if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointDataNV != nullptr) {
+		uint32_t count = 0;
+		queue.getCheckpointDataNV(&count, nullptr);
+		std::vector<vk::CheckpointDataNV> data(count);
+		if (count > 0) {
+			queue.getCheckpointDataNV(&count, data.data());
+		}
+		reported.reserve(count);
+		for (uint32_t i = 0; i < count && i < data.size(); ++i) {
+			reported.push_back(
+			    {vk::to_string(data[i].stage), data[i].pCheckpointMarker});
+		}
+	} else {
+		return;
+	}
+
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Vulkan queue checkpoints: count={} recorded_seq=[{}, {})\n", reported.size(), tail, head));
+
+	bool     has_valid = false;
+	uint64_t min_seq   = UINT64_MAX;
+	uint64_t max_seq   = 0;
+	for (size_t i = 0; i < reported.size(); ++i) {
+		const auto raw = reinterpret_cast<uintptr_t>(reported[i].marker);
+		if (raw > 0) {
+			const uint64_t seq = static_cast<uint64_t>(raw - 1);
+			if (seq >= tail && seq < head) {
+				has_valid = true;
+				min_seq   = std::min(min_seq, seq);
+				max_seq   = std::max(max_seq, seq);
+				Log::WriteToConsoleAndLog(fmt::format("  checkpoint[{}]: stage={} marker=0x{:x} {}\n",
+				                                      i, reported[i].stage,
+				                                      static_cast<uint64_t>(raw),
+				                                      format_checkpoint(seq)));
+				continue;
+			}
+		}
+		Log::WriteToConsoleAndLog(fmt::format("  checkpoint[{}]: stage={} marker=0x{:x} (out of range)\n",
+		                                      i, reported[i].stage, static_cast<uint64_t>(raw)));
+	}
+
+	if (has_valid) {
+		const uint64_t win_begin = std::max(tail, min_seq > 2 ? min_seq - 2 : uint64_t {0});
+		const uint64_t win_end   = std::min(head, std::min(max_seq + 3, win_begin + 32));
+		Log::WriteToConsoleAndLog(fmt::format("  checkpoint window [{}, {}):\n", win_begin, win_end));
+		for (uint64_t seq = win_begin; seq < win_end; ++seq) {
+			Log::WriteToConsoleAndLog(fmt::format("    {}\n", format_checkpoint(seq)));
+		}
+	} else if (head > tail) {
+		const uint64_t win_begin = std::max(tail, head > 16 ? head - 16 : uint64_t {0});
+		Log::WriteToConsoleAndLog(
+		    fmt::format("  recent checkpoints [{}, {}):\n", win_begin, head));
+		for (uint64_t seq = win_begin; seq < head; ++seq) {
+			Log::WriteToConsoleAndLog(fmt::format("    {}\n", format_checkpoint(seq)));
+		}
 	}
 }
 

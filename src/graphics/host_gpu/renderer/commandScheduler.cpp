@@ -303,6 +303,12 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	m_command.EndRendering();
+	m_graphics.RecordDeviceCheckpoint(m_command.m_buffer,
+	                                  {
+	                                      .tick = m_master.CurrentTick(),
+	                                      .kind = GraphicContext::DeviceCheckpointKind::Submit,
+	                                  });
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -336,6 +342,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) {
+			graphics.LogDeviceFaultInfo();
+		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 

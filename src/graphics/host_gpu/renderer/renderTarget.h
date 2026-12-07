@@ -16,11 +16,17 @@ struct RenderAttachment {
 	std::array<uint32_t, 2> clear_value   = {};
 	bool                    has_depth     = false;
 	bool                    depth_clear   = false;
+	bool                    depth_store   = true;
 	bool                    has_stencil   = false;
 	bool                    stencil_clear = false;
+	bool                    stencil_store = true;
 
 	bool operator==(const RenderAttachment&) const = default;
 };
+
+[[nodiscard]] inline constexpr vk::AttachmentStoreOp AttachmentStoreOp(bool store) noexcept {
+	return store ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eNone;
+}
 
 struct RenderState {
 	std::array<RenderAttachment, RENDER_COLOR_ATTACHMENTS_MAX> color_attachments;

@@ -607,6 +607,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetGraphics().RecordDeviceCheckpoint(
+	    vk_buffer, {
+	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
+	                   .primary_hash   = program.shader_hash,
+	                   .secondary_hash = cs_regs.cs_regs.data_addr,
+	                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeDirect,
+	                   .arg0           = thread_group_x,
+	                   .arg1           = thread_group_y,
+	                   .arg2           = thread_group_z,
+	               });
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -792,6 +802,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	               std::span {&descriptor_stage, 1u});
 	EmitComputePreBarrier(vk_buffer, input_info, bindings);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetGraphics().RecordDeviceCheckpoint(
+	    vk_buffer, {
+	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
+	                   .primary_hash   = program.shader_hash,
+	                   .secondary_hash = cs_regs.cs_regs.data_addr,
+	                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeIndirect,
+	                   .arg0           = static_cast<uint32_t>(args_addr),
+	                   .arg1           = static_cast<uint32_t>(args_addr >> 32u),
+	                   .arg2           = mode,
+	               });
 	vk_buffer.dispatchIndirect(indirect_buffer->Handle(), indirect_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	RecordComputeDispatch(vk_buffer, input_info, bindings, true);

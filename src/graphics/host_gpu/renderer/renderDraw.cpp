@@ -530,9 +530,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			             ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
 			             : vk::ImageLayout::eGeneral;
 		}
-		// The attachment store writes even when guest depth/stencil tests do not.
-		const auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-		                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		vk::AccessFlags2 access = vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+		if (draw_writes) {
+			access |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		}
 		image.binding.attachment_layout = layout;
 		image.binding.attachment_access = access;
 		const auto& view                = depth.desc.view_info;
@@ -551,9 +552,13 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
 		attachment.depth_clear =
 		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth);
+		attachment.depth_store =
+		    static_cast<bool>(draw_writes & vk::ImageAspectFlagBits::eDepth);
 		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
 		attachment.stencil_clear =
 		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
+		attachment.stencil_store =
+		    static_cast<bool>(draw_writes & vk::ImageAspectFlagBits::eStencil);
 	}
 	if (color_count == 0 && !depth.image_id) {
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
@@ -1272,6 +1277,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	buffer.BeginRendering(rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+	const uint64_t vs_hash = state.vertex_info[0].stage.module->info.shader_hash;
+	const uint64_t ps_hash =
+	    state.ps_active && state.ps_input_info.stage.module != nullptr
+	        ? state.ps_input_info.stage.module->info.shader_hash
+	        : 0;
+	m_context.GetGraphics().RecordDeviceCheckpoint(
+	    vk_buffer, {
+	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
+	                   .primary_hash   = vs_hash,
+	                   .secondary_hash = ps_hash,
+	                   .kind           = GraphicContext::DeviceCheckpointKind::Draw,
+	                   .arg0           = draw.index_count,
+	                   .arg1           = draw.instance_count,
+	                   .arg2           = (mesh_active ? 1u : 0u) | (mesh_task ? 2u : 0u) |
+	                                     (args_buffer.first != nullptr ? 4u : 0u) |
+	                                     (draw.indexed ? 8u : 0u),
+	               });
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	if (mesh_task) {

@@ -4,6 +4,8 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 
+#include <cinttypes>
+
 namespace Libs::Graphics {
 
 MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics) {
@@ -25,7 +27,13 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) {
+			m_graphics.LogDeviceFaultInfo();
+		}
+		EXIT("MasterSemaphore::Refresh failed: %s, known_gpu_tick=%" PRIu64 "\n",
+		     vk::to_string(result).c_str(), m_gpu_tick.load(std::memory_order_acquire));
+	}
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
@@ -51,7 +59,13 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) {
+			m_graphics.LogDeviceFaultInfo();
+		}
+		EXIT("MasterSemaphore::Wait failed: %s, tick=%" PRIu64 " known_gpu_tick=%" PRIu64 "\n",
+		     vk::to_string(result).c_str(), tick, m_gpu_tick.load(std::memory_order_acquire));
+	}
 	Refresh();
 }
 

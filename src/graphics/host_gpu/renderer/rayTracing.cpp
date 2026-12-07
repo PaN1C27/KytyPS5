@@ -1033,6 +1033,16 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		m_graphics.RecordDeviceCheckpoint(
+		    command, {
+		                 .tick           = m_scheduler.CurrentTick(),
+		                 .primary_hash   = tlas,
+		                 .secondary_hash = static_cast<uint64_t>(mode),
+		                 .kind           = GraphicContext::DeviceCheckpointKind::RayTracing,
+		                 .arg0           = static_cast<uint32_t>(mode),
+		                 .arg1           = static_cast<uint32_t>(groups),
+		                 .arg2           = top.trinity ? 1u : 0u,
+		             });
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
@@ -1063,6 +1073,16 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		info.scratchData.deviceAddress += scratch;
 	}
 	if (!builds.empty()) {
+		m_graphics.RecordDeviceCheckpoint(
+		    command, {
+		                 .tick           = m_scheduler.CurrentTick(),
+		                 .primary_hash   = tlas,
+		                 .secondary_hash = 100,
+		                 .kind           = GraphicContext::DeviceCheckpointKind::RayTracing,
+		                 .arg0           = 100,
+		                 .arg1           = static_cast<uint32_t>(builds.size()),
+		                 .arg2           = top.trinity ? 1u : 0u,
+		             });
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
 	}
@@ -1082,11 +1102,22 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.scratchData.deviceAddress = scratch;
 	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
+	m_graphics.RecordDeviceCheckpoint(
+	    command, {
+	                 .tick           = m_scheduler.CurrentTick(),
+	                 .primary_hash   = tlas,
+	                 .secondary_hash = 101,
+	                 .kind           = GraphicContext::DeviceCheckpointKind::RayTracing,
+	                 .arg0           = 101,
+	                 .arg1           = top.instance_slots,
+	                 .arg2           = top.trinity ? 1u : 0u,
+	             });
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 	StageBarrier(command, Stage::eAccelerationStructureBuildKHR | Stage::eComputeShader,
 	             Access::eAccelerationStructureWriteKHR | Access::eShaderWrite,
-	             Stage::eComputeShader | Stage::eTransfer,
-	             Access::eAccelerationStructureReadKHR | Access::eShaderRead | Access::eTransferRead);
+	             Stage::eComputeShader | Stage::eAllGraphics | Stage::eTransfer,
+	             Access::eAccelerationStructureReadKHR | Access::eShaderRead |
+	                 Access::eTransferRead);
 
 	if (readback) {
 		Reserve(area.buffer, vk::BufferUsageFlagBits::eTransferDst, layout.size,
@@ -1181,6 +1212,9 @@ void RayTracing::RunGarbageCollector() {
 	}
 	m_keys.clear();
 	for (auto& area: m_areas) {
+		if (area.tick != 0 && !m_scheduler.IsFree(area.tick)) {
+			Retire(area.buffer);
+		}
 		area.tick = 0;
 	}
 }

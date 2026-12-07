@@ -22236,10 +22236,11 @@ public:
             stencil_write
                 ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
                 : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
-        const auto expected_access =
+        const vk::AccessFlags2 expected_access =
             vk::AccessFlagBits2::eShaderRead |
             vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-            vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+            (stencil_write ? vk::AccessFlagBits2::eDepthStencilAttachmentWrite
+                           : vk::AccessFlags2{});
         const auto &vertex_image = shared_bindings.vertex[0].images[0];
         Require(name, "sampled depth and stencil attachment layout",
                 shared_depth.image_id == phased_depth.image_id &&
@@ -22254,6 +22255,9 @@ public:
                     MakeImageInfo(pixel_image).imageLayout == expected_layout &&
                     shared_rendering.depth_stencil_attachment.image_layout ==
                         expected_layout &&
+                    !shared_rendering.depth_stencil_attachment.depth_store &&
+                    shared_rendering.depth_stencil_attachment.stencil_store ==
+                        stencil_write &&
                     shared_image.backing.state.layout == expected_layout &&
                     shared_image.backing.state.access_mask == expected_access,
                 "stencil sampling and writes lost the feedback aspect, shared "
@@ -60173,6 +60177,34 @@ void CheckDepthFeedbackAspects() {
   std::printf("[host]    %-32s ok\n", "DepthFeedbackAspects");
 }
 
+void CheckDepthStencilAttachmentStoreOp() {
+  Require("DepthStencilAttachmentStoreOp", "read-only storeOp",
+          AttachmentStoreOp(false) == vk::AttachmentStoreOp::eNone,
+          "read-only attachment must use AttachmentStoreOp::eNone");
+  Require("DepthStencilAttachmentStoreOp", "writable storeOp",
+          AttachmentStoreOp(true) == vk::AttachmentStoreOp::eStore,
+          "writable attachment must use AttachmentStoreOp::eStore");
+
+  RenderAttachment read_only{};
+  read_only.has_depth = true;
+  read_only.depth_store = false;
+  read_only.has_stencil = true;
+  read_only.stencil_store = false;
+
+  RenderAttachment depth_write = read_only;
+  depth_write.depth_store = true;
+  Require("DepthStencilAttachmentStoreOp", "depth_store equality",
+          !(read_only == depth_write),
+          "RenderAttachment equality must distinguish depth_store");
+
+  RenderAttachment stencil_write = read_only;
+  stencil_write.stencil_store = true;
+  Require("DepthStencilAttachmentStoreOp", "stencil_store equality",
+          !(read_only == stencil_write),
+          "RenderAttachment equality must distinguish stencil_store");
+  std::printf("[host]    %-32s ok\n", "DepthStencilAttachmentStoreOp");
+}
+
 void CheckDynamicRenderingState() {
   RenderState first{};
   first.width = 64;
@@ -64753,6 +64785,7 @@ int main(int argc, char **argv) {
   CheckPs5DepthRegisterDecoding();
   CheckDepthAttachmentWrites();
   CheckDepthFeedbackAspects();
+  CheckDepthStencilAttachmentStoreOp();
   CheckDynamicRenderingState();
   CheckDepthTargetFootprints();
 #else
@@ -64762,6 +64795,7 @@ int main(int argc, char **argv) {
   }
   CheckShaderRecompilerFatalContracts();
   CheckDepthFeedbackAspects();
+  CheckDepthStencilAttachmentStoreOp();
   VulkanHarness vulkan;
   const bool rasterization = vulkan.RasterizationSupported();
   bool skipped_device_checks = false;

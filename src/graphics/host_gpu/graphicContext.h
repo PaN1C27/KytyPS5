@@ -6,7 +6,9 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <tuple>
@@ -44,6 +46,28 @@ struct GraphicContext {
 	bool                               occlusion_query_precise_enabled       = false;
 	bool                               supports_block_texel_view              = false;
 	bool                               draw_indirect_count_enabled           = false;
+	bool                               device_fault_enabled                  = false;
+	bool                               device_checkpoints_enabled            = false;
+
+	enum class DeviceCheckpointKind : uint32_t {
+		None = 0,
+		ComputeDirect,
+		ComputeIndirect,
+		Draw,
+		RayTracing,
+		Submit,
+	};
+
+	struct DeviceCheckpoint {
+		uint64_t             tick           = 0;
+		uint64_t             primary_hash   = 0;
+		uint64_t             secondary_hash = 0;
+		DeviceCheckpointKind kind           = DeviceCheckpointKind::None;
+		uint32_t             arg0           = 0;
+		uint32_t             arg1           = 0;
+		uint32_t             arg2           = 0;
+	};
+	static constexpr size_t DEVICE_CHECKPOINT_RING_SIZE = 4096;
 	bool                                      mesh_shader_enabled                   = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
 	uint32_t                           subgroup_size                         = 0;
@@ -109,6 +133,8 @@ struct GraphicContext {
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
 	void               LogMemoryBudget() const;
+	void               LogDeviceFaultInfo();
+	void               RecordDeviceCheckpoint(vk::CommandBuffer cmd, const DeviceCheckpoint& checkpoint);
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
@@ -133,7 +159,10 @@ private:
 	mutable std::map<std::tuple<vk::Format, vk::ImageType, vk::ImageTiling, vk::ImageUsageFlags,
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
-	    m_image_format_properties;
+	                                    m_image_format_properties;
+	std::unique_ptr<DeviceCheckpoint[]> m_device_checkpoints;
+	std::atomic<uint64_t>               m_device_checkpoint_next {0};
+	std::atomic<bool>                   m_fault_logged {false};
 };
 
 struct VulkanImageState {
