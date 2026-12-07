@@ -377,7 +377,7 @@ void SetTouchPad(float x, bool down) {
 }
 
 void SetSwipeTouchPad(bool down, float x, float y) {
-	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, down, x, y);
+	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, down, x, y, false);
 }
 
 // Moves the swipe finger across 60% of the pad without clicking it, then lifts it.

@@ -239,6 +239,26 @@ void TestTouchPadSwipes() {
 	      "a new swipe did not lift the unfinished one first");
 }
 
+void TestMouseTouchPadDrawingDoesNotClick() {
+	Inputs inputs;
+	host_touches.clear();
+	HostInputKey(SDLK_F6, true);
+	HostInputKey(SDLK_F6, false);
+	Check(GetHostInputTouchPadVisualState().enabled,
+	      "F6 did not enable mouse touchpad mode");
+	HostInputMouseTouchPad(true, 100.0f, 100.0f);
+	HostInputMouseMotion(200.0f, 150.0f);
+	HostInputMouseTouchPad(false, 200.0f, 150.0f);
+	Check(host_touches.size() == 3u && host_touches[0].down && host_touches[1].down &&
+	          !host_touches[2].down && !host_touches[0].click && !host_touches[1].click &&
+	          !host_touches[2].click,
+	      "mouse touchpad drawing clicked the touchpad button or missed touch transitions");
+	HostInputKey(SDLK_F6, true);
+	HostInputKey(SDLK_F6, false);
+	Check(!GetHostInputTouchPadVisualState().enabled,
+	      "F6 did not disable mouse touchpad mode");
+}
+
 void TestDisabledMappingTabs() {
 	Config::ConfigOptions options;
 	const auto south = InputMap::SourceFromButton(SDL_GAMEPAD_BUTTON_SOUTH);
@@ -286,6 +306,7 @@ int main() {
 	TestTriggerLifecycleReset();
 	TestRemapReleasesHeldInput();
 	TestTouchPadSwipes();
+	TestMouseTouchPadDrawingDoesNotClick();
 	TestDisabledMappingTabs();
 	Config::Shutdown();
 	return 0;
