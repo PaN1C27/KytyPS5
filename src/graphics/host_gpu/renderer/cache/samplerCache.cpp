@@ -15,7 +15,8 @@ SamplerCache::~SamplerCache() {
 }
 
 vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border) {
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border};
+	const SamplerKey key {r.fields[0] & ~(1u << 15u), r.fields[1], r.fields[2], r.fields[3],
+	                      integer_border};
 	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
 		return iter->second;
 	}
@@ -133,20 +134,10 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.minLod                  = min_lod;
 	sampler_info.maxLod                  = max_lod;
 	sampler_info.borderColor             = border;
-	sampler_info.unnormalizedCoordinates = (r.ForceUnormCoords() ? VK_TRUE : VK_FALSE);
-
-	if (r.ForceUnormCoords()) {
-		sampler_info.addressModeU     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.addressModeV     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.addressModeW     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.mipmapMode       = vk::SamplerMipmapMode::eNearest;
-		sampler_info.minLod           = 0.0f;
-		sampler_info.maxLod           = 0.0f;
-		sampler_info.anisotropyEnable = VK_FALSE;
-		sampler_info.maxAnisotropy    = 1.0f;
-		sampler_info.compareEnable    = VK_FALSE;
-		sampler_info.mipLodBias       = 0.0f;
-	}
+	// Unnormalized coordinates are normalized in SPIR-V using OpImageQuerySizeLod so that
+	// Vulkan's unnormalizedCoordinates restrictions (no offsets/bias/gather/dref/mips/arrays/wrap)
+	// never reject valid RDNA2 sampling.
+	sampler_info.unnormalizedCoordinates = VK_FALSE;
 
 	// FILTER_MODE 0-2 equal VkSamplerReductionMode; 3 is undefined, compare samplers average.
 	vk::SamplerReductionModeCreateInfo reduction {};

@@ -192,23 +192,29 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	return sampler_id;
 }
 
-uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id, uint32_t mip,
-                          uint32_t array_index, bool sampler_dynamic) {
+uint32_t MakeSampledImageFromLoaded(EmitterState& state, uint32_t resource, uint32_t image_id,
+                                    uint32_t sampler_id, bool non_uniform) {
 	const auto& image_resource = state.program.info.images.at(resource);
 	EXIT_IF(image_resource.resource_class != IR::ImageResourceClass::Sampled);
-	const auto  image          = LoadImageDescriptor(state, resource, mip, array_index);
 	const auto  sampled_image = state.builder.AllocateId();
 	auto& definition = ImageDescriptorDefinition(state, image_resource,
 	                                             *IR::DescriptorBindingForImage(image_resource));
 	if (definition.sampled_type == 0) {
 		definition.sampled_type = state.builder.Type(spv::OpTypeSampledImage, definition.type);
 	}
-	state.builder.AddFunction(spv::OpSampledImage, definition.sampled_type, sampled_image, image,
+	state.builder.AddFunction(spv::OpSampledImage, definition.sampled_type, sampled_image, image_id,
 	                          sampler_id);
-	if (array_index != 0u || sampler_dynamic) {
+	if (non_uniform) {
 		DecorateNonUniformDescriptor(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	}
 	return sampled_image;
+}
+
+uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id, uint32_t mip,
+                          uint32_t array_index, bool sampler_dynamic) {
+	const auto image = LoadImageDescriptor(state, resource, mip, array_index);
+	return MakeSampledImageFromLoaded(state, resource, image, sampler_id,
+	                                  array_index != 0u || sampler_dynamic);
 }
 
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip,

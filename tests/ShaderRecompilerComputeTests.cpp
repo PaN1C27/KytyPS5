@@ -18368,6 +18368,144 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckUnnormalizedSamplerOffsetAndWrap() {
+    constexpr const char *name = "UnnormalizedSamplerOffsetWrap";
+    auto &context = RuntimeRenderer();
+    std::vector<u32> texels_2d(16);
+    for (u32 i = 0; i < 16; ++i) {
+      texels_2d[i] = std::bit_cast<u32>(static_cast<float>(10u + i));
+    }
+    auto image2d = CreateImage2D(name, 4, 4, vk::Format::eR32Sfloat,
+                                 vk::ImageUsageFlagBits::eSampled, texels_2d, 1,
+                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+
+    // Case 1: S#.ForceUnormCoords() == 1 with image_sample_lz_o (texel offset +1,+2) and Wrap.
+    {
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 1u << 15u; // ForceUnormCoords=1, ClampX=Wrap, ClampY=Wrap.
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      test.user_data[1] |= 3u << 30u; // width-1 = 3
+      test.user_data[2] = 3u << 14u;  // height-1 = 3
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = 2u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageQuerySizeLod", "OpFDiv", "OpImageSampleExplicitLod"};
+      // Sample 0: offset (+1, +2), unnormalized coord (1.5, 0.5) -> texel (2, 2) = 20.0f.
+      AppendVMovLiteral(&test.code, 20, 0x00000201u);
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(1.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.5f));
+      test.code.push_back(EncodeMimg0(0x37, 0x1)); // image_sample_lz_o
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      // Sample 1: offset (0, 0), unnormalized coord (5.5, 4.5) wraps to texel (1, 0) = 11.0f.
+      AppendVMovLiteral(&test.code, 20, 0u);
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(5.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(4.5f));
+      test.code.push_back(EncodeMimg0(0x37, 0x1)); // image_sample_lz_o
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 1);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(20.0f), std::bit_cast<u32>(11.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      auto output = CreateStorageBuffer(name, {}, 2);
+      const auto sampler = context.GetSamplerCache().GetSampler(sampler_desc, false);
+      Dispatch(test, compiled, output, nullptr, &image2d, nullptr, nullptr, sampler);
+      const auto actual = ReadBuffer(name, output, 2);
+      Require(name, "ForceUnormCoords offset+wrap", actual == test.expected,
+              "unnormalized S# offset/wrap sample returned wrong texels");
+      DestroyBuffer(&output);
+    }
+
+    // Case 2: MIMG UNRM=1 with normalized S# and image_sample_lz_o (offset -1, +1).
+    {
+      ShaderSamplerResource sampler_desc{};
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      test.user_data[1] |= 3u << 30u;
+      test.user_data[2] = 3u << 14u;
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageQuerySizeLod", "OpFDiv", "OpImageSampleExplicitLod"};
+      // Packed 6-bit signed offsets: ox=-1 (0x3f), oy=+1 (0x01). Coord (2.5, 1.5) -> texel (1, 2) = 19.0f.
+      AppendVMovLiteral(&test.code, 20, 0x0000013fu);
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(2.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(1.5f));
+      test.code.push_back(EncodeMimg0(0x37, 0x1) | (1u << 12u)); // image_sample_lz_o unrm
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(19.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      auto output = CreateStorageBuffer(name, {}, 1);
+      const auto sampler = context.GetSamplerCache().GetSampler(sampler_desc, false);
+      Dispatch(test, compiled, output, nullptr, &image2d, nullptr, nullptr, sampler);
+      const auto actual = ReadBuffer(name, output, 1);
+      Require(name, "MIMG UNRM offset", actual == test.expected,
+              "MIMG UNRM=1 offset sample returned wrong texel");
+      DestroyBuffer(&output);
+    }
+
+    // Case 3: 2DArray (2 layers) with ForceUnormCoords=1 preserves layer coordinate unscaled.
+    {
+      std::vector<u32> texels_array(32);
+      for (u32 i = 0; i < 32; ++i) {
+        texels_array[i] = std::bit_cast<u32>(static_cast<float>(100u + i));
+      }
+      auto image2d_array = CreateImageMips(
+          name, 4, 4, vk::Format::eR32Sfloat, vk::ImageUsageFlagBits::eSampled,
+          {texels_array}, 1, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageType::e2D,
+          vk::ImageViewType::e2DArray, 2, 0, 2);
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 1u << 15u;
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      test.user_data[1] |= 3u << 30u;
+      test.user_data[2] = 3u << 14u;
+      test.user_data[3] = (static_cast<u32>(Prospero::ImageType::kColor2DArray) << 28u) |
+                          DstSel(4, 5, 6, 7);
+      test.user_data[4] = 1u; // depth/last_array = 1 (2 layers)
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageQuerySizeLod", "OpFDiv", "OpImageSampleExplicitLod"};
+      // Unnormalized (3.5, 2.5), layer 1.0 -> layer 1, texel (3, 2) = 100 + 16 + 2*4 + 3 = 127.0f.
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(3.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(2.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(1.0f));
+      test.code.push_back(EncodeMimg0(0x27, 0x1, 0, false, 5)); // dim=5 (2DArray), image_sample_lz
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(127.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      auto output = CreateStorageBuffer(name, {}, 1);
+      const auto sampler = context.GetSamplerCache().GetSampler(sampler_desc, false);
+      Dispatch(test, compiled, output, nullptr, &image2d_array, nullptr, nullptr, sampler);
+      const auto actual = ReadBuffer(name, output, 1);
+      Require(name, "2DArray ForceUnormCoords", actual == test.expected,
+              "2DArray ForceUnormCoords sample scaled layer or returned wrong texel");
+      DestroyBuffer(&output);
+      DestroyImage(&image2d_array);
+    }
+
+    DestroyImage(&image2d);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckComparisonDepthTexture() {
     constexpr const char *name = "ComparisonDepthTexture";
     constexpr uintptr_t base = 0x0000000204200000ull;
@@ -64236,6 +64374,7 @@ int main(int argc, char **argv) {
   CheckDepthTextureEncoding();
   vulkan.CheckSamplerBorderColors();
   vulkan.CheckSamplerFilterMode();
+  vulkan.CheckUnnormalizedSamplerOffsetAndWrap();
   if (rasterization) {
     vulkan.CheckComparisonDepthTexture();
     vulkan.CheckOneDimensionalDepthAlias();

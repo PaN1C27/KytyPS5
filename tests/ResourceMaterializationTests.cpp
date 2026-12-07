@@ -3098,6 +3098,137 @@ void TestSpeculativeValidatorDeferredControlScope() {
         "GPU-dirty control predicate must pass deferred_control=true to validator");
 }
 
+void TestUnnormalizedSamplerSpecialization() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+
+  // Direct sampler: ForceUnormCoords bit 15 populates specialization & SamplerResource.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 12;
+
+    DescriptorSource img_src;
+    img_src.dword_count = 8u;
+    for (uint32_t i = 0; i < 8u; ++i) img_src.dwords[i] = Value(0u);
+    img_src.dwords[0] = Value(0x1000u);
+    img_src.dwords[1] = Value(static_cast<uint32_t>(BufferFormat::k32Float) << 20u);
+    img_src.dwords[3] =
+        Value((static_cast<uint32_t>(ImageType::kColor2D) << 28u) | ShaderImageIdentitySwizzle);
+    program.descriptor_sources.push_back(img_src);
+
+    auto &entry = AddValueBlock(program);
+    entry.terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+    auto &ud0 = entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(8))});
+    DescriptorSource smp_src;
+    smp_src.dword_count = 4u;
+    smp_src.dwords = {Value(&ud0), Value(0u), Value(0u), Value(0u)};
+    program.descriptor_sources.push_back(smp_src);
+
+    program.info.images.push_back(
+        {.source = 0u,
+         .resource_class = ImageResourceClass::Sampled,
+         .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+         .read = true});
+    program.info.samplers.push_back({.source = 1u});
+    program.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+
+    const auto plan = Extract(program);
+    std::array<uint32_t, 12> user_data{};
+    SrtRuntime runtime{.user_data = user_data};
+    ResourceSnapshot snap_norm, snap_unnorm;
+    ResourceSpecialization spec_norm, spec_unnorm;
+
+    user_data[8] = 0u;
+    Check(MaterializeResources(plan, runtime, snap_norm, spec_norm) &&
+              spec_norm.samplers.size() == 1u && !spec_norm.samplers[0].unnormalized_coords,
+          "normalized direct sampler must clear unnormalized_coords");
+
+    user_data[8] = 1u << 15u;
+    Check(MaterializeResources(plan, runtime, snap_unnorm, spec_unnorm) &&
+              spec_unnorm.samplers.size() == 1u && spec_unnorm.samplers[0].unnormalized_coords,
+          "ForceUnormCoords direct sampler must set unnormalized_coords");
+    Check(spec_norm != spec_unnorm,
+          "unnormalized_coords must distinguish ResourceSpecialization entries");
+
+    ApplyResourceSpecialization(program, spec_unnorm);
+    Check(program.info.samplers.size() == 1u && program.info.samplers[0].unnormalized_coords,
+          "ApplyResourceSpecialization must propagate unnormalized_coords to SamplerResource");
+  }
+
+  // Indirect sampler table: per-candidate ForceUnormCoords flags are captured independently.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.user_data_count = 1;
+    auto &entry = AddValueBlock(program);
+    entry.terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+    DescriptorSource img_src;
+    img_src.dword_count = 8u;
+    img_src.dwords.fill(Value(0u));
+    img_src.dwords[0] = Value(0x1000u);
+    img_src.dwords[1] = Value(static_cast<uint32_t>(BufferFormat::k32Float) << 20u);
+    img_src.dwords[3] =
+        Value((static_cast<uint32_t>(ImageType::kColor2D) << 28u) | ShaderImageIdentitySwizzle);
+    program.descriptor_sources.push_back(img_src);
+
+    DescriptorSource tbl_src;
+    tbl_src.dword_count = 2u;
+    tbl_src.dwords = {Value(0x7000u), Value(0u)};
+    program.descriptor_sources.push_back(tbl_src);
+
+    DescriptorSource ind_smp;
+    ind_smp.dword_count = 4u;
+    ind_smp.dwords.fill(Value(0u));
+    auto &ind = ind_smp.indirect_descriptor.emplace();
+    ind.table_source = 1u;
+    ind.table_stride = 16u;
+    ind.table_immediate = 0u;
+    ind.selector_first = Value(0u);
+    ind.key_count = Value(2u);
+    program.descriptor_sources.push_back(ind_smp);
+
+    program.info.images.push_back(
+        {.source = 0u,
+         .resource_class = ImageResourceClass::Sampled,
+         .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+         .read = true});
+    program.info.samplers.push_back({.source = 2u});
+    program.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+
+    const auto plan = Extract(program);
+    const auto reader = +[](void *, uint64_t address, std::span<uint32_t> words) -> bool {
+      if (words.size() == 4u && (address == 0x7000u || address == 0x7010u)) {
+        words[0] = (address == 0x7010u) ? (1u << 15u) : 0u;
+        words[1] = words[2] = words[3] = 0u;
+        return true;
+      }
+      return false;
+    };
+    const std::array<uint32_t, 1> user_data{0u};
+    SrtRuntime runtime{.user_data = user_data, .read_specialization_memory = reader};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              specialization.samplers.size() == 2u &&
+              !specialization.samplers[0].unnormalized_coords &&
+              specialization.samplers[1].unnormalized_coords,
+          "indirect sampler candidates must preserve per-slot unnormalized_coords");
+
+    ApplyResourceSpecialization(program, specialization);
+    Check(program.info.samplers.size() == 2u &&
+              !program.info.samplers[0].unnormalized_coords &&
+              program.info.samplers[1].unnormalized_coords,
+          "ApplyResourceSpecialization must preserve indirect sampler unnormalized_coords");
+  }
+}
+
 void TestSpeculativeReachabilityDefiniteVsSpeculative() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
@@ -3488,6 +3619,7 @@ int main() {
   TestRangeSetFindGapContaining();
   TestSpeculativeValidatorDeferredControlScope();
   TestSpeculativeReachabilityDefiniteVsSpeculative();
+  TestUnnormalizedSamplerSpecialization();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

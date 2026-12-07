@@ -792,9 +792,64 @@ uint32_t SamplerArrayIndex(EmitterState& state, uint32_t ordinal,
 }
 
 struct ImageSampler {
-	uint32_t id = 0;
-	bool dynamic = false;
+	uint32_t id                  = 0;
+	bool     dynamic             = false;
+	bool     unnormalized_static = false;
+	uint32_t unnormalized_cond   = 0;
 };
+
+uint32_t ImageSpatialExtentF32(EmitterState& state, uint32_t image_id, ImageDimension dimension,
+                               uint32_t target_components) {
+	state.builder.RequireCapability(spv::CapabilityImageQuery);
+	const auto& info            = ImageDimensionInfoFor(dimension);
+	const auto  size_u32        = state.builder.AllocateId();
+	const auto  size_components = info.coordinate_components + (info.one_dimensional ? 1u : 0u);
+	state.builder.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, dimension),
+	                          size_u32, image_id, ConstantU32(state, 0u));
+	const auto size_f32 =
+	    Unary(state, spv::OpConvertUToF, TypeF32Vector(state, size_components), size_u32);
+	if (!info.one_dimensional && info.spatial_components == target_components &&
+	    size_components == target_components) {
+		return size_f32;
+	}
+	const auto one = ConstantF32Value(state, 1.0f);
+	uint32_t   elems[3] {one, one, one};
+	for (uint32_t i = 0; i < info.spatial_components && i < target_components; ++i) {
+		elems[i] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), elems[i], size_f32, i);
+	}
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, target_components),
+	                          result, std::span(elems).first(target_components));
+	return result;
+}
+
+uint32_t ApplyUnnormalizedScale(EmitterState& state, uint32_t coord, uint32_t extent,
+                                uint32_t target_components, bool unnormalized_static,
+                                uint32_t unnormalized_cond) {
+	const auto vec_type = TypeF32Vector(state, target_components);
+	const auto scaled   = Binary(state, spv::OpFDiv, vec_type, coord, extent);
+	if (unnormalized_static) {
+		return scaled;
+	}
+	uint32_t cond_elems[3] {unnormalized_cond, unnormalized_cond, unnormalized_cond};
+	const auto cond_vec = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, target_components),
+	                          cond_vec, std::span(cond_elems).first(target_components));
+	return Select(state, vec_type, cond_vec, scaled, coord);
+}
+
+uint32_t NormalizeUnnormalizedCoords(EmitterState& state, uint32_t image_id,
+                                     ImageDimension dimension, uint32_t coord,
+                                     uint32_t target_components, bool unnormalized_static,
+                                     uint32_t unnormalized_cond) {
+	if (!unnormalized_static && unnormalized_cond == 0u) {
+		return coord;
+	}
+	const auto extent = ImageSpatialExtentF32(state, image_id, dimension, target_components);
+	return ApplyUnnormalizedScale(state, coord, extent, target_components, unnormalized_static,
+	                              unnormalized_cond);
+}
 
 std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
@@ -815,8 +870,10 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			if (found == samplers.end()) ctx.Fail(inst, "has no typed sampler variant");
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
-		uint32_t array_index = 0;
-		const auto& candidates = samplers[index].indirect_resources;
+		uint32_t array_index         = 0;
+		bool     unnormalized_static = samplers[index].unnormalized_coords;
+		uint32_t unnormalized_cond   = 0;
+		const auto& candidates       = samplers[index].indirect_resources;
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
@@ -841,8 +898,32 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				}
 			}
 			array_index = SamplerArrayIndex(state, selected, candidates);
+			bool any_unnorm = false;
+			bool all_unnorm = true;
+			for (const auto candidate_sampler: candidates) {
+				const bool u = samplers[candidate_sampler].unnormalized_coords;
+				any_unnorm |= u;
+				all_unnorm &= u;
+			}
+			if (all_unnorm) {
+				unnormalized_static = true;
+			} else if (any_unnorm) {
+				unnormalized_static = false;
+				unnormalized_cond   = EmitIndexSwitch(
+				    state, selected, static_cast<uint32_t>(candidates.size()), TypeBool(state),
+				    [&](uint32_t item) {
+					    return ConstantBool(state, samplers[candidates[item]].unnormalized_coords);
+				    });
+			} else {
+				unnormalized_static = false;
+			}
 		}
-		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u};
+		if (HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) {
+			unnormalized_static = true;
+			unnormalized_cond   = 0;
+		}
+		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u,
+		           unnormalized_static, unnormalized_cond};
 	};
 	const auto& image = state.program.info.images[mem.resource];
 	load(image);
@@ -887,17 +968,33 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (op == IR::ValueOpcode::ImageQueryLod) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
-		const auto sampler = LoadSamplerDescriptor(state, mem.sampler);
+		const auto samplers = LoadImageSamplers(ctx, inst);
 		const auto lod = EmitImageAccess(ctx, inst, TypeF32Vector(state, 2),
 		    [&](uint32_t resource, uint32_t array_index) {
 			    const auto& candidate = state.program.info.images[resource];
+			    const auto& cand_info = ImageDimensionInfoFor(candidate.dimension);
+			    const auto  sampler =
+			        samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
+			    auto coord = CoordF32(ctx, mem, *address, 0, cand_info.spatial_components,
+			                          candidate.cube, RowCenter(state, candidate.dimension));
+			    uint32_t sampled = 0;
+			    if (!candidate.cube &&
+			        (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
+				    const auto image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				    const auto coord_components =
+				        cand_info.one_dimensional ? 2u : cand_info.spatial_components;
+				    coord = NormalizeUnnormalizedCoords(
+				        state, image_id, candidate.dimension, coord, coord_components,
+				        sampler.unnormalized_static, sampler.unnormalized_cond);
+				    sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
+				                                         array_index != 0u || sampler.dynamic);
+			    } else {
+				    sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
+				                               sampler.dynamic);
+			    }
 			    const auto query = state.builder.AllocateId();
-			    state.builder.AddFunction(
-			        spv::OpImageQueryLod, TypeF32Vector(state, 2), query,
-			        MakeSampledImage(state, resource, sampler, 0u, array_index),
-			        CoordF32(ctx, mem, *address, 0,
-			                 ImageDimensionInfoFor(candidate.dimension).spatial_components,
-			                 candidate.cube, RowCenter(state, candidate.dimension)));
+			    state.builder.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), query,
+			                              sampled, coord);
 			    return query;
 		    });
 		uint32_t values[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0),
@@ -1006,13 +1103,28 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					offset = PackedOffset(ctx, offset_value, dimension, operand_mask);
 				}
 				const auto EmitMip = [&](uint32_t mip) {
-					const auto sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
-					                                      sampler.dynamic);
+					auto       mip_coord = coord;
+					uint32_t   sampled   = 0;
+					if (!candidate.cube &&
+					    (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
+						const auto  image_id = LoadImageDescriptor(state, resource, mip, array_index);
+						const auto& cand_info = ImageDimensionInfoFor(dimension);
+						const auto  coord_components =
+						    cand_info.coordinate_components + (cand_info.one_dimensional ? 1u : 0u);
+						mip_coord = NormalizeUnnormalizedCoords(
+						    state, image_id, dimension, coord, coord_components,
+						    sampler.unnormalized_static, sampler.unnormalized_cond);
+						sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
+						                                     array_index != 0u || sampler.dynamic);
+					} else {
+						sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
+						                           sampler.dynamic);
+					}
 					const auto sample = state.builder.AllocateId();
 					const std::array operands {operand_mask, offset};
 					state.builder.AddFunction(
 					    dref ? spv::OpImageDrefGather : spv::OpImageGather, result_type,
-					    sample, sampled, coord, component_or_dref,
+					    sample, sampled, mip_coord, component_or_dref,
 					    std::span(operands).first(operand_mask != 0u ? 2u : 0u));
 					return sample;
 				};
@@ -1040,6 +1152,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const bool explicit_lod = HasFlag(mem, Decoder::ImageSampleFlagDerivative) ||
 		                          HasFlag(mem, Decoder::ImageSampleFlagLod) ||
 		                          HasFlag(mem, Decoder::ImageSampleFlagLevelZero) ||
+		                          HasFlag(mem, Decoder::ImageSampleFlagUnnormalized) ||
 		                          state.program.stage != ShaderType::Pixel;
 		auto       opcode       = spv::OpImageSampleImplicitLod;
 		if (explicit_lod) {
@@ -1110,12 +1223,38 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				sample_operands[0] |= spv::ImageOperandsMinLodMask;
 				sample_operands[sample_operand_count++] = min_lod;
 			}
-			const auto coord =
+			const auto& cand_info = ImageDimensionInfoFor(candidate.dimension);
+			auto coord =
 			    CoordF32(ctx, mem, *address, layout.coord,
-			             ImageDimensionInfoFor(candidate.dimension).coordinate_components,
+			             cand_info.coordinate_components,
 			             candidate.cube, RowCenter(state, candidate.dimension));
-			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
-			                                      sampler.dynamic);
+			uint32_t sampled = 0;
+			if (!candidate.cube &&
+			    (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
+				const auto image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				const auto coord_components =
+				    cand_info.coordinate_components + (cand_info.one_dimensional ? 1u : 0u);
+				coord = NormalizeUnnormalizedCoords(state, image_id, candidate.dimension, coord,
+				                                    coord_components, sampler.unnormalized_static,
+				                                    sampler.unnormalized_cond);
+				if (HasFlag(mem, Decoder::ImageSampleFlagDerivative)) {
+					const auto grad_components =
+					    dimension_info.one_dimensional ? 2u : dimension_info.spatial_components;
+					const auto grad_extent =
+					    ImageSpatialExtentF32(state, image_id, candidate.dimension, grad_components);
+					sample_operands[1] = ApplyUnnormalizedScale(
+					    state, sample_operands[1], grad_extent, grad_components,
+					    sampler.unnormalized_static, sampler.unnormalized_cond);
+					sample_operands[2] = ApplyUnnormalizedScale(
+					    state, sample_operands[2], grad_extent, grad_components,
+					    sampler.unnormalized_static, sampler.unnormalized_cond);
+				}
+				sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
+				                                     array_index != 0u || sampler.dynamic);
+			} else {
+				sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
+				                           sampler.dynamic);
+			}
 			const auto sample = state.builder.AllocateId();
 			state.builder.AddFunction(opcode, result_type, sample, sampled, coord,
 			                          std::span(&dref_value, dref ? 1u : 0u),

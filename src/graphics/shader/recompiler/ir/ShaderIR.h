@@ -220,6 +220,7 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	bool     unnormalized_coords   = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };
