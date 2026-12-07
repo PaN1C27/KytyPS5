@@ -27511,7 +27511,7 @@ public:
                                  .limits.nonCoherentAtomSize,
                              1);
       for (const auto [mips, bytes] :
-           std::array{std::pair{1u, 64u}, std::pair{2u, 112u}}) {
+           std::array{std::pair{1u, 80u}, std::pair{2u, 144u}}) {
         StreamBuffer compact_parameters(m_runtime_context, scheduler,
                                         MemoryUsage::Stream,
                                         Common::AlignUp<uint64_t>(bytes, atom));

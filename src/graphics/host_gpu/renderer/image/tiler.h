@@ -83,6 +83,11 @@ private:
 		uint32_t tail_x;
 		uint32_t tail_y;
 		uint32_t num_texels;
+		uint32_t width_mul;
+		uint32_t width_shift;
+		uint32_t height_mul;
+		uint32_t height_shift;
+		uint32_t reserved;
 	};
 	struct TilingParams {
 		uint32_t                      num_texels      = 0;
@@ -121,7 +126,7 @@ private:
 	                             uint64_t target_offset);
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-	                            const Tiling& tiling);
+	                            const Tiling& tiling, bool detile);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
 	[[nodiscard]] vk::Pipeline CreatePipeline(std::span<const uint32_t>     code,
 	                                          const vk::SpecializationInfo* specialization) const;

@@ -28,13 +28,26 @@
 
 namespace Libs::Graphics {
 
+namespace {
+
+[[nodiscard]] std::pair<uint32_t, uint32_t> MakeFastDivU32(uint32_t d) noexcept {
+	if ((d & (d - 1u)) == 0u) {
+		return {0u, static_cast<uint32_t>(std::countr_zero(d))};
+	}
+	const uint32_t l = static_cast<uint32_t>(std::bit_width(d - 1u));
+	const uint64_t m = (((uint64_t {1} << 32u) * ((uint64_t {1} << l) - d)) / d) + 1u;
+	return {static_cast<uint32_t>(m), l};
+}
+
+} // namespace
+
 TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
                          StreamBuffer& stream_buffer)
     : m_graphics(graphics), m_scheduler(scheduler), m_stream_buffer(stream_buffer) {
 	static_assert(FamilyCount == 9);
-	static_assert(sizeof(Mip) == 48);
+	static_assert(sizeof(Mip) == 64);
 	static_assert(offsetof(TilingParams, mips) == 16);
-	static_assert(sizeof(TilingParams) == 784);
+	static_assert(sizeof(TilingParams) == 1040);
 	static_assert(sizeof(TilingParams) <= UINT16_MAX && PipelineCount <= UINT16_MAX);
 	static_assert(sizeof(Tiling) == 16);
 	static_assert(sizeof(Conversion) == 32);
@@ -179,6 +192,8 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		    !checked_add(target_base, tile ? mip.offset : staged.offset, dst) || src > UINT32_MAX ||
 		    dst > UINT32_MAX || !checked_multiply(width, height, texels) ||
 		    !checked_multiply(texels, depth, texels) || texels > UINT32_MAX - params.num_texels);
+		const auto [width_mul, width_shift]   = MakeFastDivU32(width);
+		const auto [height_mul, height_shift] = MakeFastDivU32(height);
 		params.mips[level] = {static_cast<uint32_t>(src),
 		                      static_cast<uint32_t>(dst),
 		                      width,
@@ -189,7 +204,12 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		                      static_cast<uint32_t>(columns),
 		                      tail ? mip.tail_x : 0u,
 		                      tail ? mip.tail_y : 0u,
-		                      static_cast<uint32_t>(texels)};
+		                      static_cast<uint32_t>(texels),
+		                      width_mul,
+		                      width_shift,
+		                      height_mul,
+		                      height_shift,
+		                      0u};
 		params.num_texels += static_cast<uint32_t>(texels);
 	}
 
@@ -244,7 +264,7 @@ vk::Pipeline TileManager::CreatePipeline(std::span<const uint32_t>     code,
 
 void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-                         const Tiling& tiling) {
+                         const Tiling& tiling, bool detile) {
 	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const uint64_t descriptor_alignment =
 	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
@@ -259,29 +279,46 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                     target_capacity % 4 != 0);
 
 	m_scheduler.EndRendering();
-	auto                    command = m_scheduler.Current().Handle();
-	vk::BufferMemoryBarrier barriers[3] {};
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
+	auto                     command = m_scheduler.Current().Handle();
+	vk::BufferMemoryBarrier2 barriers[3] {};
+	barriers[0].srcStageMask =
+	    vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask =
+	    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[0].dstAccessMask       = vk::AccessFlagBits2::eShaderRead;
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].buffer              = source;
 	barriers[0].offset              = source_offset;
 	barriers[0].size                = source_capacity;
-	barriers[1]                     = barriers[0];
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-	barriers[1].buffer        = target;
-	barriers[1].offset        = target_offset;
-	barriers[1].size          = target_capacity;
-	barriers[2]               = barriers[0];
-	barriers[2].srcAccessMask = vk::AccessFlagBits::eHostWrite;
-	barriers[2].dstAccessMask = vk::AccessFlagBits::eUniformRead;
-	barriers[2].buffer        = m_stream_buffer.Handle();
-	barriers[2].offset        = tiling.params_offset;
-	barriers[2].size          = tiling.params_size;
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 3, barriers, 0, nullptr);
+
+	barriers[1].srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+	barriers[1].srcAccessMask =
+	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	barriers[1].dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[1].dstAccessMask =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[1].buffer              = target;
+	barriers[1].offset              = target_offset;
+	barriers[1].size                = target_capacity;
+
+	barriers[2].srcStageMask        = vk::PipelineStageFlagBits2::eHost;
+	barriers[2].srcAccessMask       = vk::AccessFlagBits2::eHostWrite;
+	barriers[2].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[2].dstAccessMask       = vk::AccessFlagBits2::eUniformRead;
+	barriers[2].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[2].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[2].buffer              = m_stream_buffer.Handle();
+	barriers[2].offset              = tiling.params_offset;
+	barriers[2].size                = tiling.params_size;
+
+	vk::DependencyInfo dep {};
+	dep.bufferMemoryBarrierCount = 3;
+	dep.pBufferMemoryBarriers    = barriers;
+	command.pipelineBarrier2(dep);
 
 	const vk::DescriptorBufferInfo source_info {source, source_descriptor_offset, source_range};
 	const vk::DescriptorBufferInfo target_info {target, target_descriptor_offset, target_range};
@@ -300,18 +337,34 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                             static_cast<uint32_t>(writes.size()), writes.data());
 	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute,
 	                                   GetPipeline(tiling.pipeline_slot));
-	const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
+	const uint64_t groups   = (uint64_t {tiling.num_texels} + 255u) / 256u;
 	const uint32_t groups_y = static_cast<uint32_t>(
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
 	command.dispatch(groups_x, groups_y, 1);
 
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
+	vk::BufferMemoryBarrier2 post {};
+	post.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	post.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	if (detile) {
+		post.dstStageMask =
+		    vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader;
+		post.dstAccessMask =
+		    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead;
+	} else {
+		post.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		post.dstAccessMask = vk::AccessFlagBits2::eTransferRead |
+		                     vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	}
+	post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	post.buffer              = target;
+	post.offset              = target_offset;
+	post.size                = target_capacity;
+	dep.bufferMemoryBarrierCount = 1;
+	dep.pBufferMemoryBarriers    = &post;
+	command.pipelineBarrier2(dep);
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
@@ -325,7 +378,7 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	const auto linear_capacity = info.LinearSize();
 	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
+	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling, true);
 	return {scratch.buffer, 0, linear_capacity};
 }
 
@@ -334,7 +387,8 @@ void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linea
                        const ImageInfo& info, uint32_t levels) {
 	const auto tiling =
 	    Prepare(true, tiled_capacity, linear_capacity, info, levels, linear_offset, tiled_offset);
-	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling);
+	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling,
+	       false);
 }
 
 void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
@@ -347,7 +401,7 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
 	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);
 	auto linear = GetScratchBuffer(linear_capacity, tiled);
 	image.Download(regions, linear.buffer, 0, linear.size);
-	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling);
+	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling, false);
 }
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
