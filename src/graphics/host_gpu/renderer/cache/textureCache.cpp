@@ -723,7 +723,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
                                           ImageId cached_id) {
 	auto& cached = m_slot_images[cached_id];
-	if ((!cached.info.IsDepth() && !requested.IsDepth()) ||
+	if (cached.depth_id || (!cached.info.IsDepth() && !requested.IsDepth()) ||
 	    cached.info.tile_mode != requested.tile_mode) {
 		return {};
 	}
@@ -1419,19 +1419,50 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
 		m_resolve_cache.Invalidate();
-		// A standalone stencil target can become the stencil plane of this combined target.
-		// Preserve its last GPU writes before the record begins referring to its new owner.
-		if (!record.depth_id && record.backing.format == vk::Format::eS8Uint &&
-		    record.IsGpuModified()) {
+		// A standalone stencil target or single-sample R8Uint storage image can become the stencil
+		// plane of this combined target. Preserve its last GPU writes before the record begins
+		// referring to its new owner.
+		if (!record.depth_id && record.IsGpuModified() &&
+		    (record.backing.format == vk::Format::eS8Uint ||
+		     (record.backing.format == vk::Format::eR8Uint && record.backing.samples == 1 &&
+		      depth.backing.samples == 1))) {
 			RefreshImage(association);
 			EXIT_NOT_IMPLEMENTED(record.backing.samples != 1 || depth.backing.samples != 1);
 			const auto linear = m_tiler.GetScratchBuffer(record.info.LinearSize());
 			auto       copies = record.info.BufferCopies(linear.offset);
 			record.Download(copies, linear.buffer, linear.offset, linear.size);
 			for (auto& copy: copies) {
+				copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
 				copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
 			}
 			depth.Upload(copies, linear.buffer, linear.offset, linear.size);
+		}
+		if (!record.depth_id && record.backing.image != nullptr) {
+			// Release the standalone GPU image once this record becomes a metadata-only stencil
+			// association, while preserving the ImageId and page tracking in place.
+			m_total_used_memory -= record.AccountedSize();
+			const auto old_image = std::exchange(record.backing.image, nullptr);
+			const auto old_alloc = std::exchange(record.backing.allocation, nullptr);
+			record.backing.format = vk::Format::eUndefined;
+			record.backing.usage  = {};
+			record.backing.state  = {};
+			record.backing.subresource_states.clear();
+			auto old_views = std::exchange(record.views, {});
+			auto release   = [&graphics = m_graphics, old_image, old_alloc,
+			                old_views = std::move(old_views)]() mutable {
+				for (const auto& cached: old_views) {
+					graphics.device.destroyImageView(cached.view, nullptr);
+				}
+				VulkanImage tmp {};
+				tmp.image      = old_image;
+				tmp.allocation = old_alloc;
+				graphics.DeleteImage(tmp);
+			};
+			if (m_scheduler.Active()) {
+				m_scheduler.DeferOperation(std::move(release));
+			} else {
+				release();
+			}
 		}
 		ImageInfo plane {};
 		plane.data         = stencil;
@@ -1485,6 +1516,62 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			    image.info.resources.layers >= desc.info.resources.layers &&
 			    desc.info.bytes_per_block == 1 &&
 			    desc.info.guest_format == Prospero::BufferFormat::k8UInt) {
+				if (desc.type == BindingType::Storage && !desc.allow_stencil_clear_target) {
+					// Depth/stencil Vulkan images do not support VK_IMAGE_USAGE_STORAGE_BIT;
+					// materialize an R8Uint storage image initialized from the stencil aspect.
+					const auto depth_id    = image.depth_id;
+					const auto stencil_sub = image.stencil_subresources;
+					RefreshImage(id);
+					if (m_scheduler.Active()) {
+						auto& depth = m_slot_images[depth_id];
+						if (depth.info.metadata.kind == ImageMetadataKind::Htile) {
+							const auto meta = m_surface_metas.find(depth.info.metadata.range.address);
+							if (meta != m_surface_metas.end() && meta->second.owner == depth_id &&
+							    stencil_sub.base_layer < meta->second.stencil_clear_mask.size() &&
+							    meta->second.stencil_clear_mask.test(stencil_sub.base_layer) &&
+							    depth.info.resources == ImageSubresources {} &&
+							    (ImageAspectMask(depth.backing.format) &
+							     vk::ImageAspectFlagBits::eStencil)) {
+								vk::ClearValue clear {};
+								clear.depthStencil.stencil =
+								    static_cast<uint32_t>(depth.info.metadata.clear_word >> 32u) &
+								    0xffu;
+								ClearImage(m_scheduler.Current(), depth_id, depth.backing.format,
+								           {vk::ImageAspectFlagBits::eStencil, 0, 1,
+								            stencil_sub.base_layer, 1},
+								           clear);
+								meta->second.stencil_clear_mask.reset(stencil_sub.base_layer);
+							}
+						}
+					}
+					const auto storage_id = InsertImage(desc.info);
+					auto&      storage    = m_slot_images[storage_id];
+					auto&      depth_ref  = m_slot_images[depth_id];
+					if (m_scheduler.Active() && depth_ref.backing.samples == 1 &&
+					    storage.backing.samples == 1 &&
+					    (ImageAspectMask(depth_ref.backing.format) &
+					     vk::ImageAspectFlagBits::eStencil) &&
+					    (depth_ref.IsGpuModified() || depth_ref.usage.render_target ||
+					     depth_ref.backing.state.layout != vk::ImageLayout::eUndefined)) {
+						const auto linear = m_tiler.GetScratchBuffer(storage.info.LinearSize());
+						auto       copies = storage.info.BufferCopies(linear.offset);
+						for (auto& copy: copies) {
+							copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+							copy.imageSubresource.baseArrayLayer += stencil_sub.base_layer;
+						}
+						depth_ref.Download(copies, linear.buffer, linear.offset, linear.size);
+						for (auto& copy: copies) {
+							copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+							copy.imageSubresource.baseArrayLayer -= stencil_sub.base_layer;
+						}
+						storage.Upload(copies, linear.buffer, linear.offset, linear.size);
+						storage.RefreshComplete();
+						storage.ClearBufferModified();
+					}
+					FreeImage(id);
+					result = storage_id;
+					break;
+				}
 				result = id;
 				break;
 			}
@@ -1733,7 +1820,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		if (desc.info.HasSeparateStencil()) {
 			RefreshImage(AssociateStencil(id, desc.info.stencil));
 		} else {
-			const auto plane = FindStencilPlane(image, desc.info.stencil);
+			const auto plane = FindStencilPlane(image, image.info.stencil);
 			if (plane) RefreshImage(plane);
 		}
 	}

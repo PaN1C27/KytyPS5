@@ -477,7 +477,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.image_layout = layout;
 	}
 	if (depth.image_id) {
-		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
+		depth.desc.info.metadata.clear_word =
+		    uint64_t {std::bit_cast<uint32_t>(depth.depth_clear_value)} |
+		    (uint64_t {depth.stencil_clear_value} << 32u);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
 		const auto& metadata   = depth.desc.info.metadata;

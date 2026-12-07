@@ -48,8 +48,9 @@ public:
 	struct ImageDesc {
 		ImageInfo     info;
 		ImageViewInfo view_info;
-		BindingType   type = BindingType::Texture;
-		bool          heap = false; // PS5: resolved for a resident image heap.
+		BindingType   type                       = BindingType::Texture;
+		bool          heap                       = false; // PS5: resolved for a resident image heap.
+		bool          allow_stencil_clear_target = false;
 		// PS5: set by FindImage.
 		ResolveStamp stamp;
 	};

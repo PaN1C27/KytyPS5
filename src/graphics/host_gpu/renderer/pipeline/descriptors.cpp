@@ -472,7 +472,8 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 }
 
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
-                                              const ShaderRecompiler::IR::DescriptorValue& value) {
+                                              const ShaderRecompiler::IR::DescriptorValue& value,
+                                              bool allow_stencil_clear_target) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -624,8 +625,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
 	                                 view_levels, desc.info.resources.layers);
 	desc.view_info.base_level = view_base;
-	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
-	desc.heap = resource.heap;
+	desc.type                       = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
+	desc.heap                       = resource.heap;
+	desc.allow_stencil_clear_target = allow_stencil_clear_target;
 
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {
@@ -635,6 +637,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
 	if (stencil_association) {
+		EXIT_IF(storage && !allow_stencil_clear_target);
 		id    = image->depth_id;
 		image = &texture_cache.GetImage(id);
 	} else if (image->info.IsDepth()) {

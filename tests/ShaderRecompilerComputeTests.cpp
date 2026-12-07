@@ -18506,6 +18506,161 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckStencilPlaneStorageRoundTrip() {
+    constexpr const char *name = "StencilPlaneStorageRoundTrip";
+    constexpr uintptr_t base = 0x0000000204400000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    constexpr uint64_t stencil_addr = base + 0x20000;
+    constexpr uint32_t width = 64;
+    constexpr uint32_t height = 64;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "stencil storage test allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "stencil storage test mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    TileSizeAlign depth_size{};
+    TileSizeAlign stencil_size{};
+    TileSizeAlign htile_size{};
+    Require(name, "depth layout",
+            TileGetDepthSize(width, height, Prospero::DepthFormat::kZ32F,
+                             Prospero::StencilFormat::k8UInt, false, stencil_size,
+                             htile_size, depth_size, 1),
+            "TileGetDepthSize failed");
+
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+
+      TextureCache::ImageDesc depth_desc{};
+      depth_desc.type = TextureCache::BindingType::DepthTarget;
+      depth_desc.info.data = {base, depth_size.size};
+      depth_desc.info.stencil = {stencil_addr, stencil_size.size};
+      depth_desc.info.pixel_format = vk::Format::eD32SfloatS8Uint;
+      depth_desc.info.guest_format = Prospero::BufferFormat::k32Float;
+      depth_desc.info.type = Prospero::ImageType::kColor2D;
+      depth_desc.info.extent = {width, height, 1};
+      depth_desc.info.resources = {1, 1};
+      depth_desc.info.pitch = TileGetRenderTargetPitch(width, 4, 1);
+      depth_desc.info.bytes_per_block = 4;
+      depth_desc.info.samples = 1;
+      depth_desc.info.tile_mode = Prospero::TileMode::kDepth;
+      depth_desc.info.UpdateSize();
+      depth_desc.view_info.format = vk::Format::eD32SfloatS8Uint;
+      depth_desc.view_info.type = vk::ImageViewType::e2D;
+      depth_desc.view_info.aspect =
+          vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+      depth_desc.view_info.level_count = 1;
+      depth_desc.view_info.layer_count = 1;
+      depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+
+      const auto depth_id = cache.FindImage(depth_desc);
+      Require(name, "depth target", cache.FindDepthTarget(depth_id, depth_desc) != nullptr,
+              "failed to create depth-stencil target");
+
+      auto &depth_img_init = cache.GetImage(depth_id);
+      depth_img_init.Transit(vk::ImageLayout::eTransferDstOptimal,
+                             vk::AccessFlagBits2::eTransferWrite, {},
+                             scheduler.Current().Handle());
+      const vk::ImageSubresourceRange ds_range{
+          vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1};
+      const vk::ClearDepthStencilValue clear_init{1.0f, 0x2au};
+      scheduler.Current().Handle().clearDepthStencilImage(
+          depth_img_init.backing.image, vk::ImageLayout::eTransferDstOptimal,
+          &clear_init, 1, &ds_range);
+
+      TextureCache::ImageDesc storage_desc{};
+      storage_desc.type = TextureCache::BindingType::Storage;
+      storage_desc.info.data = {stencil_addr, stencil_size.size};
+      storage_desc.info.pixel_format = vk::Format::eR8Uint;
+      storage_desc.info.guest_format = Prospero::BufferFormat::k8UInt;
+      storage_desc.info.type = Prospero::ImageType::kColor2D;
+      storage_desc.info.extent = {width, height, 1};
+      storage_desc.info.resources = {1, 1};
+      storage_desc.info.pitch = TileGetRenderTargetPitch(width, 1, 1);
+      storage_desc.info.bytes_per_block = 1;
+      storage_desc.info.samples = 1;
+      storage_desc.info.tile_mode = Prospero::TileMode::kDepth;
+      storage_desc.info.UpdateSize();
+      storage_desc.view_info.format = vk::Format::eR8Uint;
+      storage_desc.view_info.type = vk::ImageViewType::e2D;
+      storage_desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      storage_desc.view_info.level_count = 1;
+      storage_desc.view_info.layer_count = 1;
+      storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+
+      const auto storage_id = cache.FindImage(storage_desc);
+      const auto storage_view = cache.FindTexture(storage_id, storage_desc);
+      auto &storage_img = cache.GetImage(storage_id);
+      Require(name, "storage view on stencil plane",
+              storage_view != nullptr && !storage_img.depth_id &&
+                  storage_img.backing.format == vk::Format::eR8Uint &&
+                  static_cast<bool>(storage_img.backing.usage & vk::ImageUsageFlagBits::eStorage),
+              "stencil storage bind did not materialize an R8Uint storage image");
+
+      const uint64_t byte_count = uint64_t{width} * height;
+      Libs::Graphics::Buffer readback(context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
+                                      vk::BufferUsageFlagBits::eTransferDst, byte_count);
+      vk::BufferImageCopy color_copy{};
+      color_copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+      color_copy.imageExtent = {width, height, 1};
+      storage_img.Download(std::span(&color_copy, 1), readback.Handle(), 0, byte_count);
+      scheduler.Finish();
+      readback.Invalidate(0, byte_count);
+      const auto *bytes = readback.Mapped().data();
+      Require(name, "depth->storage stencil copy",
+              bytes[0] == 0x2au && bytes[byte_count - 1] == 0x2au,
+              "materialized R8Uint storage image did not preserve depth stencil contents");
+
+      // Write 0x55 into the R8Uint storage image, then re-bind depth target and verify sync-back.
+      storage_img.Transit(vk::ImageLayout::eTransferDstOptimal,
+                          vk::AccessFlagBits2::eTransferWrite, {},
+                          scheduler.Current().Handle());
+      const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+      vk::ClearColorValue clear_storage{};
+      clear_storage.uint32[0] = 0x55u;
+      scheduler.Current().Handle().clearColorImage(
+          storage_img.backing.image, vk::ImageLayout::eTransferDstOptimal,
+          &clear_storage, 1, &color_range);
+      cache.MarkGpuWritten(storage_id);
+      Require(name, "re-associate depth target",
+              cache.FindDepthTarget(depth_id, depth_desc) != nullptr,
+              "failed to re-bind depth target after stencil storage write");
+
+      auto &depth_img = cache.GetImage(depth_id);
+      vk::BufferImageCopy stencil_copy{};
+      stencil_copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 1};
+      stencil_copy.imageExtent = {width, height, 1};
+      depth_img.Download(std::span(&stencil_copy, 1), readback.Handle(), 0, byte_count);
+      scheduler.Finish();
+      readback.Invalidate(0, byte_count);
+      Require(name, "storage->depth stencil copy",
+              bytes[0] == 0x55u && bytes[byte_count - 1] == 0x55u,
+              "re-associated depth target did not preserve R8Uint storage stencil writes");
+      context.UnmapMemory(base, allocation_size);
+    }
+
+    Libs::LibKernel::Memory::KernelMunmap(base, allocation_size);
+    Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckComparisonDepthTexture() {
     constexpr const char *name = "ComparisonDepthTexture";
     constexpr uintptr_t base = 0x0000000204200000ull;
@@ -64375,6 +64530,7 @@ int main(int argc, char **argv) {
   vulkan.CheckSamplerBorderColors();
   vulkan.CheckSamplerFilterMode();
   vulkan.CheckUnnormalizedSamplerOffsetAndWrap();
+  vulkan.CheckStencilPlaneStorageRoundTrip();
   if (rasterization) {
     vulkan.CheckComparisonDepthTexture();
     vulkan.CheckOneDimensionalDepthAlias();
