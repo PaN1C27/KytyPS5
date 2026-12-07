@@ -260,6 +260,47 @@ void TestMouseTouchPadDrawingDoesNotClick() {
 	      "F6 did not disable mouse touchpad mode");
 }
 
+void TestKeyboardTouchPadDrawingCurve() {
+	Inputs inputs;
+	host_touches.clear();
+	now = 1000;
+	HostInputKey(SDLK_F6, true);
+	HostInputKey(SDLK_F6, false);
+	Check(GetHostInputTouchPadVisualState().enabled,
+	      "F6 did not enable touchpad mode for keyboard drawing");
+	// Start drawing at center without clicking the touchpad button or sending Cross.
+	HostInputKey(SDLK_J, true);
+	Check(host_touches.size() == 1u && host_touches[0].down && !host_touches[0].click &&
+	          Near(host_touches[0].x, 0.5f) && Near(host_touches[0].y, 0.5f),
+	      "keyboard Cross in touchpad mode did not start touch at center");
+	// Trace right, then curve down-right, then down without lifting the finger.
+	HostInputKey(SDLK_D, true);
+	Check(WaitAt(1000) == 8 && WaitAt(1050) == 8, "keyboard touchpad polling did not schedule 8 ms");
+	const float x_after_right = host_touches.back().x;
+	const float y_after_right = host_touches.back().y;
+	Check(x_after_right > 0.5f && Near(y_after_right, 0.5f),
+	      "keyboard LeftStickRight did not move touchpad cursor right");
+	HostInputKey(SDLK_S, true);
+	WaitAt(1100);
+	const float x_after_diag = host_touches.back().x;
+	const float y_after_diag = host_touches.back().y;
+	Check(x_after_diag > x_after_right && y_after_diag > y_after_right,
+	      "keyboard LeftStickRight+Down did not curve cursor down-right");
+	HostInputKey(SDLK_D, false);
+	WaitAt(1150);
+	Check(Near(host_touches.back().x, x_after_diag) && host_touches.back().y > y_after_diag,
+	      "keyboard LeftStickDown did not continue cursor downward");
+	HostInputKey(SDLK_S, false);
+	HostInputKey(SDLK_J, false);
+	Check(!host_touches.back().down && !host_touches.back().click &&
+	          Near(host_touches.back().x, x_after_diag) && host_touches.back().y > y_after_diag,
+	      "releasing Cross did not lift finger at final curved position");
+	Check(WaitAt(1160) == 1000, "releasing movement keys did not stop keyboard touchpad polling");
+	HostInputKey(SDLK_F6, true);
+	HostInputKey(SDLK_F6, false);
+	Check(!GetHostInputTouchPadVisualState().enabled, "F6 did not disable touchpad mode");
+}
+
 void TestDisabledMappingTabs() {
 	Config::ConfigOptions options;
 	const auto south = InputMap::SourceFromButton(SDL_GAMEPAD_BUTTON_SOUTH);
@@ -298,11 +339,13 @@ int main() {
 	Config::Initialize();
 	Config::ConfigOptions options;
 	options.keymap = {"Pad:Cross=LeftTrigger",    "Pad:Circle=RightTrigger",
-	                  "TouchPadMode=F6",          "TouchPadSwipeUp=U",
-	                  "TouchPadSwipeDown=N",      "TouchPadSwipeLeft=B",
-	                  "TouchPadSwipeRight=M",     "TouchPadSwipeUpLeft=Y",
-	                  "TouchPadSwipeUpRight=O",   "TouchPadSwipeDownLeft=V",
-	                  "TouchPadSwipeDownRight=P"};
+	                  "Cross=J",                  "LeftStickLeft=A",
+	                  "LeftStickRight=D",         "LeftStickUp=W",
+	                  "LeftStickDown=S",          "TouchPadMode=F6",
+	                  "TouchPadSwipeUp=U",        "TouchPadSwipeDown=N",
+	                  "TouchPadSwipeLeft=B",      "TouchPadSwipeRight=M",
+	                  "TouchPadSwipeUpLeft=Y",    "TouchPadSwipeUpRight=O",
+	                  "TouchPadSwipeDownLeft=V",  "TouchPadSwipeDownRight=P"};
 	Config::Load(options);
 	TestTouchPadStickHandoff();
 	TestKeyboardSwitchesFromGamepadTouchPad();
@@ -311,6 +354,7 @@ int main() {
 	TestRemapReleasesHeldInput();
 	TestTouchPadSwipes();
 	TestMouseTouchPadDrawingDoesNotClick();
+	TestKeyboardTouchPadDrawingCurve();
 	TestDisabledMappingTabs();
 	Config::Shutdown();
 	return 0;

@@ -175,7 +175,16 @@ constexpr int   GAMEPAD_TOUCHPAD_POLL_MS = 8;
 constexpr int   GAMEPAD_TOUCHPAD_DEADZONE = 18;
 constexpr float GAMEPAD_TOUCHPAD_SPEED    = 0.8f;
 
+struct KeyboardTouchPadState {
+	int      x_axis    = 128;
+	int      y_axis    = 128;
+	bool     drawing   = false;
+	uint64_t next_poll = 0;
+	uint64_t last_poll = 0;
+};
+
 HostInputTouchPadVisualState                 g_mouse_touchpad;
+KeyboardTouchPadState                        g_keyboard_touchpad;
 GamepadTouchPadState                         g_gamepad_touchpad;
 std::mutex                                   g_touchpad_mutex;
 std::unordered_map<int, std::array<bool, 2>> g_pad_trigger_pressed;
@@ -441,6 +450,95 @@ struct AxisKeys {
 // Held stick keys of the LeftX, LeftY, RightX and RightY axes.
 std::array<AxisKeys, 4> g_axis_keys;
 
+int AxisKeysValue(const AxisKeys& keys) {
+	if (keys.negative && !keys.positive) {
+		return 0;
+	}
+	if (keys.positive && !keys.negative) {
+		return 255;
+	}
+	return 128;
+}
+
+bool HandleKeyboardTouchPadDrawButton(bool down) {
+	float x = 0.5f;
+	float y = 0.5f;
+	{
+		std::scoped_lock lock(g_touchpad_mutex);
+		if (!g_mouse_touchpad.enabled) {
+			return false;
+		}
+		if (!down && !g_keyboard_touchpad.drawing) {
+			return false;
+		}
+		if (down && !g_mouse_touchpad.drawing) {
+			g_mouse_touchpad.gesture++;
+		}
+		g_keyboard_touchpad.drawing     = down;
+		g_mouse_touchpad.drawing        = down;
+		g_mouse_touchpad.position_valid = true;
+		g_mouse_touchpad.revision++;
+		x = g_mouse_touchpad.x;
+		y = g_mouse_touchpad.y;
+	}
+	SetSwipeTouchPad(down, x, y);
+	return true;
+}
+
+int PollKeyboardTouchPad(uint64_t now_ms) {
+	float x       = 0.5f;
+	float y       = 0.5f;
+	bool  drawing = false;
+	bool  moved   = false;
+	{
+		std::scoped_lock lock(g_touchpad_mutex);
+		if (!g_mouse_touchpad.enabled ||
+		    (g_keyboard_touchpad.x_axis == 128 && g_keyboard_touchpad.y_axis == 128)) {
+			g_keyboard_touchpad.last_poll = 0;
+			g_keyboard_touchpad.next_poll = 0;
+			return -1;
+		}
+		if (now_ms < g_keyboard_touchpad.next_poll) {
+			return static_cast<int>(g_keyboard_touchpad.next_poll - now_ms);
+		}
+		const float dt =
+		    g_keyboard_touchpad.last_poll == 0 || now_ms <= g_keyboard_touchpad.last_poll
+		        ? 0.008f
+		        : std::min(static_cast<float>(now_ms - g_keyboard_touchpad.last_poll) * 0.001f,
+		                   0.05f);
+		g_keyboard_touchpad.last_poll = now_ms;
+		g_keyboard_touchpad.next_poll = now_ms + GAMEPAD_TOUCHPAD_POLL_MS;
+		float vx = g_keyboard_touchpad.x_axis < 128 ? -1.0f
+		           : g_keyboard_touchpad.x_axis > 128 ? 1.0f
+		                                              : 0.0f;
+		float vy = g_keyboard_touchpad.y_axis < 128 ? -1.0f
+		           : g_keyboard_touchpad.y_axis > 128 ? 1.0f
+		                                              : 0.0f;
+		if (vx != 0.0f && vy != 0.0f) {
+			vx *= DIAGONAL_SWIPE;
+			vy *= DIAGONAL_SWIPE;
+		}
+		const float old_x = g_mouse_touchpad.x;
+		const float old_y = g_mouse_touchpad.y;
+		g_mouse_touchpad.x =
+		    std::clamp(old_x + vx * GAMEPAD_TOUCHPAD_SPEED * dt, 0.0f, 1.0f);
+		g_mouse_touchpad.y =
+		    std::clamp(old_y + vy * GAMEPAD_TOUCHPAD_SPEED * dt, 0.0f, 1.0f);
+		g_mouse_touchpad.position_valid = true;
+		moved                           = old_x != g_mouse_touchpad.x || old_y != g_mouse_touchpad.y;
+		if (moved) {
+			g_mouse_touchpad.revision++;
+		}
+		x       = g_mouse_touchpad.x;
+		y       = g_mouse_touchpad.y;
+		drawing = g_mouse_touchpad.drawing;
+	}
+	if (drawing && moved) {
+		SetSwipeTouchPad(true, x, y);
+	}
+	return GAMEPAD_TOUCHPAD_POLL_MS;
+}
+
 void SetStickKey(Controller::Axis axis, bool positive, bool down) {
 	auto& keys = g_axis_keys[static_cast<std::size_t>(axis)];
 	if (positive) {
@@ -448,11 +546,15 @@ void SetStickKey(Controller::Axis axis, bool positive, bool down) {
 	} else {
 		keys.negative = down;
 	}
-	int value = 128;
-	if (keys.negative && !keys.positive) {
-		value = 0;
-	} else if (keys.positive && !keys.negative) {
-		value = 255;
+	const int value = AxisKeysValue(keys);
+	if (axis == Controller::Axis::LeftX || axis == Controller::Axis::LeftY) {
+		std::scoped_lock lock(g_touchpad_mutex);
+		if (g_mouse_touchpad.enabled) {
+			(axis == Controller::Axis::LeftX ? g_keyboard_touchpad.x_axis
+			                                 : g_keyboard_touchpad.y_axis) = value;
+			g_keyboard_touchpad.next_poll                                  = SDL_GetTicks();
+			return;
+		}
 	}
 	Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, value);
 }
@@ -471,6 +573,9 @@ void SetControl(std::size_t control, bool down) {
 	const auto& info = CONTROL_INFO[control];
 	if (info.button == Controller::PAD_BUTTON_TOUCH_PAD) {
 		SetTouchPad(info.touch_x, down);
+		return;
+	}
+	if (info.button == Controller::PAD_BUTTON_CROSS && HandleKeyboardTouchPadDrawButton(down)) {
 		return;
 	}
 	if (info.button != 0) {
@@ -532,7 +637,11 @@ void DefaultKeyboardInput(int key_code, bool down) {
 		case SDLK_LEFT: SetButton(Controller::PAD_BUTTON_LEFT, down); return;
 		case SDLK_DOWN: SetButton(Controller::PAD_BUTTON_DOWN, down); return;
 		case SDLK_RIGHT: SetButton(Controller::PAD_BUTTON_RIGHT, down); return;
-		case SDLK_J: SetButton(Controller::PAD_BUTTON_CROSS, down); return;
+		case SDLK_J:
+			if (!HandleKeyboardTouchPadDrawButton(down)) {
+				SetButton(Controller::PAD_BUTTON_CROSS, down);
+			}
+			return;
 		case SDLK_I: SetButton(Controller::PAD_BUTTON_TRIANGLE, down); return;
 		case SDLK_K: SetButton(Controller::PAD_BUTTON_SQUARE, down); return;
 		case SDLK_L: SetButton(Controller::PAD_BUTTON_CIRCLE, down); return;
@@ -750,6 +859,7 @@ void HostInputInit(SDL_Window* window) {
 
 void HostInputShutdown() {
 	g_pad_trigger_pressed.clear();
+	g_axis_keys = {};
 	HostInputSetTouchPadMode(false);
 	int gamepad_touch_id = -1;
 	{
@@ -826,28 +936,56 @@ void HostInputSetTouchPadMode(bool enabled) {
 			HostInputDisconnectGamepadTouchPad(gamepad_id);
 		}
 	}
+	bool lift_keyboard_touch = false;
+	float lift_x             = 0.5f;
+	float lift_y             = 0.5f;
 	{
 		std::scoped_lock lock(g_touchpad_mutex);
 		if (g_mouse_touchpad.enabled == enabled) {
 			return;
 		}
+		if (!enabled && g_keyboard_touchpad.drawing) {
+			lift_keyboard_touch = true;
+			lift_x              = g_mouse_touchpad.x;
+			lift_y              = g_mouse_touchpad.y;
+		}
 	}
 	if (!enabled) {
-		float x = 0;
-		float y = 0;
-		(void) SDL_GetMouseState(&x, &y);
-		HostInputMouseTouchPad(false, x, y);
+		if (lift_keyboard_touch) {
+			SetSwipeTouchPad(false, lift_x, lift_y);
+		} else {
+			float x = 0;
+			float y = 0;
+			(void) SDL_GetMouseState(&x, &y);
+			HostInputMouseTouchPad(false, x, y);
+		}
 	}
+	const int left_x = AxisKeysValue(g_axis_keys[static_cast<std::size_t>(Controller::Axis::LeftX)]);
+	const int left_y = AxisKeysValue(g_axis_keys[static_cast<std::size_t>(Controller::Axis::LeftY)]);
 	bool show_system_cursor = false;
 	{
 		std::scoped_lock lock(g_touchpad_mutex);
 		g_mouse_touchpad.enabled        = enabled;
 		g_mouse_touchpad.drawing        = false;
+		g_mouse_touchpad.x              = 0.5f;
+		g_mouse_touchpad.y              = 0.5f;
 		g_mouse_touchpad.position_valid = false;
 		g_mouse_touchpad.gesture++;
 		g_mouse_touchpad.revision++;
+		g_keyboard_touchpad = {};
+		if (enabled) {
+			g_keyboard_touchpad.x_axis = left_x;
+			g_keyboard_touchpad.y_axis = left_y;
+			if (left_x != 128 || left_y != 128) {
+				g_keyboard_touchpad.next_poll = SDL_GetTicks();
+			}
+		}
 		show_system_cursor = !enabled && !g_gamepad_touchpad.enabled;
 	}
+	Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, Controller::Axis::LeftX,
+	                    enabled ? 128 : left_x);
+	Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, Controller::Axis::LeftY,
+	                    enabled ? 128 : left_y);
 	if (enabled) {
 		if (!SDL_HideCursor()) {
 			LOGF("Failed to hide mouse cursor for touchpad mode: %s\n", SDL_GetError());
@@ -1024,6 +1162,9 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	}
 	if (const int touch_timeout = PollGamepadTouchPad(SDL_GetTicks()); touch_timeout >= 0) {
 		timeout = timeout < 0 ? touch_timeout : std::min(timeout, touch_timeout);
+	}
+	if (const int kbd_touch_timeout = PollKeyboardTouchPad(SDL_GetTicks()); kbd_touch_timeout >= 0) {
+		timeout = timeout < 0 ? kbd_touch_timeout : std::min(timeout, kbd_touch_timeout);
 	}
 	if (const int swipe_timeout = PollTouchPadSwipe(SDL_GetTicks()); swipe_timeout >= 0) {
 		timeout = timeout < 0 ? swipe_timeout : std::min(timeout, swipe_timeout);
