@@ -6770,6 +6770,46 @@ public:
                                              sizeof(wf_64k_value)),
               "CPU ReadMemory failed to publish 8 MiB neighbor");
 
+      // Narrowed per-buffer UploadCopies barriers: upload two non-adjacent ranges of one buffer
+      // plus a second disjoint buffer in a single SynchronizeBda call and verify all GPU bytes.
+      {
+        constexpr uint64_t ub_a_offset = 0x3600000;
+        constexpr uint64_t ub_a_size = 0x10000;
+        constexpr uint64_t ub_b_offset = 0x3640000;
+        constexpr uint64_t ub_b_size = 0x10000;
+        constexpr uint32_t ub_init = 0x11111111u;
+        constexpr uint32_t ub_a0_val = 0xaa001122u;
+        constexpr uint32_t ub_a1_val = 0xaa334455u;
+        constexpr uint32_t ub_b0_val = 0xbb667788u;
+        const uint64_t ub_a0 = base + ub_a_offset;
+        const uint64_t ub_a1 = base + ub_a_offset + 0x8000;
+        const uint64_t ub_b0 = base + ub_b_offset;
+        Libs::LibKernel::Memory::WriteBacking(ub_a0, &ub_init, sizeof(ub_init));
+        Libs::LibKernel::Memory::WriteBacking(ub_a1, &ub_init, sizeof(ub_init));
+        Libs::LibKernel::Memory::WriteBacking(ub_b0, &ub_init, sizeof(ub_init));
+        const auto [buf_a, off_a] = cache.ObtainBuffer(ub_a0, ub_a_size, false);
+        const auto [buf_b, off_b] = cache.ObtainBuffer(ub_b0, ub_b_size, false);
+        Require(name, "narrow upload barrier distinct buffers",
+                buf_a != nullptr && buf_b != nullptr && buf_a != buf_b &&
+                    off_a == 0 && off_b == 0 &&
+                    ReadNativeValue(*buf_a, 0) == ub_init &&
+                    ReadNativeValue(*buf_b, 0) == ub_init,
+                "failed to allocate two disjoint cached buffers for narrowed upload barrier test");
+        Libs::LibKernel::Memory::WriteBacking(ub_a0, &ub_a0_val, sizeof(ub_a0_val));
+        Libs::LibKernel::Memory::WriteBacking(ub_a1, &ub_a1_val, sizeof(ub_a1_val));
+        Libs::LibKernel::Memory::WriteBacking(ub_b0, &ub_b0_val, sizeof(ub_b0_val));
+        cache.InvalidateMemory(ub_a0, sizeof(ub_a0_val));
+        cache.InvalidateMemory(ub_b0, sizeof(ub_b0_val));
+        cache.InvalidateMemory(ub_a1, sizeof(ub_a1_val));
+        resources.PrepareBda();
+        Require(name, "narrow upload barrier multi-buffer contents",
+                !cache.HasPendingBdaSync() &&
+                    ReadNativeValue(*buf_a, 0) == ub_a0_val &&
+                    ReadNativeValue(*buf_a, 0x8000) == ub_a1_val &&
+                    ReadNativeValue(*buf_b, 0) == ub_b0_val,
+                "narrowed per-buffer UploadCopies barriers did not publish all ranges cleanly");
+      }
+
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }

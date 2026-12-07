@@ -504,14 +504,56 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    });
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
-	const vk::MemoryBarrier before {
-	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       1, &before, 0, nullptr, 0, nullptr);
+	const auto native = command.Handle();
+	std::vector<vk::BufferMemoryBarrier> before_barriers;
+	before_barriers.reserve(uploads.size());
+	{
+		size_t first = 0;
+		for (const auto& upload: uploads) {
+			uint64_t min_offset = UINT64_MAX;
+			uint64_t max_end    = 0;
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				min_offset = std::min(min_offset, copy.dstOffset);
+				max_end    = std::max(max_end, copy.dstOffset + copy.size);
+			}
+			first = upload.end;
+			if (min_offset >= max_end) {
+				continue;
+			}
+			const auto handle = upload.buffer->Handle();
+			bool       merged = false;
+			for (auto& barrier: before_barriers) {
+				if (barrier.buffer == handle) {
+					const uint64_t merged_begin = std::min(barrier.offset, min_offset);
+					const uint64_t merged_end   = std::max(barrier.offset + barrier.size, max_end);
+					barrier.offset              = merged_begin;
+					barrier.size                = merged_end - merged_begin;
+					merged                      = true;
+					break;
+				}
+			}
+			if (!merged) {
+				before_barriers.push_back(vk::BufferMemoryBarrier {
+				    .srcAccessMask       = vk::AccessFlagBits::eMemoryRead |
+				                           vk::AccessFlagBits::eMemoryWrite |
+				                           vk::AccessFlagBits::eTransferRead |
+				                           vk::AccessFlagBits::eTransferWrite,
+				    .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+				    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				    .buffer              = handle,
+				    .offset              = min_offset,
+				    .size                = max_end - min_offset,
+				});
+			}
+		}
+	}
+	if (!before_barriers.empty()) {
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
+		                       static_cast<uint32_t>(before_barriers.size()),
+		                       before_barriers.data(), 0, nullptr);
+	}
 	size_t first = 0;
 	for (const auto& upload: uploads) {
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
@@ -525,12 +567,17 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 		first = upload.end;
 	}
-	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
-	                                                vk::AccessFlagBits::eMemoryWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+	if (!before_barriers.empty()) {
+		for (auto& barrier: before_barriers) {
+			barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			barrier.dstAccessMask =
+			    vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		}
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                       vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr,
+		                       static_cast<uint32_t>(before_barriers.size()),
+		                       before_barriers.data(), 0, nullptr);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
