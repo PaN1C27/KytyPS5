@@ -543,7 +543,19 @@ LdsSyncPlan BuildLdsSyncPlan(const EmitterState& state) {
 
 enum class HalfUniformKind : uint8_t { Never, Always, IfArg1, IfAllArgs };
 
-HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst& inst) {
+bool ProgramHasDataCacheInvalidate(const IR::Program& program) {
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::DataCacheInvalidate) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst& inst,
+                                       bool has_dcache_inv) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	switch (op) {
@@ -563,14 +575,14 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 			return state.wave64_workgroup ? HalfUniformKind::Never : HalfUniformKind::Always;
 		case Op::ReadConstBuffer: {
 			if (!state.wave64_workgroup) return HalfUniformKind::Always;
-			if (state.program.info.coherent_buffers) return HalfUniformKind::Never;
+			if (has_dcache_inv || state.program.has_address_writes) return HalfUniformKind::Never;
 			const auto idx = inst.Flags<IR::MemoryFlags>().index;
 			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
 			const auto& mem = state.program.memory_info[idx];
 			if (mem.kind == IR::ResourceKind::IndirectBuffer || mem.coherent) {
 				return HalfUniformKind::Never;
 			}
-			if (mem.resource < state.program.info.buffers.size() &&
+			if (mem.resource >= state.program.info.buffers.size() ||
 			    state.program.info.buffers[mem.resource].written) {
 				return HalfUniformKind::Never;
 			}
@@ -784,7 +796,8 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 			if (buf.indirect_root == mem.resource || (buf.packed_stride & (1u << 20u)) != 0u) {
 				return HalfUniformKind::Never;
 			}
-			if (state.wave64_workgroup && (state.program.info.coherent_buffers || buf.written)) {
+			if (state.wave64_workgroup &&
+			    (has_dcache_inv || state.program.has_address_writes || buf.written)) {
 				return HalfUniformKind::Never;
 			}
 			return HalfUniformKind::IfAllArgs;
@@ -792,10 +805,16 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 		case Op::LoadAddressU8:
 		case Op::LoadAddressU16:
 		case Op::LoadAddressU32: {
-			if (state.wave64_workgroup) return HalfUniformKind::Never;
 			const auto idx = inst.Flags<IR::MemoryFlags>().index;
 			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
 			const auto& mem = state.program.memory_info[idx];
+			if (state.wave64_workgroup) {
+				if (op == Op::LoadAddressU32 && mem.kind == IR::ResourceKind::ScalarAddress &&
+				    !mem.coherent && !has_dcache_inv && !state.program.has_address_writes) {
+					return HalfUniformKind::IfAllArgs;
+				}
+				return HalfUniformKind::Never;
+			}
 			if (op == Op::LoadAddressU32 && mem.kind == IR::ResourceKind::ScalarAddress) {
 				return HalfUniformKind::Always;
 			}
@@ -821,10 +840,11 @@ std::unordered_set<const IR::Inst*> ComputeHalfInvariantInsts(const EmitterState
 	if ((state.lane_count != 2u && !state.wave64_workgroup) || state.program.dispatcher_fallback) {
 		return uniform;
 	}
+	const bool has_dcache_inv = ProgramHasDataCacheInvalidate(state.program);
 	std::vector<std::pair<const IR::Inst*, HalfUniformKind>> candidates;
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
-			const auto kind = ClassifyHalfUniformity(state, inst);
+			const auto kind = ClassifyHalfUniformity(state, inst, has_dcache_inv);
 			if (kind != HalfUniformKind::Never) {
 				uniform.insert(&inst);
 				if (kind != HalfUniformKind::Always) {
@@ -860,6 +880,1118 @@ std::unordered_set<const IR::Inst*> ComputeHalfInvariantInsts(const EmitterState
 		}
 	}
 	return uniform;
+}
+
+bool IsCrossHalfWave64Op(const EmitterState& state, const IR::Inst& inst,
+                         const std::unordered_set<const IR::Inst*>& uniform_insts,
+                         const std::unordered_set<const IR::Inst*>& local_conds) {
+	using Op = IR::ValueOpcode;
+	if (ClassifyLdsAccess(state.program, inst) != LdsAccess::None) {
+		return true;
+	}
+	switch (inst.GetOpcode()) {
+		case Op::Barrier:
+		case Op::StoreCompletion:
+		case Op::DataCacheInvalidate:
+		case Op::MeshAllocate:
+		case Op::Ballot:
+		case Op::ReadFirstLane:
+		case Op::ReadLane:
+		case Op::SubgroupReduceU32:
+		case Op::DataAppend:
+		case Op::DataConsume:
+		case Op::DppMoveU32:
+		case Op::DppUpdateU32:
+		case Op::SwizzleU32:
+		case Op::PermuteU32:
+		case Op::BpermuteU32:
+		case Op::WqmU64: return true;
+		case Op::ConditionRef: {
+			const auto kind = inst.Flags<CFG::BranchCondition>();
+			if (kind == CFG::BranchCondition::ScalarInstruction) {
+				return false;
+			}
+			const auto  arg = inst.Arg(0).Resolve();
+			const auto* def = arg.TryInstruction();
+			if (def == nullptr || uniform_insts.contains(def) || local_conds.contains(&inst)) {
+				return false;
+			}
+			return true;
+		}
+		default: return false;
+	}
+}
+
+bool ImpliesFalseImpl(IR::Value guard, IR::Value exec,
+                      const std::unordered_set<const IR::Block*>& region,
+                      std::unordered_set<const IR::Inst*>& visited, uint32_t depth) {
+	guard = guard.Resolve();
+	exec  = exec.Resolve();
+	if (guard.IsImmediate() && guard.GetType() == IR::Type::U1 && !guard.U1()) {
+		return true;
+	}
+	if (guard == exec) {
+		return true;
+	}
+	if (depth >= 8u) {
+		return false;
+	}
+	const auto* inst = guard.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	using Op = IR::ValueOpcode;
+	switch (inst->GetOpcode()) {
+		case Op::LogicalAnd:
+			return ImpliesFalseImpl(inst->Arg(0), exec, region, visited, depth + 1u) ||
+			       ImpliesFalseImpl(inst->Arg(1), exec, region, visited, depth + 1u);
+		case Op::SelectU1: {
+			if (ImpliesFalseImpl(inst->Arg(0), exec, region, visited, depth + 1u) &&
+			    ImpliesFalseImpl(inst->Arg(2), exec, region, visited, depth + 1u)) {
+				return true;
+			}
+			const auto* cond_inst = inst->Arg(0).Resolve().TryInstruction();
+			if (cond_inst != nullptr && cond_inst->GetOpcode() == Op::LogicalNot &&
+			    ImpliesFalseImpl(cond_inst->Arg(0), exec, region, visited, depth + 1u) &&
+			    ImpliesFalseImpl(inst->Arg(1), exec, region, visited, depth + 1u)) {
+				return true;
+			}
+			return false;
+		}
+		case Op::Phi: {
+			if (inst->Parent() == nullptr || !region.contains(inst->Parent()) ||
+			    inst->NumArgs() == 0u) {
+				return false;
+			}
+			if (!visited.insert(inst).second) {
+				return true;
+			}
+			bool has_non_cyclic = false;
+			for (size_t i = 0; i < inst->NumArgs(); ++i) {
+				const auto  arg = inst->Arg(i).Resolve();
+				const auto* ai  = arg.TryInstruction();
+				if (ai != nullptr && visited.contains(ai)) {
+					continue;
+				}
+				if (!ImpliesFalseImpl(arg, exec, region, visited, depth + 1u)) {
+					visited.erase(inst);
+					return false;
+				}
+				has_non_cyclic = true;
+			}
+			visited.erase(inst);
+			return has_non_cyclic;
+		}
+		default: return false;
+	}
+}
+
+bool ImpliesFalse(IR::Value guard, IR::Value exec,
+                  const std::unordered_set<const IR::Block*>& region) {
+	std::unordered_set<const IR::Inst*> visited;
+	return ImpliesFalseImpl(guard, exec, region, visited, 0u);
+}
+
+bool IsImageSideEffectOp(IR::ValueOpcode op) {
+	using Op = IR::ValueOpcode;
+	switch (op) {
+		case Op::ImageWrite:
+		case Op::ImageAtomicCompareSwap32:
+		case Op::ImageAtomicSwap32:
+		case Op::ImageAtomicSwap64:
+		case Op::ImageAtomicIAdd32:
+		case Op::ImageAtomicIAdd64:
+		case Op::ImageAtomicSMin32:
+		case Op::ImageAtomicUMin32:
+		case Op::ImageAtomicUMin64:
+		case Op::ImageAtomicSMax32:
+		case Op::ImageAtomicUMax32:
+		case Op::ImageAtomicUMax64:
+		case Op::ImageAtomicAnd32:
+		case Op::ImageAtomicAnd64:
+		case Op::ImageAtomicOr32:
+		case Op::ImageAtomicOr64:
+		case Op::ImageAtomicXor32:
+		case Op::ImageAtomicXor64:
+		case Op::ImageAtomicFMin32:
+		case Op::ImageAtomicFMax32: return true;
+		default: return false;
+	}
+}
+
+bool IsSideEffectGuardedByExec(const EmitterState& state, const IR::Inst& inst, IR::Value exec,
+                               const std::unordered_set<const IR::Block*>& region) {
+	using Op      = IR::ValueOpcode;
+	const auto op = inst.GetOpcode();
+	const auto buf_acc = IR::BufferAccessOf(op);
+	if (buf_acc == IR::BufferAccess::Write || buf_acc == IR::BufferAccess::Atomic) {
+		return inst.NumArgs() > 0u && ImpliesFalse(inst.Arg(inst.NumArgs() - 1u), exec, region);
+	}
+	if (IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Write) {
+		return inst.NumArgs() > 0u && ImpliesFalse(inst.Arg(inst.NumArgs() - 1u), exec, region);
+	}
+	const auto sh_acc = IR::SharedAccessOf(op);
+	if (sh_acc == IR::SharedAccess::Write || sh_acc == IR::SharedAccess::Atomic) {
+		return inst.NumArgs() > 0u && ImpliesFalse(inst.Arg(inst.NumArgs() - 1u), exec, region);
+	}
+	if (IsImageSideEffectOp(op)) {
+		return inst.NumArgs() > 0u && ImpliesFalse(inst.Arg(inst.NumArgs() - 1u), exec, region);
+	}
+	switch (op) {
+		case Op::Void:
+		case Op::Reference:
+		case Op::ReferenceU32:
+		case Op::ControlNop:
+		case Op::InstPrefetch: return true;
+		case Op::SetTessellationAttribute:
+		case Op::SetAttribute:
+		case Op::Sendmsg:
+		case Op::TtraceData:
+		case Op::MeshAllocate:
+		case Op::RayQueryInitialize:
+		case Op::RayQueryProceed:
+		case Op::RayQueryCandidate:
+		case Op::RayQueryCandidateInstance:
+		case Op::RayQueryCandidateFrontFace:
+		case Op::RayQueryConfirm:
+		case Op::RayQueryTrinityStart:
+		case Op::RayQueryTrinityHit:
+		case Op::RayQueryTrinityMeta:
+		case Op::RayQueryTrinityStep: return false;
+		default: break;
+	}
+	// Conservatively reject any unhandled Void opcode that may carry side effects.
+	return inst.GetType() != IR::Type::Void;
+}
+
+bool IsZeroImmediate(IR::Value val) {
+	val = val.Resolve();
+	if (!val.IsImmediate()) {
+		return false;
+	}
+	switch (val.GetType()) {
+		case IR::Type::U1: return !val.U1();
+		case IR::Type::U8: return val.U8() == 0u;
+		case IR::Type::U16: return val.U16() == 0u;
+		case IR::Type::U32: return val.U32() == 0u;
+		case IR::Type::U64: return val.U64() == 0ull;
+		case IR::Type::F16: return val.F16Bits() == 0u;
+		case IR::Type::F32: return std::bit_cast<uint32_t>(val.F32Value()) == 0u;
+		default: return false;
+	}
+}
+
+bool EqualsWhenExecFalse(const EmitterState& state, IR::Value taken_val, IR::Value skip_val,
+                         IR::Value exec, const std::unordered_set<const IR::Block*>& region,
+                         std::unordered_set<const IR::Inst*>& visited, uint32_t depth = 0u) {
+	taken_val = taken_val.Resolve();
+	skip_val  = skip_val.Resolve();
+	if (taken_val == skip_val) {
+		return true;
+	}
+	if (depth >= 8u) {
+		return false;
+	}
+	const auto* inst = taken_val.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	if (!visited.insert(inst).second) {
+		return true;
+	}
+	using Op      = IR::ValueOpcode;
+	const auto op = inst->GetOpcode();
+	bool       ok = false;
+	switch (op) {
+		case Op::Identity:
+			ok = EqualsWhenExecFalse(state, inst->Arg(0), skip_val, exec, region, visited,
+			                         depth + 1u);
+			break;
+		case Op::SelectU1:
+		case Op::SelectU32:
+		case Op::SelectF32:
+		case Op::SelectF64: {
+			if (ImpliesFalse(inst->Arg(0), exec, region)) {
+				ok = EqualsWhenExecFalse(state, inst->Arg(2), skip_val, exec, region, visited,
+				                         depth + 1u);
+				break;
+			}
+			const auto* cond_inst = inst->Arg(0).Resolve().TryInstruction();
+			if (cond_inst != nullptr && cond_inst->GetOpcode() == Op::LogicalNot &&
+			    ImpliesFalse(cond_inst->Arg(0), exec, region)) {
+				ok = EqualsWhenExecFalse(state, inst->Arg(1), skip_val, exec, region, visited,
+				                         depth + 1u);
+			}
+			break;
+		}
+		case Op::Phi: {
+			if (inst->Parent() != nullptr && region.contains(inst->Parent()) &&
+			    inst->NumArgs() > 0u) {
+				bool has_non_cyclic = false;
+				ok                  = true;
+				for (size_t i = 0; i < inst->NumArgs(); ++i) {
+					const auto  arg = inst->Arg(i).Resolve();
+					const auto* ai  = arg.TryInstruction();
+					if (ai != nullptr && visited.contains(ai)) {
+						continue;
+					}
+					if (!EqualsWhenExecFalse(state, arg, skip_val, exec, region, visited,
+					                         depth + 1u)) {
+						ok = false;
+						break;
+					}
+					has_non_cyclic = true;
+				}
+				ok = ok && has_non_cyclic;
+			}
+			break;
+		}
+		default: {
+			// Guarded memory loads return 0 when inactive (except BVH BDA missing sentinel ~0u).
+			if (IsZeroImmediate(skip_val) && !state.program.info.bvh && !state.program.info.bvh8 &&
+			    inst->NumArgs() > 0u && ImpliesFalse(inst->Arg(inst->NumArgs() - 1u), exec, region)) {
+				const bool is_buf_read = IR::BufferAccessOf(op) == IR::BufferAccess::Read &&
+				                         op != Op::ReadConstBuffer;
+				bool is_addr_read = false;
+				if (IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Read) {
+					const auto idx = inst->Flags<IR::MemoryFlags>().index;
+					if (idx < state.program.memory_info.size() &&
+					    state.program.memory_info[idx].kind != IR::ResourceKind::ScalarAddress) {
+						is_addr_read = true;
+					}
+				}
+				const bool is_img_read =
+				    op == Op::ImageRead || op == Op::ImageSampleRaw || op == Op::ImageGatherRaw;
+				ok = is_buf_read || is_addr_read || is_img_read;
+			}
+			break;
+		}
+	}
+	visited.erase(inst);
+	return ok;
+}
+
+std::unordered_set<const IR::Inst*> ComputeLocalSubgroupConditions(
+    const EmitterState& state, const std::unordered_set<const IR::Inst*>& uniform_insts) {
+	std::unordered_set<const IR::Inst*> local_conds;
+	if (!state.wave64_workgroup || state.program.dispatcher_fallback ||
+	    state.program.blocks.empty()) {
+		return local_conds;
+	}
+	using Op = IR::ValueOpcode;
+
+	// Count all instruction uses (Block::SetCondition/SetIndirectTarget append Reference /
+	// ReferenceU32 directly into block->instructions, so iterating *block counts them once).
+	std::unordered_map<const IR::Inst*, uint32_t>                      use_count;
+	std::unordered_map<const IR::Inst*, std::vector<const IR::Block*>> inst_user_blocks;
+	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>>  inst_users;
+	std::unordered_map<const IR::Block*, uint32_t>                     pred_count;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				if (const auto* def = inst.Arg(i).Resolve().TryInstruction(); def != nullptr) {
+					++use_count[def];
+					inst_user_blocks[def].push_back(block);
+					inst_users[def].push_back(&inst);
+				}
+			}
+		}
+		const auto& bt = block->terminator;
+		if (bt.kind == CFG::TerminatorKind::Branch) {
+			if (bt.true_block != nullptr) ++pred_count[bt.true_block];
+		} else if (bt.kind == CFG::TerminatorKind::ConditionalBranch) {
+			if (bt.true_block != nullptr) ++pred_count[bt.true_block];
+			if (bt.false_block != nullptr) ++pred_count[bt.false_block];
+		}
+	}
+
+	struct ExecCondInfo {
+		const IR::Inst* cond_ref = nullptr;
+		IR::Value       exec {};
+		bool            taken_is_true = false;
+	};
+	const auto extract_exec_cond = [&](const IR::Block* block) -> std::optional<ExecCondInfo> {
+		const auto& term = block->terminator;
+		if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.true_block == nullptr ||
+		    term.false_block == nullptr) {
+			return std::nullopt;
+		}
+		auto        cond_val = block->Condition().Resolve();
+		const auto* cur      = cond_val.TryInstruction();
+		bool        inverted = false;
+		if (cur != nullptr && cur->GetOpcode() == Op::LogicalNot) {
+			const auto it = use_count.find(cur);
+			if (it == use_count.end() || it->second != 1u) {
+				return std::nullopt;
+			}
+			inverted = true;
+			cur      = cur->Arg(0).Resolve().TryInstruction();
+		}
+		if (cur == nullptr || cur->GetOpcode() != Op::ConditionRef) {
+			return std::nullopt;
+		}
+		const auto it = use_count.find(cur);
+		if (it == use_count.end() || it->second != 1u) {
+			return std::nullopt;
+		}
+		const auto  arg = cur->Arg(0).Resolve();
+		const auto* def = arg.TryInstruction();
+		if (def == nullptr || uniform_insts.contains(def)) {
+			return std::nullopt;
+		}
+		const auto kind = cur->Flags<CFG::BranchCondition>();
+		if (kind == CFG::BranchCondition::ExecNonZero ||
+		    kind == CFG::BranchCondition::VccNonZero ||
+		    kind == CFG::BranchCondition::SccNonZero) {
+			return ExecCondInfo {cur, arg, !inverted};
+		}
+		if (kind == CFG::BranchCondition::ExecZero || kind == CFG::BranchCondition::VccZero ||
+		    kind == CFG::BranchCondition::SccZero) {
+			// Zero predicates are pre-inverted (!pred) by translation.
+			if (def->GetOpcode() != Op::LogicalNot) {
+				return std::nullopt;
+			}
+			return ExecCondInfo {cur, def->Arg(0).Resolve(), inverted};
+		}
+		return std::nullopt;
+	};
+
+	struct Candidate {
+		const IR::Inst*               cond_ref = nullptr;
+		std::vector<const IR::Block*> body_blocks;
+	};
+	std::vector<Candidate> candidates;
+
+	for (const auto* block: state.program.blocks) {
+		// Shape 1: 1-sided structured selection (if (any(exec)) { R } -> merge).
+		if (const auto info = extract_exec_cond(block); info.has_value()) {
+			const auto& term      = block->terminator;
+			const auto* taken_blk = info->taken_is_true ? term.true_block : term.false_block;
+			const auto* skip_blk  = info->taken_is_true ? term.false_block : term.true_block;
+			if (!term.loop_header && term.merge_block != nullptr && skip_blk == term.merge_block &&
+			    taken_blk != term.merge_block) {
+				const auto* merge_blk = term.merge_block;
+				std::unordered_set<const IR::Block*> region;
+				std::vector<const IR::Block*>        queue;
+				queue.push_back(taken_blk);
+				region.insert(taken_blk);
+				bool valid = true;
+				for (size_t qi = 0; qi < queue.size() && valid; ++qi) {
+					const auto* b  = queue[qi];
+					const auto& bt = b->terminator;
+					if (bt.kind == CFG::TerminatorKind::IndirectBranch) {
+						valid = false;
+						break;
+					}
+					const auto push_succ = [&](const IR::Block* s) {
+						if (s == nullptr || s == block) {
+							valid = false;
+							return;
+						}
+						if (s == merge_blk) {
+							return;
+						}
+						if (region.insert(s).second) {
+							queue.push_back(s);
+						}
+					};
+					if (bt.kind == CFG::TerminatorKind::Branch) {
+						push_succ(bt.true_block);
+					} else if (bt.kind == CFG::TerminatorKind::ConditionalBranch) {
+						push_succ(bt.true_block);
+						push_succ(bt.false_block);
+					} else {
+						valid = false;
+					}
+				}
+				if (valid) {
+					// Check every instruction in region: side effects guarded, no illegal escapes.
+					for (const auto* b: queue) {
+						for (const auto& inst: *b) {
+							if (!IsSideEffectGuardedByExec(state, inst, info->exec, region)) {
+								valid = false;
+								break;
+							}
+							if (const auto uit = inst_user_blocks.find(&inst);
+							    uit != inst_user_blocks.end()) {
+								for (const auto* ub: uit->second) {
+									if (!region.contains(ub) && ub != merge_blk) {
+										valid = false;
+										break;
+									}
+								}
+							}
+							if (valid) {
+								if (const auto uinst = inst_users.find(&inst);
+								    uinst != inst_users.end()) {
+									for (const auto* ui: uinst->second) {
+										if (ui->Parent() == merge_blk &&
+										    ui->GetOpcode() != Op::Phi) {
+											valid = false;
+											break;
+										}
+									}
+								}
+								if (merge_blk->Condition().Resolve().TryInstruction() == &inst ||
+								    merge_blk->IndirectTarget().Resolve().TryInstruction() ==
+								        &inst) {
+									valid = false;
+								}
+							}
+							if (!valid) break;
+						}
+						if (!valid) break;
+					}
+				}
+				if (valid) {
+					// Check every Phi in merge_block: taken-path incoming equals skip-path when
+					// exec=false.
+					for (const auto& phi: *merge_blk) {
+						if (phi.GetOpcode() != Op::Phi) {
+							break;
+						}
+						IR::Value skip_val;
+						bool      has_skip = false;
+						for (size_t i = 0; i < phi.NumArgs(); ++i) {
+							if (phi.PhiBlock(i) == block) {
+								skip_val = phi.Arg(i);
+								has_skip = true;
+								break;
+							}
+						}
+						if (!has_skip) {
+							valid = false;
+							break;
+						}
+						for (size_t i = 0; i < phi.NumArgs(); ++i) {
+							if (!region.contains(phi.PhiBlock(i))) {
+								continue;
+							}
+							std::unordered_set<const IR::Inst*> visited;
+							if (!EqualsWhenExecFalse(state, phi.Arg(i), skip_val, info->exec,
+							                         region, visited)) {
+								valid = false;
+								break;
+							}
+						}
+						if (!valid) break;
+					}
+				}
+				if (valid) {
+					candidates.push_back({info->cond_ref, std::move(queue)});
+				}
+				continue;
+			}
+		}
+
+		// Shape 2: Structured loops (header/split-header exit AND latch/continue-block exit).
+		const auto& lterm = block->terminator;
+		if (!lterm.loop_header || lterm.merge_block == nullptr ||
+		    lterm.continue_block == nullptr) {
+			continue;
+		}
+		const auto* merge_blk = lterm.merge_block;
+		const auto* cont_blk  = lterm.continue_block;
+		std::unordered_set<const IR::Block*> region;
+		std::vector<const IR::Block*>        queue;
+		region.insert(block);
+		queue.push_back(block);
+		bool region_ok = true;
+		for (size_t qi = 0; qi < queue.size() && region_ok; ++qi) {
+			const auto* b  = queue[qi];
+			const auto& bt = b->terminator;
+			if (bt.kind == CFG::TerminatorKind::IndirectBranch) {
+				region_ok = false;
+				break;
+			}
+			const auto push_succ = [&](const IR::Block* s) {
+				if (s == nullptr) {
+					region_ok = false;
+					return;
+				}
+				if (s == merge_blk || s == block) {
+					return;
+				}
+				if (region.insert(s).second) {
+					queue.push_back(s);
+				}
+			};
+			if (bt.kind == CFG::TerminatorKind::Branch) {
+				push_succ(bt.true_block);
+			} else if (bt.kind == CFG::TerminatorKind::ConditionalBranch) {
+				push_succ(bt.true_block);
+				push_succ(bt.false_block);
+			} else {
+				region_ok = false;
+			}
+		}
+		if (!region_ok) {
+			continue;
+		}
+
+		// Helper: find a header Phi in `block` that implies `tested_exec == false` when false
+		// and whose back-edges all imply false when `tested_exec == false`.
+		const auto find_header_exec_phi = [&](IR::Value tested_exec) -> const IR::Inst* {
+			for (const auto& phi: *block) {
+				if (phi.GetOpcode() != Op::Phi) {
+					break;
+				}
+				if (phi.GetType() != IR::Type::U1) {
+					continue;
+				}
+				const IR::Value phi_val(const_cast<IR::Inst*>(&phi));
+				if (!ImpliesFalse(tested_exec, phi_val, region)) {
+					continue;
+				}
+				bool back_ok = true;
+				for (size_t i = 0; i < phi.NumArgs(); ++i) {
+					if (region.contains(phi.PhiBlock(i)) &&
+					    !ImpliesFalse(phi.Arg(i), tested_exec, region)) {
+						back_ok = false;
+						break;
+					}
+				}
+				if (back_ok) {
+					return &phi;
+				}
+			}
+			return nullptr;
+		};
+
+		// Shape 2A: Header or split-header exit (H -> cond_blk -> if (!any(exec)) goto M).
+		const IR::Block* cond_blk = nullptr;
+		if (lterm.kind == CFG::TerminatorKind::ConditionalBranch) {
+			cond_blk = block;
+		} else if (lterm.kind == CFG::TerminatorKind::Branch && lterm.true_block != nullptr &&
+		           lterm.true_block != merge_blk && lterm.true_block != block) {
+			const auto pit = pred_count.find(lterm.true_block);
+			if (pit != pred_count.end() && pit->second == 1u &&
+			    lterm.true_block->terminator.kind == CFG::TerminatorKind::ConditionalBranch) {
+				cond_blk = lterm.true_block;
+			}
+		}
+		if (cond_blk != nullptr) {
+			if (const auto info = extract_exec_cond(cond_blk); info.has_value()) {
+				const auto& cterm     = cond_blk->terminator;
+				const auto* taken_blk = info->taken_is_true ? cterm.true_block : cterm.false_block;
+				const auto* skip_blk  = info->taken_is_true ? cterm.false_block : cterm.true_block;
+				if (skip_blk == merge_blk && taken_blk != merge_blk) {
+					const IR::Value exec_test   = info->exec;
+					IR::Value       header_exec = exec_test;
+					bool            valid       = true;
+					const auto*     exec_inst   = exec_test.TryInstruction();
+					if (exec_inst != nullptr && exec_inst->Parent() == block &&
+					    exec_inst->GetOpcode() == Op::Phi) {
+						for (size_t i = 0; i < exec_inst->NumArgs(); ++i) {
+							if (region.contains(exec_inst->PhiBlock(i)) &&
+							    !ImpliesFalse(exec_inst->Arg(i), exec_test, region)) {
+								valid = false;
+								break;
+							}
+						}
+					} else if (exec_inst != nullptr &&
+					           (exec_inst->Parent() == block || exec_inst->Parent() == cond_blk)) {
+						const auto* hdr_phi = find_header_exec_phi(exec_test);
+						if (hdr_phi == nullptr) {
+							valid = false;
+						} else {
+							header_exec = IR::Value(const_cast<IR::Inst*>(hdr_phi));
+						}
+					} else if (exec_inst != nullptr && region.contains(exec_inst->Parent())) {
+						valid = false;
+					}
+					if (valid) {
+						// Verify header Phis used outside (or referenced by M Phis).
+						const auto is_valid_hdr_phi = [&](const IR::Inst* p) {
+							if (p->Parent() != block || p->GetOpcode() != Op::Phi) {
+								return false;
+							}
+							for (size_t i = 0; i < p->NumArgs(); ++i) {
+								if (!region.contains(p->PhiBlock(i))) {
+									continue;
+								}
+								std::unordered_set<const IR::Inst*> visited;
+								if (!EqualsWhenExecFalse(state, p->Arg(i),
+								                         IR::Value(const_cast<IR::Inst*>(p)),
+								                         exec_test, region, visited)) {
+									return false;
+								}
+							}
+							return true;
+						};
+						for (const auto* b: queue) {
+							const IR::Value guard_exec =
+							    (b == block || b == cond_blk) ? header_exec : exec_test;
+							for (const auto& inst: *b) {
+								if (&inst == info->cond_ref) {
+									continue;
+								}
+								if (!IsSideEffectGuardedByExec(state, inst, guard_exec, region)) {
+									valid = false;
+									break;
+								}
+								bool used_outside = false;
+								bool only_m_phis  = true;
+								if (const auto uit = inst_user_blocks.find(&inst);
+								    uit != inst_user_blocks.end()) {
+									for (const auto* ub: uit->second) {
+										if (!region.contains(ub)) {
+											used_outside = true;
+											if (ub != merge_blk) {
+												only_m_phis = false;
+											}
+										}
+									}
+								}
+								if (used_outside) {
+									if (b == block && inst.GetOpcode() == Op::Phi) {
+										if (!is_valid_hdr_phi(&inst)) {
+											valid = false;
+											break;
+										}
+									} else if (&inst == exec_inst) {
+										// exec_test stays false across all skipped iterations.
+									} else {
+										if (only_m_phis) {
+											if (const auto uinst = inst_users.find(&inst);
+											    uinst != inst_users.end()) {
+												for (const auto* ui: uinst->second) {
+													if (ui->Parent() == merge_blk &&
+													    ui->GetOpcode() != Op::Phi) {
+														only_m_phis = false;
+														break;
+													}
+												}
+											}
+											if (merge_blk->Condition().Resolve().TryInstruction() ==
+											        &inst ||
+											    merge_blk->IndirectTarget()
+											            .Resolve()
+											            .TryInstruction() == &inst) {
+												only_m_phis = false;
+											}
+										}
+										if (!only_m_phis) {
+											valid = false;
+											break;
+										}
+									}
+								}
+							}
+							if (!valid) break;
+						}
+						if (valid) {
+							for (const auto& phi: *merge_blk) {
+								if (phi.GetOpcode() != Op::Phi) {
+									break;
+								}
+								IR::Value skip_val;
+								bool      has_skip = false;
+								for (size_t i = 0; i < phi.NumArgs(); ++i) {
+									if (phi.PhiBlock(i) == cond_blk) {
+										skip_val = phi.Arg(i).Resolve();
+										has_skip = true;
+										break;
+									}
+								}
+								if (!has_skip) {
+									valid = false;
+									break;
+								}
+								if (const auto* si = skip_val.TryInstruction();
+								    si != nullptr && region.contains(si->Parent())) {
+									if (si != exec_inst && !is_valid_hdr_phi(si)) {
+										valid = false;
+										break;
+									}
+								}
+								for (size_t i = 0; i < phi.NumArgs(); ++i) {
+									if (!region.contains(phi.PhiBlock(i)) ||
+									    phi.PhiBlock(i) == cond_blk) {
+										continue;
+									}
+									std::unordered_set<const IR::Inst*> visited;
+									if (!EqualsWhenExecFalse(state, phi.Arg(i), skip_val, exec_test,
+									                         region, visited)) {
+										valid = false;
+										break;
+									}
+								}
+								if (!valid) break;
+							}
+						}
+					}
+					if (valid) {
+						candidates.push_back({info->cond_ref, queue});
+					}
+				}
+			}
+		}
+
+		// Shape 2B: Latch / continue-block exit (do { ... } while (any(exec_latch))).
+		if (cont_blk != block && region.contains(cont_blk) &&
+		    cont_blk->terminator.kind == CFG::TerminatorKind::ConditionalBranch) {
+			if (const auto info = extract_exec_cond(cont_blk); info.has_value()) {
+				const auto& cterm     = cont_blk->terminator;
+				const auto* taken_blk = info->taken_is_true ? cterm.true_block : cterm.false_block;
+				const auto* skip_blk  = info->taken_is_true ? cterm.false_block : cterm.true_block;
+				if (taken_blk == block && skip_blk == merge_blk &&
+				    info->cond_ref->Parent() != nullptr &&
+				    region.contains(info->cond_ref->Parent())) {
+					const IR::Value exec_latch = info->exec;
+					const auto*     hdr_phi    = find_header_exec_phi(exec_latch);
+					if (hdr_phi != nullptr) {
+						const IR::Value header_exec(const_cast<IR::Inst*>(hdr_phi));
+						bool            valid = true;
+						// Map back-edge value (from cont_blk) -> header Phi in `block`.
+						std::unordered_map<const IR::Inst*, const IR::Inst*> back_val_to_phi;
+						for (const auto& phi: *block) {
+							if (phi.GetOpcode() != Op::Phi) {
+								break;
+							}
+							for (size_t i = 0; i < phi.NumArgs(); ++i) {
+								if (phi.PhiBlock(i) == cont_blk) {
+									if (const auto* bi = phi.Arg(i).Resolve().TryInstruction();
+									    bi != nullptr) {
+										back_val_to_phi.emplace(bi, &phi);
+									}
+								}
+							}
+						}
+						const auto is_latch_invariant = [&](const IR::Inst* inst) {
+							if (inst == exec_latch.TryInstruction()) {
+								return true;
+							}
+							if (inst->Parent() == block && inst->GetOpcode() == Op::Phi) {
+								for (size_t i = 0; i < inst->NumArgs(); ++i) {
+									if (!region.contains(inst->PhiBlock(i))) {
+										continue;
+									}
+									std::unordered_set<const IR::Inst*> visited;
+									if (!EqualsWhenExecFalse(
+									        state, inst->Arg(i),
+									        IR::Value(const_cast<IR::Inst*>(inst)), header_exec,
+									        region, visited)) {
+										return false;
+									}
+								}
+								return true;
+							}
+							if (const auto it = back_val_to_phi.find(inst);
+							    it != back_val_to_phi.end()) {
+								std::unordered_set<const IR::Inst*> visited;
+								return EqualsWhenExecFalse(
+								    state, IR::Value(const_cast<IR::Inst*>(inst)),
+								    IR::Value(const_cast<IR::Inst*>(it->second)), header_exec,
+								    region, visited);
+							}
+							return false;
+						};
+						for (const auto* b: queue) {
+							for (const auto& inst: *b) {
+								if (&inst == info->cond_ref) {
+									continue;
+								}
+								if (!IsSideEffectGuardedByExec(state, inst, header_exec, region)) {
+									valid = false;
+									break;
+								}
+								bool used_outside = false;
+								if (const auto uit = inst_user_blocks.find(&inst);
+								    uit != inst_user_blocks.end()) {
+									for (const auto* ub: uit->second) {
+										if (!region.contains(ub)) {
+											used_outside = true;
+											break;
+										}
+									}
+								}
+								if (used_outside && !is_latch_invariant(&inst)) {
+									valid = false;
+									break;
+								}
+							}
+							if (!valid) break;
+						}
+						if (valid) {
+							for (const auto& phi: *merge_blk) {
+								if (phi.GetOpcode() != Op::Phi) {
+									break;
+								}
+								IR::Value latch_val;
+								bool      has_latch = false;
+								for (size_t i = 0; i < phi.NumArgs(); ++i) {
+									if (phi.PhiBlock(i) == cont_blk) {
+										latch_val = phi.Arg(i).Resolve();
+										has_latch = true;
+										break;
+									}
+								}
+								if (!has_latch) {
+									valid = false;
+									break;
+								}
+								for (size_t i = 0; i < phi.NumArgs(); ++i) {
+									if (!region.contains(phi.PhiBlock(i)) ||
+									    phi.PhiBlock(i) == cont_blk) {
+										continue;
+									}
+									std::unordered_set<const IR::Inst*> visited;
+									if (!EqualsWhenExecFalse(state, phi.Arg(i), latch_val,
+									                         header_exec, region, visited)) {
+										valid = false;
+										break;
+									}
+								}
+								if (!valid) break;
+							}
+						}
+						if (valid) {
+							candidates.push_back({info->cond_ref, queue});
+						}
+					}
+				}
+			}
+		}
+
+		// Shape 2C: Mid-body loop break (b in loop_region: if (!any(exec_break)) goto M).
+		for (const auto* b: queue) {
+			if (b == block || b == cond_blk || b == cont_blk ||
+			    b->terminator.kind != CFG::TerminatorKind::ConditionalBranch) {
+				continue;
+			}
+			const auto info = extract_exec_cond(b);
+			if (!info.has_value()) {
+				continue;
+			}
+			const auto& bterm     = b->terminator;
+			const auto* taken_blk = info->taken_is_true ? bterm.true_block : bterm.false_block;
+			const auto* skip_blk  = info->taken_is_true ? bterm.false_block : bterm.true_block;
+			if (skip_blk != merge_blk || taken_blk == merge_blk || taken_blk == nullptr) {
+				continue;
+			}
+			// Collect tail blocks reachable from taken_blk before header `block` or `merge_blk`.
+			std::unordered_set<const IR::Block*> tail_region;
+			std::vector<const IR::Block*>        tail_queue;
+			bool                                 reaches_header = false;
+			bool                                 tail_ok        = true;
+			if (taken_blk == block) {
+				reaches_header = true;
+			} else {
+				tail_region.insert(taken_blk);
+				tail_queue.push_back(taken_blk);
+				for (size_t ti = 0; ti < tail_queue.size() && tail_ok; ++ti) {
+					const auto* tb  = tail_queue[ti];
+					const auto& tbt = tb->terminator;
+					if (tbt.kind == CFG::TerminatorKind::IndirectBranch) {
+						tail_ok = false;
+						break;
+					}
+					const auto push_t = [&](const IR::Block* s) {
+						if (s == nullptr) {
+							tail_ok = false;
+							return;
+						}
+						if (s == merge_blk) {
+							return;
+						}
+						if (s == block) {
+							reaches_header = true;
+							return;
+						}
+						if (!region.contains(s)) {
+							tail_ok = false;
+							return;
+						}
+						if (tail_region.insert(s).second) {
+							tail_queue.push_back(s);
+						}
+					};
+					if (tbt.kind == CFG::TerminatorKind::Branch) {
+						push_t(tbt.true_block);
+					} else if (tbt.kind == CFG::TerminatorKind::ConditionalBranch) {
+						push_t(tbt.true_block);
+						push_t(tbt.false_block);
+					} else {
+						tail_ok = false;
+					}
+				}
+			}
+			if (!tail_ok) {
+				continue;
+			}
+			const IR::Value exec_break = info->exec;
+			const auto*     hdr_phi    = reaches_header ? find_header_exec_phi(exec_break) : nullptr;
+			if (reaches_header && hdr_phi == nullptr) {
+				continue;
+			}
+			const IR::Value header_exec =
+			    hdr_phi != nullptr ? IR::Value(const_cast<IR::Inst*>(hdr_phi)) : exec_break;
+			bool valid = true;
+			const auto is_valid_hdr_phi = [&](const IR::Inst* p) {
+				if (p->Parent() != block || p->GetOpcode() != Op::Phi) {
+					return false;
+				}
+				for (size_t i = 0; i < p->NumArgs(); ++i) {
+					if (!region.contains(p->PhiBlock(i))) {
+						continue;
+					}
+					std::unordered_set<const IR::Inst*> visited;
+					if (!EqualsWhenExecFalse(state, p->Arg(i), IR::Value(const_cast<IR::Inst*>(p)),
+					                         header_exec, region, visited)) {
+						return false;
+					}
+					std::unordered_set<const IR::Inst*> visited2;
+					if (reaches_header &&
+					    !EqualsWhenExecFalse(state, p->Arg(i), IR::Value(const_cast<IR::Inst*>(p)),
+					                         exec_break, region, visited2)) {
+						return false;
+					}
+				}
+				return true;
+			};
+			const auto& check_blocks = reaches_header ? queue : tail_queue;
+			for (const auto* cb: check_blocks) {
+				const IR::Value guard_exec = tail_region.contains(cb) ? exec_break : header_exec;
+				for (const auto& inst: *cb) {
+					if (&inst == info->cond_ref) {
+						continue;
+					}
+					if (!IsSideEffectGuardedByExec(state, inst, guard_exec, region)) {
+						valid = false;
+						break;
+					}
+					bool used_outside = false;
+					bool only_m_phis  = true;
+					if (const auto uit = inst_user_blocks.find(&inst);
+					    uit != inst_user_blocks.end()) {
+						for (const auto* ub: uit->second) {
+							if (!region.contains(ub)) {
+								used_outside = true;
+								if (ub != merge_blk) {
+									only_m_phis = false;
+								}
+							}
+						}
+					}
+					if (used_outside) {
+						if (cb == block && inst.GetOpcode() == Op::Phi) {
+							if (!is_valid_hdr_phi(&inst)) {
+								valid = false;
+								break;
+							}
+						} else if (&inst == exec_break.TryInstruction()) {
+							// exec_break stays false across skipped tail/iterations.
+						} else {
+							if (only_m_phis) {
+								if (const auto uinst = inst_users.find(&inst);
+								    uinst != inst_users.end()) {
+									for (const auto* ui: uinst->second) {
+										if (ui->Parent() == merge_blk &&
+										    ui->GetOpcode() != Op::Phi) {
+											only_m_phis = false;
+											break;
+										}
+									}
+								}
+							}
+							if (!only_m_phis) {
+								valid = false;
+								break;
+							}
+						}
+					}
+				}
+				if (!valid) break;
+			}
+			if (valid) {
+				for (const auto& phi: *merge_blk) {
+					if (phi.GetOpcode() != Op::Phi) {
+						break;
+					}
+					IR::Value skip_val;
+					bool      has_skip = false;
+					for (size_t i = 0; i < phi.NumArgs(); ++i) {
+						if (phi.PhiBlock(i) == b) {
+							skip_val = phi.Arg(i).Resolve();
+							has_skip = true;
+							break;
+						}
+					}
+					if (!has_skip) {
+						valid = false;
+						break;
+					}
+					if (reaches_header) {
+						if (const auto* si = skip_val.TryInstruction();
+						    si != nullptr && region.contains(si->Parent())) {
+							if (si != exec_break.TryInstruction() && !is_valid_hdr_phi(si)) {
+								valid = false;
+								break;
+							}
+						}
+					}
+					for (size_t i = 0; i < phi.NumArgs(); ++i) {
+						const auto* pb = phi.PhiBlock(i);
+						if (pb == b || !region.contains(pb)) {
+							continue;
+						}
+						if (!reaches_header && !tail_region.contains(pb)) {
+							continue;
+						}
+						const IR::Value cmp_exec =
+						    tail_region.contains(pb) ? exec_break : header_exec;
+						std::unordered_set<const IR::Inst*> visited;
+						if (!EqualsWhenExecFalse(state, phi.Arg(i), skip_val, cmp_exec, region,
+						                         visited)) {
+							valid = false;
+							break;
+						}
+					}
+					if (!valid) break;
+				}
+			}
+			if (valid) {
+				candidates.push_back({info->cond_ref, reaches_header ? queue : tail_queue});
+			}
+		}
+	}
+
+	// Greatest fixed point (optimistic elimination): start with all structurally valid candidates
+	// local and remove any candidate whose region contains a real cross-half op or a removed
+	// ConditionRef. Allows mutually-nested loop header + mid-body breaks to clear together.
+	for (const auto& cand: candidates) {
+		local_conds.insert(cand.cond_ref);
+	}
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (const auto& cand: candidates) {
+			if (!local_conds.contains(cand.cond_ref)) {
+				continue;
+			}
+			bool has_cross_half = false;
+			for (const auto* b: cand.body_blocks) {
+				for (const auto& inst: *b) {
+					if (&inst == cand.cond_ref) {
+						continue;
+					}
+					if (IsCrossHalfWave64Op(state, inst, uniform_insts, local_conds)) {
+						has_cross_half = true;
+						break;
+					}
+				}
+				if (has_cross_half) {
+					break;
+				}
+			}
+			if (has_cross_half) {
+				local_conds.erase(cand.cond_ref);
+				changed = true;
+			}
+		}
+	}
+	return local_conds;
 }
 
 template <typename EmitInstruction>
@@ -929,7 +2061,9 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) {
 	const auto&             program       = ctx.state.program;
 	const auto              uniform_insts = ComputeHalfInvariantInsts(ctx.state);
+	const auto              local_conds   = ComputeLocalSubgroupConditions(ctx.state, uniform_insts);
 	ctx.wave_uniform_insts                = &uniform_insts;
+	ctx.local_subgroup_conditions         = &local_conds;
 	StructuredFunctionState structured;
 	ctx.state.builder.AddFunction(spv::OpBranch, program.blocks.front()->Definition());
 	for (size_t index = 0; index < program.blocks.size(); index++) {
@@ -942,7 +2076,8 @@ void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) 
 		EmitStructuredTerminator(ctx, block);
 	}
 	PatchStructuredPhis(ctx, structured);
-	ctx.wave_uniform_insts = nullptr;
+	ctx.wave_uniform_insts        = nullptr;
+	ctx.local_subgroup_conditions = nullptr;
 }
 
 void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
@@ -1013,6 +2148,7 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 		return needs;
 	}
 	const auto uniform_insts = ComputeHalfInvariantInsts(state);
+	const auto local_conds   = ComputeLocalSubgroupConditions(state, uniform_insts);
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
 			using Op = IR::ValueOpcode;
@@ -1037,7 +2173,9 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 					if (kind == CFG::BranchCondition::ScalarInstruction) break;
 					const auto  arg = inst.Arg(0).Resolve();
 					const auto* def = arg.TryInstruction();
-					if (def == nullptr || uniform_insts.contains(def)) break;
+					if (def == nullptr || uniform_insts.contains(def) ||
+					    local_conds.contains(&inst))
+						break;
 					const bool zero = kind == CFG::BranchCondition::ExecZero ||
 					                  kind == CFG::BranchCondition::VccZero ||
 					                  kind == CFG::BranchCondition::SccZero;

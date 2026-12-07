@@ -13946,13 +13946,14 @@ void TestSpirvRepeatedEmission() {
 void TestSpirvConditionVotes() {
   using namespace ShaderRecompiler;
   using K = CFG::BranchCondition;
-  for (const auto [wave, host] : {std::pair{32u, 32u}, std::pair{64u, 64u},
-                                  std::pair{64u, 32u}}) {
+  for (const auto [wave, host, threads] :
+       {std::tuple{32u, 32u, 32u}, std::tuple{64u, 64u, 64u},
+        std::tuple{64u, 32u, 128u}, std::tuple{64u, 32u, 64u}}) {
     const uint32_t shader[] = {EncodeSopp(0x01)};
     ShaderComputeInputInfo compute{};
     compute.wave_size = wave;
     compute.host_subgroup_size = host;
-    compute.threads_num[0] = wave;
+    compute.threads_num[0] = threads;
     compute.threads_num[1] = compute.threads_num[2] = 1;
     auto options = MakeCompileOptions(ShaderType::Compute);
     options.wave_size = wave;
@@ -13976,15 +13977,26 @@ void TestSpirvConditionVotes() {
     IR::CollectShaderInfo(compiled.program, options.input_info);
     const auto binary = Spirv::EmitProgram(compiled.program, options.input_info);
     CheckSpirvBinaryValidates(binary);
-    Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
-              SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
-          "condition votes used ballots, duplicated halves, or lost their capability");
+    const bool wave64_workgroup = (wave == 64u && host == 32u && threads == 64u);
+    if (wave64_workgroup) {
+      Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
+                SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 1 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 1 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpFunctionCall) == 6,
+            "wave64 workgroup condition votes did not reuse shared cond_all/cond_any helpers");
+    } else {
+      Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
+                SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
+            "condition votes used ballots, duplicated halves, or lost their capability");
+    }
     Check(scalar.TryInstruction()->Definition(0) == predicate.TryInstruction()->Definition(0),
           "scalar instruction condition acquired a subgroup vote");
-    if (wave != host) {
+    if (wave != host && !wave64_workgroup) {
       Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 3 &&
                 SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 3 &&
                 std::ranges::all_of(conditions, [](const auto *inst) {

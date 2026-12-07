@@ -717,8 +717,9 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
 	                             .non_uniform      = non_uniform,
-	                             .memory_access    = mem.coherent ? spv::MemoryAccessVolatileMask
-	                                                              : spv::MemoryAccessMaskNone};
+	                             .memory_access    = (state.program.info.coherent_buffers && mem.coherent)
+	                                                     ? spv::MemoryAccessVolatileMask
+	                                                     : spv::MemoryAccessMaskNone};
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          buffer.variable, array_index);

@@ -317,7 +317,8 @@ struct ValueEmitContext {
 	uint32_t                                                           scratch_u32_variable = 0;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
-	const std::unordered_set<const IR::Inst*>*                         wave_uniform_insts = nullptr;
+	const std::unordered_set<const IR::Inst*>*                         wave_uniform_insts        = nullptr;
+	const std::unordered_set<const IR::Inst*>*                         local_subgroup_conditions = nullptr;
 };
 
 constexpr uint32_t NoImageComponent = 0xffffffffu;

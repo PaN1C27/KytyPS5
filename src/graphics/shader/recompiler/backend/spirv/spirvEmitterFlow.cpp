@@ -864,6 +864,15 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    (ctx.wave_uniform_insts != nullptr && ctx.wave_uniform_insts->contains(def))) {
 			return predicate;
 		}
+		if (ctx.local_subgroup_conditions != nullptr &&
+		    ctx.local_subgroup_conditions->contains(&inst)) {
+			const auto result = ctx.state.builder.AllocateId();
+			ctx.state.builder.AddFunction(
+			    zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+			    TypeBool(ctx.state), result, ConstantU32(ctx.state, spv::ScopeSubgroup),
+			    predicate);
+			return result;
+		}
 		const auto result = ctx.state.builder.AllocateId();
 		ctx.state.builder.AddFunction(
 		    spv::OpFunctionCall, TypeBool(ctx.state), result,

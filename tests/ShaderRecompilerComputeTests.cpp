@@ -41966,7 +41966,8 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
           const auto &memory = compiled.program.memory_info[inst.Flags<MemoryFlags>().index];
           if (memory.kind != ResourceKind::IndirectBuffer) continue;
           const auto name = "load_indirect_buffer_" + std::to_string(memory.data_bits) + "x" +
-                            std::to_string(components) + (memory.coherent ? "_coherent" : "") +
+                            std::to_string(components) +
+                            ((compiled.program.info.coherent_buffers && memory.coherent) ? "_coherent" : "") +
                             (memory.formatted ? "_formatted" : "");
           auto &profile = profiles[name];
           profile.components = components;
@@ -42064,7 +42065,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
         Require(test.name, name.c_str(),
                 indirect_label_counts[id] <= (name.ends_with("_formatted")
                                                   ? 1u + 6u * profiles.at(name).components
-                                                  : 7u),
+                                                  : (profiles.at(name).components > 1u ? 9u : 7u)),
                 "coalesced indirect load helper exceeded basic block budget");
       }
       Require(test.name, "call-site exec elision", wrapped_call_sites == 0u,
@@ -42229,6 +42230,30 @@ void CheckCoalescedIndirectBufferMultiPageAndCompileTime(VulkanHarness &vulkan) 
       test.opcodes.push_back(O::BUFFER_LOAD_DWORDX3);
     }
     auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    if (!trigger_unmapped_fault) {
+      // Verify multi-component indirect load helper guards second BDA page lookup behind crosses_page.
+      u32 fn_x4 = 0, cur_fn = 0, x4_labels = 0, x4_sel_merges = 0;
+      for (size_t off = 5; off < compiled.spirv.size();) {
+        const auto words = std::span(compiled.spirv).subspan(off, compiled.spirv[off] >> 16u);
+        const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
+        if (op == spv::OpName) {
+          const std::string_view n(reinterpret_cast<const char *>(words.data() + 2));
+          if (n == "load_indirect_buffer_32x4") fn_x4 = words[1];
+        } else if (op == spv::OpFunction) {
+          cur_fn = words[2];
+        } else if (op == spv::OpFunctionEnd) {
+          cur_fn = 0;
+        } else if (fn_x4 != 0u && cur_fn == fn_x4) {
+          if (op == spv::OpLabel) ++x4_labels;
+          if (op == spv::OpSelectionMerge) ++x4_sel_merges;
+        }
+        off += words.size();
+      }
+      Require(test.name, "load_indirect_buffer_32x4 guarded second lookup",
+              fn_x4 != 0u && x4_labels <= 9u && x4_sel_merges >= 4u,
+              "expected guarded crosses_page lookup (<=9 labels, >=4 OpSelectionMerge), got labels=" +
+                  std::to_string(x4_labels) + " merges=" + std::to_string(x4_sel_merges));
+    }
     auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
     vulkan.Dispatch(test, compiled, buffer);
     CompareWords(test, "coalesced multi-page BDA & fault boundaries", test.expected,
@@ -42603,8 +42628,7 @@ TestCase BufferStoreD16Hi(bool halfword, bool masked, u32 wave_size) {
   test.has_compute_info = true;
   test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32,
                  halfword ? O::BUFFER_STORE_SHORT_D16_HI : O::BUFFER_STORE_BYTE_D16_HI, O::S_ENDPGM};
-  test.required_spirv = {"Volatile"};
-  test.forbidden_spirv = {"OpAtomicLoad", "OpAtomicCompareExchange"};
+  test.forbidden_spirv = {"OpAtomicLoad", "OpAtomicCompareExchange", "Volatile"};
   return test;
 }
 
@@ -43293,7 +43317,7 @@ std::vector<TestCase> BufferStoreFormatD16Cases() {
       test.compute_info.threads_num[0] = wave;
       test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
       test.compute_info.thread_ids_num = 1u;
-      test.required_spirv = {"Volatile"};
+      test.forbidden_spirv = {"Volatile"};
     } else {
       test.initial = {0xdeadbeefu, 0xffffffffu, 0xcafef00du};
       test.expected = {0xdeadbeefu, input.expected[0], 0xcafef00du};
@@ -44333,8 +44357,7 @@ TestCase MubufDlcStoreOnlyNoCoherentBuffers() {
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_ADD_NC_U32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.decoded_counts = {{"dlc=1", 1}};
-  test.required_spirv = {"Volatile"};
-  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached"};
+  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached", "Volatile"};
   return test;
 }
 
@@ -44355,8 +44378,7 @@ TestCase MubufGlcStoreOnlyNoCoherentBuffers() {
   test.initial = {0u, 0u, 0xabcdef01u, 0u};
   test.expected = {0xabcdef01u, 0u, 0xabcdef01u, 0u};
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.required_spirv = {"Volatile"};
-  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached"};
+  test.forbidden_spirv = {"OpDecorate %buffers Coherent", "buffers_cached", "Volatile"};
   return test;
 }
 
@@ -47272,9 +47294,133 @@ TestCase Wave64WorkgroupLdsLockstepAndInt64Atomics() {
   return test;
 }
 
+TestCase Wave64WorkgroupLocalSelectionDivergent() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // v1 = 100 + lane (all 64 lanes); half 0 has lanes 0..15 active, half 1 has 0 active.
+  AppendVMovU32(&code, 1, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  AppendVMovU32(&code, 2, 16);
+  code.push_back(EncodeVopc(0xc1, Vgpr(0), 2));       // vcc = (lane < 16)
+  code.push_back(EncodeSop1(0x24, 10, 106));          // s_and_saveexec_b64 s[10:11], vcc
+  const auto skip_idx = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 3, 1000u);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 3));    // v1 += 1000 (masked by EXEC)
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 64);  // EXEC-masked store
+  code[skip_idx] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip_idx - 1));
+  code.push_back(EncodeSop1(0x04, 126, 10));          // restore EXEC
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupLocalSelectionDivergent";
+  test.code = std::move(code);
+  test.initial.resize(128, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(lane < 16u ? (1100u + lane) : (100u + lane));
+  }
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(lane < 16u ? (1100u + lane) : 0u);
+  }
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_LT_U32, O::S_AND_SAVEEXEC_B64,
+                  O::S_CBRANCH_EXECZ, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_MOV_B64,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase Wave64WorkgroupLocalSelectionWithBarrierKeepsWave64() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Half 0 enters (lane < 16), half 1 has 0 active lanes; body runs V_READFIRSTLANE_B32
+  // (cross-half wave64 barrier). Condition MUST stay workgroup-wide to avoid deadlock.
+  AppendVMovLiteral(&code, 1, 200u);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  AppendSMovLiteral(&code, 12, 999u);
+  AppendVMovU32(&code, 2, 16);
+  code.push_back(EncodeVopc(0xc1, Vgpr(0), 2));       // vcc = (lane < 16)
+  code.push_back(EncodeSop1(0x24, 10, 106));          // s_and_saveexec_b64 s[10:11], vcc
+  const auto skip_idx = code.size();
+  code.push_back(0);
+  code.push_back(EncodeVop1(0x02, 12, Vgpr(1)));      // v_readfirstlane_b32 s12, v1 -> 200
+  code[skip_idx] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip_idx - 1));
+  code.push_back(EncodeSop1(0x04, 126, 10));          // restore EXEC
+  AppendStoreSgprAtLaneDwordOffset(&code, 12, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupLocalSelectionWithBarrierKeepsWave64";
+  test.code = std::move(code);
+  test.initial.resize(64, 0);
+  test.expected.assign(64, 200u);
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_CMP_LT_U32,
+                  O::S_AND_SAVEEXEC_B64, O::S_CBRANCH_EXECZ, O::V_READFIRSTLANE_B32, O::S_MOV_B64,
+                  O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase Wave64WorkgroupLocalLoopDivergent() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Half 0 (lane < 32) runs 8 iterations; half 1 (lane >= 32) runs 2 iterations.
+  AppendVMovU32(&code, 5, 32);
+  code.push_back(EncodeVopc(0xc1, Vgpr(0), 5));       // vcc = (lane < 32)
+  AppendVMovU32(&code, 6, 2);
+  AppendVMovU32(&code, 7, 8);
+  code.push_back(EncodeVop2(0x01, 1, Vgpr(6), 7));    // v1 = vcc ? 8 : 2
+  AppendVMovU32(&code, 2, 0);                         // v2 = accum
+  AppendVMovU32(&code, 3, 0);                         // v3 = counter
+  AppendVMovU32(&code, 4, 1);
+  code.push_back(EncodeVop2(0x25, 4, Vgpr(0), 4));    // v4 = lane + 1
+  code.push_back(EncodeSop1(0x04, 10, 126));          // save EXEC
+  const auto loop_hdr = code.size();
+  code.push_back(EncodeVopc(0xc1, Vgpr(3), 1));       // vcc = (counter < limit)
+  code.push_back(EncodeSop2(0x0f, 126, 126, 106));    // s_and_b64 exec, exec, vcc
+  const auto exit_idx = code.size();
+  code.push_back(0);
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(2), 4));    // accum += lane + 1
+  code.push_back(EncodeVop2(0x25, 3, InlineU32(1), 3)); // counter += 1
+  code.push_back(EncodeSopp(0x02, static_cast<u32>(loop_hdr - code.size() - 1)));
+  code[exit_idx] = EncodeSopp(0x08, static_cast<u32>(code.size() - exit_idx - 1));
+  code.push_back(EncodeSop1(0x04, 126, 10));          // restore EXEC
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupLocalLoopDivergent";
+  test.code = std::move(code);
+  test.initial.resize(64, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back((lane < 32u ? 8u : 2u) * (lane + 1u));
+  }
+  test.opcodes = {O::V_MOV_B32, O::V_CMP_LT_U32, O::V_CNDMASK_B32, O::V_ADD_NC_U32, O::S_MOV_B64,
+                  O::S_AND_B64, O::S_CBRANCH_EXECZ, O::S_BRANCH, O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
-  const auto check_spv = [&](const TestCase &test, const std::vector<const char *> &must_have) {
+  const auto check_spv = [&](const TestCase &test, const std::vector<const char *> &must_have,
+                             const std::vector<const char *> &must_not_have = {}) {
     const auto compiled = CompileCase(test, 32u);
     std::string text;
     Require(test.name, "wave64 workgroup disassembly",
@@ -47283,6 +47429,10 @@ void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
       Require(test.name, "wave64 workgroup SPIR-V", text.find(needle) != std::string::npos,
               std::string("missing expected SPIR-V token: ") + needle);
     }
+    for (const char *needle : must_not_have) {
+      Require(test.name, "wave64 workgroup SPIR-V", text.find(needle) == std::string::npos,
+              std::string("unexpected SPIR-V token: ") + needle);
+    }
     RunCase(&vulkan, test);
   };
   check_spv(Wave64Workgroup64x1x1CrossHalfOps(),
@@ -47290,6 +47440,47 @@ void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
   check_spv(Wave64Workgroup8x8x1AndIntraHalfOps(), {"LocalSize 8 8 1"});
   check_spv(Wave64WorkgroupLdsLockstepAndInt64Atomics(),
             {"LocalSize 64 1 1", "WorkgroupMemoryExplicitLayoutKHR", "Aliased", "wave64_shared"});
+  check_spv(Wave64WorkgroupLocalSelectionDivergent(),
+            {"LocalSize 64 1 1", "OpSelectionMerge", "OpGroupNonUniform"},
+            {"wave64_cond_any", "wave64_cond_all", "OpControlBarrier"});
+  check_spv(Wave64WorkgroupLocalSelectionWithBarrierKeepsWave64(),
+            {"LocalSize 64 1 1", "wave64_readfirstlane_u32", "wave64_cond_"});
+  check_spv(Wave64WorkgroupLocalLoopDivergent(),
+            {"LocalSize 64 1 1", "OpLoopMerge", "OpGroupNonUniform"},
+            {"wave64_cond_any", "wave64_cond_all", "OpControlBarrier"});
+}
+
+void CheckNonCoherentBufferStoreOmitsVolatile(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0)); // v2 = lane * 4
+  AppendVMovLiteral(&code, 3, 0xabcd0000u);
+  code.push_back(EncodeVop2(0x25, 3, Vgpr(0), 3));      // v3 = 0xabcd0000 + lane
+  code.push_back(EncodeMubuf0(0x1c, 0, false, true, true)); // BUFFER_STORE_DWORD glc=1
+  code.push_back(EncodeMubuf1(3, 0, 2));
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "NonCoherentBufferStoreOmitsVolatile";
+  test.code = std::move(code);
+  test.initial.resize(32, 0);
+  for (u32 lane = 0; lane < 32u; ++lane) test.expected.push_back(0xabcd0000u + lane);
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::V_ADD_NC_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 32;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 32;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+
+  const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+  std::string text;
+  Require(test.name, "disassembly", tools.Disassemble(compiled.spirv, &text),
+          "failed to disassemble NonCoherentBufferStoreOmitsVolatile");
+  Require(test.name, "no volatile on non-coherent store", text.find("Volatile") == std::string::npos,
+          "expected zero Volatile memory access masks on glc=1 store without coherent loads");
+  RunCase(&vulkan, test);
 }
 
 void CheckBranchlessRobustBufferLoads(VulkanHarness &vulkan) {
@@ -47474,6 +47665,47 @@ void CheckAlignedLoadBdaFastPath(VulkanHarness &vulkan) {
   CompareWords(unaligned_test, "unaligned LoadBda GPU execution", unaligned_test.expected,
                vulkan.ReadBuffer(unaligned_test.name, unaligned_buf, unaligned_test.expected.size()));
   vulkan.DestroyBuffer(&unaligned_buf);
+
+  // Full 64-bit GLOBAL_LOAD_DWORD (saddr=OFF) with aligned4 CompositeConstructU64 address.
+  {
+    TestCase full64;
+    full64.name = "BdaAligned64BitLoadSingleLookup";
+    full64.initial.resize(128, 0);
+    full64.initial[64] = 0x13579bdfu;
+    full64.initial[65] = 0x2468ace0u;
+    full64.initial[66] = 0xfedcba98u;
+    full64.initial[67] = 0x76543210u;
+    auto &code = full64.code;
+    code.push_back(EncodeVop2(0x1b, 2, InlineU32(3), 0)); // v2 = lane & 3
+    code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 2)); // v2 = (lane & 3) << 2
+    AppendVMovLiteral(&code, 6, static_cast<u32>(GuestBase + 256u));
+    code.push_back(EncodeVop2(0x25, 6, Vgpr(6), 2));      // v6 = base_lo + aligned4_off
+    AppendVMovLiteral(&code, 7, static_cast<u32>((GuestBase + 256u) >> 32u));
+    code.push_back(EncodeFlat0(0x0c, 2, 0));              // global_load_dword v4, v[6:7], off
+    code.push_back(EncodeFlat1(4, 0x7d, 0, 6));
+    AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+    AppendEnd(&code);
+    for (u32 lane = 0; lane < 4u; ++lane) full64.expected.push_back(full64.initial[64u + lane]);
+    full64.bda_mappings = {{GuestBase, 0}};
+    full64.opcodes = {O::V_AND_B32, O::V_LSHLREV_B32, O::V_MOV_B32, O::V_ADD_NC_U32,
+                      O::FLAT_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    full64.compute_info.threads_num[0] = 4;
+    full64.compute_info.threads_num[1] = full64.compute_info.threads_num[2] = 1;
+    full64.compute_info.wave_size = 32;
+    full64.compute_info.thread_ids_num = 1;
+    full64.has_compute_info = true;
+
+    const auto compiled = CompileCase(full64, vulkan.SubgroupSize());
+    Require(full64.name, "aligned 64-bit single BDA lookup",
+            count_bda_calls(compiled.spirv) == 1u,
+            "expected 1 get_bda_pointer call for statically 4-byte aligned 64-bit LoadBda, got " +
+                std::to_string(count_bda_calls(compiled.spirv)));
+    auto buf = vulkan.CreateStorageBuffer(full64.name, full64.initial, full64.initial.size(), true);
+    vulkan.Dispatch(full64, compiled, buf);
+    CompareWords(full64, "aligned 64-bit LoadBda GPU execution", full64.expected,
+                 vulkan.ReadBuffer(full64.name, buf, full64.expected.size()));
+    vulkan.DestroyBuffer(&buf);
+  }
 }
 
 TestCase WaveLdsWithoutBarrier(u32 wave_size, bool storage_lds = false) {
@@ -66248,6 +66480,7 @@ int main(int argc, char **argv) {
   CheckWave64UniformDeduplication(vulkan);
   CheckWave64WorkgroupMode(vulkan);
   CheckBranchlessRobustBufferLoads(vulkan);
+  CheckNonCoherentBufferStoreOmitsVolatile(vulkan);
   CheckAlignedLoadBdaFastPath(vulkan);
   CheckWaveLdsWithoutBarrierBarrierCount();
   CheckPs5GameExampleImageClearRuntimeShape();
