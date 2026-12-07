@@ -1045,12 +1045,12 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		             });
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
+	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
 	dispatch(WalkTlas, 1);
 	if (!area.walks.empty()) {
 		dispatch(Walk, area.walks.size());
 	}
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	if (!triangle_chunks.empty()) {
 		dispatch(Triangles, triangle_chunks.size());
 	}

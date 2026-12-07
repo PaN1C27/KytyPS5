@@ -106,10 +106,24 @@ void ValidateOptionalRange(GuestRange range, const char* name) {
 
 } // namespace
 
-Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
-                                   vk::AccessFlags2                     destination_access,
-                                   vk::PipelineStageFlags2              destination_stage,
-                                   std::optional<ImageSubresourceRange> range) {
+vk::PipelineStageFlags2 Image::TransitStage(vk::AccessFlags2 destination_access) noexcept {
+	const auto transfer_access =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	vk::PipelineStageFlags2 destination_stage {};
+	if (static_cast<bool>(destination_access & transfer_access)) {
+		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
+	}
+	if (!destination_access ||
+	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
+		destination_stage |=
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	return destination_stage;
+}
+
+void Image::AppendBarriers(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                           vk::PipelineStageFlags2              destination_stage,
+                           std::optional<ImageSubresourceRange> range, Barriers& out_barriers) {
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
 	if (range && info.IsVolume()) {
@@ -120,9 +134,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	const bool partial =
 	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
-	const bool has_subresource_states = !subresource_states.empty();
+	const bool   has_subresource_states = !subresource_states.empty();
+	const size_t first_barrier          = out_barriers.size();
 
-	Barriers barriers;
 	if (partial || has_subresource_states) {
 		if (!has_subresource_states) {
 			subresource_states.resize(info.resources.levels * info.resources.layers, state);
@@ -160,7 +174,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 					barrier.subresourceRange.levelCount     = 1;
 					barrier.subresourceRange.baseArrayLayer = layer;
 					barrier.subresourceRange.layerCount     = 1;
-					barriers.push_back(barrier);
+					out_barriers.push_back(barrier);
 					subresource_state = {destination_stage, destination_access, destination_layout};
 				}
 			}
@@ -176,7 +190,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		const bool     repeated_write = static_cast<bool>(state.access_mask & write_access);
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
-			return {};
+			return;
 		}
 
 		vk::ImageMemoryBarrier2 barrier {};
@@ -194,35 +208,33 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		barrier.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
 		barrier.subresourceRange.baseArrayLayer = 0;
 		barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
-		barriers.push_back(barrier);
+		out_barriers.push_back(barrier);
 	}
 
 	// Resident heaps sample their images in the read state; only leaving it invalidates them.
-	if (std::ranges::any_of(barriers, [&](const vk::ImageMemoryBarrier2& barrier) {
+	const auto added = std::span(out_barriers).subspan(first_barrier);
+	if (std::ranges::any_of(added, [&](const vk::ImageMemoryBarrier2& barrier) {
 		    return barrier.oldLayout == ReadLayout() &&
 		           barrier.srcAccessMask == vk::AccessFlagBits2::eShaderRead;
 	    })) {
 		HeapChanged();
 	}
 	state = {destination_stage, destination_access, destination_layout};
+}
+
+Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
+                                   vk::AccessFlags2                     destination_access,
+                                   vk::PipelineStageFlags2              destination_stage,
+                                   std::optional<ImageSubresourceRange> range) {
+	Barriers barriers;
+	AppendBarriers(destination_layout, destination_access, destination_stage, range, barriers);
 	return barriers;
 }
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
-	const auto transfer_access =
-	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
-	vk::PipelineStageFlags2 destination_stage {};
-	if (static_cast<bool>(destination_access & transfer_access)) {
-		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
-	}
-	if (!destination_access ||
-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
-		destination_stage |=
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
-	}
 	const auto barriers =
-	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	    GetBarriers(destination_layout, destination_access, TransitStage(destination_access), range);
 	if (barriers.empty()) {
 		return;
 	}

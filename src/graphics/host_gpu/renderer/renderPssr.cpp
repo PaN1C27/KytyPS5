@@ -95,7 +95,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 }
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().PopPendingOperations(false);
 	Common::LockGuard lock(m_context.GetMutex());
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
 	std::copy_n(request.input, 8, input_descriptor.fields);
@@ -262,6 +262,8 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
 		if (readable && Upscale(command, request, inputs)) {
+			buffer.InvalidateBoundPipeline(vk::PipelineBindPoint::eCompute);
+			buffer.InvalidateBoundPipeline(vk::PipelineBindPoint::eGraphics);
 			ResetBindings();
 			return;
 		}
@@ -307,7 +309,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	}
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
 	                             0, writes.size(), writes.data());
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
 	command.dispatch((parameters.output_size[0] + 7) / 8,

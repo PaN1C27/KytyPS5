@@ -2887,6 +2887,31 @@ public:
       Require("SchedulerTimeline", "pending operation refresh",
               empty_queries == 0 && signaled && completed == 4,
               "an empty queue queried the timeline, or a finished tick stayed pending");
+
+      // Lockless fast path: PopPendingOperations(false) must skip timeline query while head_tick
+      // is still on the current unsubmitted tick, then release once flushed and GPU-free.
+      counter_queries = 0;
+      get_counter = std::exchange(dispatcher.vkGetSemaphoreCounterValue, [](auto... args) {
+        ++counter_queries;
+        return get_counter(args...);
+      });
+      const auto fast_tick = scheduler.CurrentTick();
+      scheduler.DeferOperation([&completed] { completed = 5; });
+      scheduler.PopPendingOperations(false);
+      const auto unsubmitted_queries = counter_queries;
+      const auto unsubmitted_completed = completed;
+      scheduler.Flush();
+      const vk::SemaphoreWaitInfo fast_wait{
+          .semaphoreCount = 1, .pSemaphores = &timeline, .pValues = &fast_tick};
+      const bool fast_signaled =
+          m_runtime_context.device.waitSemaphores(&fast_wait, UINT64_MAX) ==
+          vk::Result::eSuccess;
+      scheduler.PopPendingOperations(false);
+      dispatcher.vkGetSemaphoreCounterValue = get_counter;
+      Require("SchedulerTimeline", "lockless pop fast path",
+              unsubmitted_queries == 0 && unsubmitted_completed == 4 && fast_signaled &&
+                  completed == 5,
+              "PopPendingOperations(false) queried an unsubmitted tick or failed to release a finished tick");
     }
 
     vk::SemaphoreTypeCreateInfo timeline_type{};
@@ -8548,6 +8573,21 @@ public:
                   texture_cache, large_info.data.address, large_info.data.size,
                   large_owner) == 0,
               "large image unregister left coarse memberships behind");
+
+      const auto inv_info = MakeOwnershipInfo(base + 0x900000, 0x1000);
+      const auto inv_target = TextureCacheTestAccess::InsertImage(texture_cache, inv_info);
+      auto &inv_image = texture_cache.GetImage(inv_target);
+      inv_image.MarkGpuModified();
+      texture_cache.InvalidateMemoryFromGPU(base + 0x910000, 0x1000);
+      Require(name, "fast-path GPU invalidation unrelated miss",
+              inv_image.IsGpuModified() && !inv_image.IsBufferModified(),
+              "unrelated address invalidated registered image");
+      texture_cache.InvalidateMemoryFromGPU(inv_info.data.address, inv_info.data.size);
+      Require(name, "fast-path GPU invalidation hit",
+              !inv_image.IsGpuModified() && inv_image.IsBufferModified(),
+              "matching image base address did not clear GPU-modified and mark buffer-modified");
+      TextureCacheTestAccess::DeleteImage(texture_cache, inv_target);
+      texture_cache.InvalidateMemoryFromGPU(inv_info.data.address, inv_info.data.size);
 
       auto &image = texture_cache.GetImage(first);
       constexpr uint32_t final_sampled_value = 0x88776655u;
@@ -57108,11 +57148,22 @@ void CheckDirectBufferSpecializationReuse(VulkanHarness &vulkan) {
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
     auto &pipelines = context.GetPipelineCache();
-    for (const auto *spec : {&d1, &d2, &d3, &d4, &d5, &d6}) {
+    for (const auto *spec : {&d1, &d2, &d3, &d4, &d5, &d6, &d1, &d5}) {
       run_dispatch(context, *spec);
     }
     Require(name, "warm store reuse", PipelineCacheTestAccess::Compiled(pipelines)[cs_index] == 0u,
             "warm shader store recompiled direct buffer modules");
+    // Verify precomputed ModuleCompatCache rejects an incompatible formatted swizzle after warm load.
+    DispatchSpec d_swizzle = d5;
+    d_swizzle.fmt_a = make_desc(fmt_a_addr, 16u, 4u, F::k32_32Float, DstSel(1, 5, 0, 4));
+    d_swizzle.expected_log[2] = 0x3f800000u;
+    d_swizzle.expected_log[3] = 0x40400000u;
+    d_swizzle.expected_write[2] = 0x3f800000u;
+    d_swizzle.expected_write[3] = 0x40400000u;
+    run_dispatch(context, d_swizzle);
+    Require(name, "warm store compat mismatch",
+            PipelineCacheTestAccess::Compiled(pipelines)[cs_index] == 1u,
+            "warm ModuleCompatCache failed to reject an incompatible formatted buffer swizzle");
     context.ShutdownGpu();
     LibKernel::Memory::InstallGpuResources(nullptr);
   }

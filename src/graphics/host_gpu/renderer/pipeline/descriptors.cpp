@@ -111,7 +111,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
 	buffer_offset = 0;
 
-	const auto& [address, size, id] = source;
+	const auto address = source.address;
+	const auto size    = source.size;
+	const auto id      = source.id;
 	if (address == 0 || size == 0) {
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
@@ -1046,6 +1048,37 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+static uint64_t PackResolveTextureResourceKey(
+    const ShaderRecompiler::IR::ImageResource& resource) noexcept {
+	uint64_t key = 0;
+	key |= uint64_t {resource.read ? 1u : 0u} << 0u;
+	key |= uint64_t {resource.written ? 1u : 0u} << 1u;
+	key |= uint64_t {resource.atomic ? 1u : 0u} << 2u;
+	key |= uint64_t {resource.atomic64 ? 1u : 0u} << 3u;
+	key |= uint64_t {resource.r128 ? 1u : 0u} << 4u;
+	key |= uint64_t {resource.depth_compare ? 1u : 0u} << 5u;
+	key |= uint64_t {resource.skip_degamma ? 1u : 0u} << 6u;
+	key |= uint64_t {resource.unfiltered_access_only ? 1u : 0u} << 7u;
+	key |= uint64_t {resource.cube ? 1u : 0u} << 8u;
+	key |= uint64_t {resource.unread_or_only ? 1u : 0u} << 9u;
+	key |= (static_cast<uint64_t>(resource.resource_class) & 0xfu) << 10u;
+	key |= (static_cast<uint64_t>(resource.numeric_class) & 0xfu) << 14u;
+	key |= (static_cast<uint64_t>(resource.dimension) & 0xfu) << 18u;
+	key |= (static_cast<uint64_t>(resource.mip_mode) & 0xfu) << 22u;
+	key |= (static_cast<uint64_t>(resource.conversion_format) & 0x3ffu) << 26u;
+	return key;
+}
+
+static size_t HashTextureResolveCacheKey(uint64_t                                     resource_key,
+                                         const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	uint64_t h = resource_key ^ (uint64_t {value.dword_count} << 48u);
+	for (uint32_t i = 0; i < value.dword_count; ++i) {
+		h = (h ^ value.dwords[i]) * 0x9e3779b97f4a7c15ull;
+		h ^= h >> 32u;
+	}
+	return static_cast<size_t>(h);
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -1073,11 +1106,44 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		if (m_lod_stats || source.module != runtime.module->id ||
 		    source.value != snapshot.images[i] ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-			source       = {snapshot.images[i], runtime.module->id};
-			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
-			binding.mip_views.swap(image.mip_views);
-			binding.mip_views.clear();
-			image = std::move(binding);
+			source = {snapshot.images[i], runtime.module->id};
+			bool cache_hit = false;
+			if (!m_lod_stats) {
+				const auto   res_key = PackResolveTextureResourceKey(program.info.images[i]);
+				const size_t slot =
+				    HashTextureResolveCacheKey(res_key, snapshot.images[i]) &
+				    (TextureResolveCacheSize - 1u);
+				auto& cached = m_texture_resolve_cache[slot];
+				if (cached.image_id && cached.resource_key == res_key &&
+				    cached.value == snapshot.images[i] &&
+				    resolve_cache.Reuse(cached.image_id, cached.desc.stamp)) {
+					image.image_id   = cached.image_id;
+					image.image_view = nullptr;
+					image.desc       = cached.desc;
+					image.layout     = cached.layout;
+					image.mip_views.clear();
+					cache_hit = true;
+				} else {
+					auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+					if (binding.image_id && binding.desc.stamp.epoch != 0) {
+						cached.resource_key = res_key;
+						cached.value        = snapshot.images[i];
+						cached.image_id     = binding.image_id;
+						cached.desc         = binding.desc;
+						cached.layout       = binding.layout;
+					}
+					binding.mip_views.swap(image.mip_views);
+					binding.mip_views.clear();
+					image     = std::move(binding);
+					cache_hit = true;
+				}
+			}
+			if (!cache_hit) {
+				auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+				binding.mip_views.swap(image.mip_views);
+				binding.mip_views.clear();
+				image = std::move(binding);
+			}
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
@@ -1129,6 +1195,15 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			EXIT_IF(slot >= buffer_capacity);
 			auto& source = prepared.buffer_sources[slot];
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+			uint32_t dynamic_stride = 0u;
+			if (layout.dynamic_buffer_strides) {
+				dynamic_stride = descriptor.Type() == 0u ? descriptor.Stride() : 0u;
+				if (metadata.formatted &&
+				    (descriptor.Type() != 0u ||
+				     descriptor.Format() == Prospero::BufferFormat::kInvalid)) {
+					dynamic_stride |= ShaderRecompiler::IR::DynamicBufferInvalidFormatBit;
+				}
+			}
 			const auto address = descriptor.Type() == 0u ? descriptor.Base48() : 0u;
 			auto size = descriptor.Type() == 0u ? ShaderRecompiler::IR::BufferBindingSize(metadata, descriptor) : 0u;
 			const bool untyped_formatted_only = metadata.formatted && !metadata.raw_or_typed;
@@ -1140,7 +1215,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				size = 0u;
 			}
 			if (address == 0 || size == 0) {
-				source = {};
+				source = {.dynamic_stride = dynamic_stride};
 				continue;
 			}
 			if (descriptor.NumRecords() == UINT32_MAX) {
@@ -1170,7 +1245,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				// in pieces, so they end at their last committed range.
 				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
 			}
-			source = {address, size, cache.FindBuffer(address, size)};
+			source = {address, size, cache.FindBuffer(address, size), dynamic_stride};
 		}
 	}
 }
@@ -1195,7 +1270,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	};
 	const auto total_resources =
 	    layout.dynamic_indirect_buffers ? snapshot.buffers.size() : program.info.buffers.size();
-	std::vector<uint32_t> slot_of;
+	auto& slot_of = m_rebind_slot_of;
 	if (layout.dynamic_indirect_buffers) {
 		slot_of.assign(total_resources, UINT32_MAX);
 	}
@@ -1216,22 +1291,14 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			slot_of[resource] = index;
 		}
 		uint32_t buffer_offset = 0;
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              metadata, buffer_offset);
+		const auto& source     = prepared.buffer_sources[index];
+		prepared.buffers[index] = NativeStorageBuffer(m_context, source, metadata, buffer_offset);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
-		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+		    static_cast<uint32_t>(source.size + buffer_offset);
 		if (layout.dynamic_buffer_strides) {
-			const auto descriptor =
-			    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
-			uint32_t dynamic_stride = descriptor.Type() == 0u ? descriptor.Stride() : 0u;
-			if (metadata.formatted &&
-			    (descriptor.Type() != 0u ||
-			     descriptor.Format() == Prospero::BufferFormat::kInvalid)) {
-				dynamic_stride |= ShaderRecompiler::IR::DynamicBufferInvalidFormatBit;
-			}
-			prepared.shader_data[layout.MemoryStrideDword() + index] = dynamic_stride;
+			prepared.shader_data[layout.MemoryStrideDword() + index] = source.dynamic_stride;
 		}
 	}
 	std::ranges::copy(layout.indirect_map,
@@ -1460,6 +1527,31 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
+	m_pending_image_barriers.clear();
+	const auto flush_image_barriers = [&] {
+		if (m_pending_image_barriers.empty()) {
+			return;
+		}
+		buffer.EndRendering();
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_pending_image_barriers.size());
+		dependency.pImageMemoryBarriers    = m_pending_image_barriers.data();
+		vk_buffer.pipelineBarrier2(dependency);
+		m_pending_image_barriers.clear();
+	};
+	const auto append_image_transit = [&](Image& image, vk::ImageLayout dst_layout,
+	                                      vk::AccessFlags2                     dst_access,
+	                                      std::optional<ImageSubresourceRange> range) {
+		const auto handle = image.backing.image;
+		for (const auto& existing: m_pending_image_barriers) {
+			if (existing.image == handle) {
+				flush_image_barriers();
+				break;
+			}
+		}
+		image.AppendBarriers(dst_layout, dst_access, Image::TransitStage(dst_access), range,
+		                     m_pending_image_barriers);
+	};
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
@@ -1467,6 +1559,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		if (descriptors.gds.buffer != nullptr) {
+			flush_image_barriers();
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
@@ -1497,23 +1590,25 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						EXIT("sampling a writable depth/stencil attachment aspect\n");
 					}
 				}
-				image.Transit(layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
-				                                              : vk::AccessFlags2 {}),
-				              {}, vk_buffer);
+				append_image_transit(
+				    image, layout,
+				    image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
+				        (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+				                                    : vk::AccessFlags2 {}),
+				    {});
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
-				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				append_image_transit(image, vk::ImageLayout::eGeneral,
+				                     vk::AccessFlagBits2::eShaderRead | storage_access, {});
 			} else if (storage) {
-				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer);
+				append_image_transit(
+				    image, vk::ImageLayout::eGeneral,
+				    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				append_image_transit(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+				                     range);
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -1594,6 +1689,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			has_push_data = true;
 		}
 	}
+
+	flush_image_barriers();
 
 	if (has_push_data) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,

@@ -388,10 +388,23 @@ ShaderRecompiler::IR::ResourceSpecialization CanonicalizeModuleSpecialization(
 bool IsCompatibleModuleSpecialization(
     const ShaderRecompiler::IR::ResourcePlan& resource_plan, const ShaderModule& candidate,
     const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-	if (candidate.specialization == specialization) return true;
 	const auto& layout = candidate.info.bindings;
+	if (!candidate.compat.ready && candidate.specialization == specialization) return true;
 	if (candidate.specialization.images.size() != specialization.images.size() ||
 	    candidate.specialization.samplers.size() != specialization.samplers.size()) {
+		return false;
+	}
+	const uint32_t base_count =
+	    candidate.compat.ready
+	        ? candidate.compat.base_count
+	        : (layout.dynamic_indirect_buffers
+	               ? layout.base_buffer_count
+	               : static_cast<uint32_t>(candidate.info.info.buffers.size()));
+	if (base_count != resource_plan.info.buffers.size() ||
+	    specialization.buffers.size() < base_count) {
+		return false;
+	}
+	if (!layout.dynamic_indirect_buffers && specialization.buffers.size() != base_count) {
 		return false;
 	}
 	const auto find_indirect_root = [](const auto& roots, uint32_t resource) {
@@ -404,6 +417,7 @@ bool IsCompatibleModuleSpecialization(
 			return false;
 		}
 	} else {
+		const auto& root_states = candidate.compat.indirect_image_root_state;
 		for (uint32_t i = 0, compacted = 0u; i < specialization.images.size(); ++i) {
 			const auto& cand_img = candidate.specialization.images[i];
 			const auto& spec_img = specialization.images[i];
@@ -425,10 +439,17 @@ bool IsCompatibleModuleSpecialization(
 			cand_norm.indirect_mapping_offset = spec_norm.indirect_mapping_offset = 0u;
 			cand_norm.indirect_search_iterations = spec_norm.indirect_search_iterations = 0u;
 			if (cand_norm != spec_norm) return false;
-			const auto root = find_indirect_root(layout.indirect_image_roots, comp_idx);
-			if (root == layout.indirect_image_roots.end() ||
-			    root->binary_search != (spec_img.indirect_search_iterations > 0u)) {
-				return false;
+			if (candidate.compat.ready) {
+				const uint8_t expected_state = spec_img.indirect_search_iterations > 0u ? 2u : 1u;
+				if (comp_idx >= root_states.size() || root_states[comp_idx] != expected_state) {
+					return false;
+				}
+			} else {
+				const auto root = find_indirect_root(layout.indirect_image_roots, comp_idx);
+				if (root == layout.indirect_image_roots.end() ||
+				    root->binary_search != (spec_img.indirect_search_iterations > 0u)) {
+					return false;
+				}
 			}
 		}
 	}
@@ -437,6 +458,7 @@ bool IsCompatibleModuleSpecialization(
 			return false;
 		}
 	} else {
+		const auto& root_states = candidate.compat.indirect_sampler_root_state;
 		for (uint32_t s = 0; s < specialization.samplers.size(); ++s) {
 			const auto& cand_smp = candidate.specialization.samplers[s];
 			const auto& spec_smp = specialization.samplers[s];
@@ -450,101 +472,179 @@ bool IsCompatibleModuleSpecialization(
 			    spec_smp.indirect_search_iterations > 17u) {
 				return false;
 			}
-			const auto root = find_indirect_root(layout.indirect_sampler_roots, s);
-			if (root == layout.indirect_sampler_roots.end() ||
-			    root->binary_search != (spec_smp.indirect_search_iterations > 0u)) {
-				return false;
+			if (candidate.compat.ready) {
+				const uint8_t expected_state = spec_smp.indirect_search_iterations > 0u ? 2u : 1u;
+				if (s >= root_states.size() || root_states[s] != expected_state) {
+					return false;
+				}
+			} else {
+				const auto root = find_indirect_root(layout.indirect_sampler_roots, s);
+				if (root == layout.indirect_sampler_roots.end() ||
+				    root->binary_search != (spec_smp.indirect_search_iterations > 0u)) {
+					return false;
+				}
 			}
 		}
 	}
-	const uint32_t base_count = layout.dynamic_indirect_buffers
-	                                ? layout.base_buffer_count
-	                                : static_cast<uint32_t>(candidate.info.info.buffers.size());
-	if (base_count != resource_plan.info.buffers.size() ||
-	    specialization.buffers.size() < base_count) {
-		return false;
-	}
-	if (!layout.dynamic_indirect_buffers && specialization.buffers.size() != base_count) {
-		return false;
-	}
-	for (uint32_t i = 0; i < base_count; ++i) {
-		const auto& base_info = candidate.info.info.buffers[i];
-		const auto  usage     = GetDirectBufferUsage(resource_plan, i);
-		if (!usage.has_indirect_descriptor) {
-			const auto& cand_buf = candidate.specialization.buffers[i];
-			const auto& spec_buf = specialization.buffers[i];
-			if (cand_buf == spec_buf) continue;
-			if (cand_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
-			    spec_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
-				return false;
+	if (candidate.compat.ready) {
+		using Mode = ModuleCompatCache::DirectBufferMode;
+		for (const auto& check : candidate.compat.direct_buffer_checks) {
+			const auto& spec_buf = specialization.buffers[check.index];
+			switch (check.mode) {
+				case Mode::ExactMatch:
+					if (spec_buf != candidate.specialization.buffers[check.index]) return false;
+					break;
+				case Mode::RequireScalarEmpty:
+					if (spec_buf.indirect_root !=
+					        ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+					    !spec_buf.scalar_empty) {
+						return false;
+					}
+					break;
+				case Mode::RequireInvalidFormat:
+					if (spec_buf.indirect_root !=
+					        ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+					    spec_buf.descriptor_format != Prospero::BufferFormat::kInvalid) {
+						return false;
+					}
+					break;
+				case Mode::DynamicPlain:
+					if (spec_buf.indirect_root !=
+					        ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+					    (spec_buf.packed_stride & ~0x3fffu) != check.expected_packed_high) {
+						return false;
+					}
+					break;
+				case Mode::DynamicUntypedFormatted:
+					if (spec_buf.indirect_root !=
+					    ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+						return false;
+					}
+					if (spec_buf.descriptor_format != Prospero::BufferFormat::kInvalid &&
+					    ((spec_buf.packed_stride & ~0x3fffu) != check.expected_packed_high ||
+					     spec_buf.descriptor_format != check.expected_format ||
+					     spec_buf.descriptor_swizzle != check.expected_swizzle)) {
+						return false;
+					}
+					break;
+				case Mode::DynamicStrict:
+					if (spec_buf.indirect_root !=
+					        ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+					    (spec_buf.packed_stride & ~0x3fffu) != check.expected_packed_high ||
+					    spec_buf.zero_stride_oob != check.expected_zero_oob ||
+					    (spec_buf.descriptor_format == Prospero::BufferFormat::kInvalid) !=
+					        check.expected_format_null ||
+					    (check.check_untyped_fmt &&
+					     (spec_buf.descriptor_format != check.expected_format ||
+					      spec_buf.descriptor_swizzle != check.expected_swizzle))) {
+						return false;
+					}
+					break;
 			}
-			if (!usage.has_vector_use) {
-				if (usage.has_scalar_use && !base_info.live && cand_buf.scalar_empty &&
-				    !spec_buf.scalar_empty) {
+		}
+		for (const auto& check : candidate.compat.indirect_base_checks) {
+			const auto& spec_buf    = specialization.buffers[check.index];
+			const bool  spec_active = spec_buf.indirect_root == check.index;
+			if (!layout.dynamic_indirect_buffers) {
+				if (check.cand_active || spec_active ||
+				    candidate.specialization.buffers[check.index] != spec_buf) {
 					return false;
 				}
 				continue;
 			}
-			if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
-			    !usage.has_raw_or_typed_use &&
-			    cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid) {
-				if (spec_buf.descriptor_format != Prospero::BufferFormat::kInvalid) return false;
+			if (check.cand_active != spec_active) return false;
+			if (!spec_active) {
+				if (candidate.specialization.buffers[check.index] != spec_buf) return false;
 				continue;
 			}
-			if (!base_info.live) {
-				if (cand_buf.zero_stride_oob || (usage.has_scalar_use && cand_buf.scalar_empty)) {
+			if (check.live) {
+				if (!check.has_root ||
+				    check.binary_search != (spec_buf.indirect_search_iterations > 0u) ||
+				    spec_buf.indirect_search_iterations > 17u) {
+					return false;
+				}
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < base_count; ++i) {
+			const auto& base_info = candidate.info.info.buffers[i];
+			const auto  usage     = GetDirectBufferUsage(resource_plan, i);
+			if (!usage.has_indirect_descriptor) {
+				const auto& cand_buf = candidate.specialization.buffers[i];
+				const auto& spec_buf = specialization.buffers[i];
+				if (cand_buf == spec_buf) continue;
+				if (cand_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+				    spec_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+					return false;
+				}
+				if (!usage.has_vector_use) {
+					if (usage.has_scalar_use && !base_info.live && cand_buf.scalar_empty &&
+					    !spec_buf.scalar_empty) {
+						return false;
+					}
+					continue;
+				}
+				if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
+				    !usage.has_raw_or_typed_use &&
+				    cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid) {
+					if (spec_buf.descriptor_format != Prospero::BufferFormat::kInvalid) return false;
+					continue;
+				}
+				if (!base_info.live) {
+					if (cand_buf.zero_stride_oob || (usage.has_scalar_use && cand_buf.scalar_empty)) {
+						return false;
+					}
+					continue;
+				}
+				if (!layout.dynamic_buffer_strides) return false;
+				if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
+				    !usage.has_raw_or_typed_use &&
+				    spec_buf.descriptor_format == Prospero::BufferFormat::kInvalid) {
+					continue;
+				}
+				if ((cand_buf.packed_stride & ~0x3fffu) != (spec_buf.packed_stride & ~0x3fffu)) {
+					return false;
+				}
+				if ((usage.has_scalar_use ||
+				     (usage.has_untyped_formatted_use && usage.has_raw_or_typed_use)) &&
+				    (cand_buf.zero_stride_oob != spec_buf.zero_stride_oob ||
+				     (cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid) !=
+				         (spec_buf.descriptor_format == Prospero::BufferFormat::kInvalid))) {
+					return false;
+				}
+				if (usage.has_untyped_formatted_use) {
+					if (spec_buf.descriptor_format != cand_buf.descriptor_format ||
+					    spec_buf.descriptor_swizzle != cand_buf.descriptor_swizzle) {
+						return false;
+					}
+				}
+				continue;
+			}
+			const bool cand_active = candidate.specialization.buffers[i].indirect_root == i;
+			const bool spec_active = specialization.buffers[i].indirect_root == i;
+			if (!layout.dynamic_indirect_buffers) {
+				if (cand_active || spec_active ||
+				    candidate.specialization.buffers[i] != specialization.buffers[i]) {
 					return false;
 				}
 				continue;
 			}
-			if (!layout.dynamic_buffer_strides) return false;
-			if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
-			    !usage.has_raw_or_typed_use &&
-			    spec_buf.descriptor_format == Prospero::BufferFormat::kInvalid) {
+			if (cand_active != spec_active) return false;
+			if (!spec_active) {
+				if (candidate.specialization.buffers[i] != specialization.buffers[i]) return false;
 				continue;
 			}
-			if ((cand_buf.packed_stride & ~0x3fffu) != (spec_buf.packed_stride & ~0x3fffu)) {
-				return false;
-			}
-			if ((usage.has_scalar_use ||
-			     (usage.has_untyped_formatted_use && usage.has_raw_or_typed_use)) &&
-			    (cand_buf.zero_stride_oob != spec_buf.zero_stride_oob ||
-			     (cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid) !=
-			         (spec_buf.descriptor_format == Prospero::BufferFormat::kInvalid))) {
-				return false;
-			}
-			if (usage.has_untyped_formatted_use) {
-				if (spec_buf.descriptor_format != cand_buf.descriptor_format ||
-				    spec_buf.descriptor_swizzle != cand_buf.descriptor_swizzle) {
+			if (base_info.live) {
+				const auto root = std::ranges::find_if(
+				    layout.indirect_buffer_roots,
+				    [i](const ShaderRecompiler::IR::IndirectBufferRoot& entry) {
+					    return entry.resource == i;
+				    });
+				if (root == layout.indirect_buffer_roots.end()) return false;
+				if (root->binary_search != (specialization.buffers[i].indirect_search_iterations > 0u) ||
+				    specialization.buffers[i].indirect_search_iterations > 17u) {
 					return false;
 				}
-			}
-			continue;
-		}
-		const bool cand_active = candidate.specialization.buffers[i].indirect_root == i;
-		const bool spec_active = specialization.buffers[i].indirect_root == i;
-		if (!layout.dynamic_indirect_buffers) {
-			if (cand_active || spec_active ||
-			    candidate.specialization.buffers[i] != specialization.buffers[i]) {
-				return false;
-			}
-			continue;
-		}
-		if (cand_active != spec_active) return false;
-		if (!spec_active) {
-			if (candidate.specialization.buffers[i] != specialization.buffers[i]) return false;
-			continue;
-		}
-		if (base_info.live) {
-			const auto root = std::ranges::find_if(
-			    layout.indirect_buffer_roots,
-			    [i](const ShaderRecompiler::IR::IndirectBufferRoot& entry) {
-				    return entry.resource == i;
-			    });
-			if (root == layout.indirect_buffer_roots.end()) return false;
-			if (root->binary_search != (specialization.buffers[i].indirect_search_iterations > 0u) ||
-			    specialization.buffers[i].indirect_search_iterations > 17u) {
-				return false;
 			}
 		}
 	}
@@ -592,22 +692,150 @@ bool IsCompatibleModuleSpecialization(
 
 } // namespace
 
+void PrepareModuleCompatCache(const ShaderRecompiler::IR::ResourcePlan& resource_plan,
+                              ShaderModule&                             module) {
+	auto& compat = module.compat;
+	compat       = {};
+	const auto& layout     = module.info.bindings;
+	const uint32_t base_count = layout.dynamic_indirect_buffers
+	                                ? layout.base_buffer_count
+	                                : static_cast<uint32_t>(module.info.info.buffers.size());
+	if (base_count != resource_plan.info.buffers.size() ||
+	    module.specialization.buffers.size() < base_count ||
+	    module.info.info.buffers.size() < base_count) {
+		return;
+	}
+	compat.base_count = base_count;
+	if (!layout.indirect_image_roots.empty()) {
+		uint32_t compacted_count = 0u;
+		for (const auto& img : module.specialization.images) {
+			if (!img.fmask) ++compacted_count;
+		}
+		compat.indirect_image_root_state.assign(compacted_count, 0u);
+		for (const auto& root : layout.indirect_image_roots) {
+			if (root.resource < compat.indirect_image_root_state.size()) {
+				compat.indirect_image_root_state[root.resource] = root.binary_search ? 2u : 1u;
+			}
+		}
+	}
+	if (!layout.indirect_sampler_roots.empty()) {
+		compat.indirect_sampler_root_state.assign(module.specialization.samplers.size(), 0u);
+		for (const auto& root : layout.indirect_sampler_roots) {
+			if (root.resource < compat.indirect_sampler_root_state.size()) {
+				compat.indirect_sampler_root_state[root.resource] = root.binary_search ? 2u : 1u;
+			}
+		}
+	}
+	using Mode = ModuleCompatCache::DirectBufferMode;
+	for (uint32_t i = 0; i < base_count; ++i) {
+		const auto& base_info = module.info.info.buffers[i];
+		const auto  usage     = GetDirectBufferUsage(resource_plan, i);
+		const auto& cand_buf  = module.specialization.buffers[i];
+		if (usage.has_indirect_descriptor) {
+			const auto root = std::ranges::find_if(
+			    layout.indirect_buffer_roots,
+			    [i](const ShaderRecompiler::IR::IndirectBufferRoot& entry) {
+				    return entry.resource == i;
+			    });
+			const bool found = root != layout.indirect_buffer_roots.end();
+			compat.indirect_base_checks.push_back({
+			    .index         = i,
+			    .cand_active   = cand_buf.indirect_root == i,
+			    .live          = base_info.live,
+			    .has_root      = found,
+			    .binary_search = found && root->binary_search,
+			});
+			continue;
+		}
+		if (cand_buf.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+			compat.direct_buffer_checks.push_back({.index = i, .mode = Mode::ExactMatch});
+			continue;
+		}
+		if (!usage.has_vector_use) {
+			if (usage.has_scalar_use && !base_info.live && cand_buf.scalar_empty) {
+				compat.direct_buffer_checks.push_back(
+				    {.index = i, .mode = Mode::RequireScalarEmpty});
+			}
+			continue;
+		}
+		if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
+		    !usage.has_raw_or_typed_use &&
+		    cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid) {
+			compat.direct_buffer_checks.push_back(
+			    {.index = i, .mode = Mode::RequireInvalidFormat});
+			continue;
+		}
+		if (!base_info.live) {
+			if (cand_buf.zero_stride_oob || (usage.has_scalar_use && cand_buf.scalar_empty)) {
+				compat.direct_buffer_checks.push_back({.index = i, .mode = Mode::ExactMatch});
+			}
+			continue;
+		}
+		if (!layout.dynamic_buffer_strides) {
+			compat.direct_buffer_checks.push_back({.index = i, .mode = Mode::ExactMatch});
+			continue;
+		}
+		if (usage.has_untyped_formatted_use && !usage.has_scalar_use &&
+		    !usage.has_raw_or_typed_use) {
+			compat.direct_buffer_checks.push_back({
+			    .index                = i,
+			    .mode                 = Mode::DynamicUntypedFormatted,
+			    .expected_packed_high = cand_buf.packed_stride & ~0x3fffu,
+			    .expected_format      = cand_buf.descriptor_format,
+			    .expected_swizzle     = cand_buf.descriptor_swizzle,
+			});
+			continue;
+		}
+		if (usage.has_scalar_use ||
+		    (usage.has_untyped_formatted_use && usage.has_raw_or_typed_use)) {
+			compat.direct_buffer_checks.push_back({
+			    .index                = i,
+			    .mode                 = Mode::DynamicStrict,
+			    .check_untyped_fmt    = usage.has_untyped_formatted_use != 0,
+			    .expected_packed_high = cand_buf.packed_stride & ~0x3fffu,
+			    .expected_format      = cand_buf.descriptor_format,
+			    .expected_swizzle     = cand_buf.descriptor_swizzle,
+			    .expected_zero_oob    = cand_buf.zero_stride_oob,
+			    .expected_format_null =
+			        cand_buf.descriptor_format == Prospero::BufferFormat::kInvalid,
+			});
+			continue;
+		}
+		compat.direct_buffer_checks.push_back({
+		    .index                = i,
+		    .mode                 = Mode::DynamicPlain,
+		    .expected_packed_high = cand_buf.packed_stride & ~0x3fffu,
+		});
+	}
+	compat.ready = true;
+}
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
-	for (auto& candidate: std::views::reverse(modules)) {
+	const auto matches = [&](ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
 		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
 		    !IsCompatibleModuleSpecialization(resource_plan, candidate, specialization)) {
-			continue;
+			return false;
 		}
 		if constexpr (HasCalls) {
-			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+			if (!std::ranges::equal(candidate.function_code, FunctionCode())) return false;
 		}
-		return &candidate;
+		return true;
+	};
+	if (last_module_index < modules.size() && matches(modules[last_module_index])) {
+		return &modules[last_module_index];
+	}
+	for (size_t idx = modules.size(); idx-- > 0;) {
+		if (idx == last_module_index) continue;
+		if (matches(modules[idx])) {
+			last_module_index = idx;
+			return &modules[idx];
+		}
 	}
 	return nullptr;
 }
@@ -647,6 +875,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .specialization = compile_spec,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
+	PrepareModuleCompatCache(program.resource_plan, module);
+	program.last_module_index = program.modules.size() - 1u;
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
 	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
@@ -806,11 +1036,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			m_retired_modules.push_back(old_module.module);
 		}
 		program.modules.clear();
+		program.last_module_index = 0;
 		program.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		for (auto& mod : entry->second.modules) {
+			PrepareModuleCompatCache(entry->second.resource_plan, mod);
+		}
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}

@@ -16,6 +16,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <bit>
 #include <cinttypes>
 #include <cstring>
 #include <memory>
@@ -120,7 +121,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
-		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.lru_id   = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.lru_tick = m_gc_tick;
 		std::vector<vk::DeviceAddress> addresses;
 		addresses.reserve(size_pages);
 		for (uint64_t i = 0; i < size_pages; ++i) {
@@ -141,7 +143,11 @@ void BufferCache::ChangeRegister(BufferId id) {
 	}
 }
 
-void BufferCache::TouchBuffer(const Buffer& buffer) {
+void BufferCache::TouchBuffer(Buffer& buffer) {
+	if (buffer.lru_tick >= m_gc_tick) {
+		return;
+	}
+	buffer.lru_tick = m_gc_tick;
 	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
 }
 
@@ -825,9 +831,16 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer) {
-	std::vector<vk::BufferCopy> copies;
-	uint64_t                    total_size = 0;
+                                    bool is_texel_buffer, bool known_cpu_clean) {
+	if (!is_written && known_cpu_clean) {
+		if (is_texel_buffer) {
+			return SynchronizeBufferFromImage(buffer, vaddr, size);
+		}
+		return false;
+	}
+	auto&    copies     = m_upload_copies_scratch;
+	uint64_t total_size = 0;
+	copies.clear();
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
@@ -873,7 +886,8 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto native = command.Handle();
-	std::vector<vk::BufferMemoryBarrier> before_barriers;
+	auto& before_barriers = m_upload_barriers_scratch;
+	before_barriers.clear();
 	before_barriers.reserve(uploads.size());
 	{
 		size_t first = 0;
@@ -953,30 +967,34 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
-	if (!is_written && size <= CACHING_PAGESIZE &&
-	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
-	    !m_memory_tracker.IsRegionGpuWriteBack(vaddr, size) &&
-	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
-		// Within one draw window the guest has no signal to rewrite the range. A copy made in this
-		// tick at most an eighth of a lap ago is nearly a lap ahead of the ring's writes, like a
-		// fresh copy, even if the draw's preparation submits the tick.
-		auto& copy = m_stream_copies[(vaddr * 0x9e3779b97f4a7c15ull) >> (64u - STREAM_COPY_BITS)];
-		const auto tick = m_scheduler.CurrentTick();
-		if (copy.vaddr == vaddr && copy.size == size && copy.window == m_draw_window &&
-		    copy.tick == tick &&
-		    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
-			return {&m_stream_buffer, copy.offset};
-		}
-		const auto alignment = std::max<uint64_t>(
-		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
-		auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
-		if (mapped != nullptr) {
-			if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
-				EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+	bool known_cpu_clean = false;
+	if (!is_written) {
+		const auto dirty = m_memory_tracker.QueryRegionDirtyState(vaddr, size);
+		known_cpu_clean  = !dirty.cpu_modified;
+		if (size <= CACHING_PAGESIZE && !dirty.gpu_modified && !dirty.gpu_writeback &&
+		    dirty.cpu_modified) {
+			// Within one draw window the guest has no signal to rewrite the range. A copy made in this
+			// tick at most an eighth of a lap ago is nearly a lap ahead of the ring's writes, like a
+			// fresh copy, even if the draw's preparation submits the tick.
+			auto& copy =
+			    m_stream_copies[(vaddr * 0x9e3779b97f4a7c15ull) >> (64u - STREAM_COPY_BITS)];
+			const auto tick = m_scheduler.CurrentTick();
+			if (copy.vaddr == vaddr && copy.size == size && copy.window == m_draw_window &&
+			    copy.tick == tick &&
+			    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
+				return {&m_stream_buffer, copy.offset};
 			}
-			m_stream_buffer.Commit();
-			copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
-			return {&m_stream_buffer, offset};
+			const auto alignment = std::max<uint64_t>(
+			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+			if (mapped != nullptr) {
+				if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
+					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+				}
+				m_stream_buffer.Commit();
+				copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
+				return {&m_stream_buffer, offset};
+			}
 		}
 	}
 
@@ -995,7 +1013,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		ForgetColorMetadataChecks(vaddr, size);
 		m_scheduler.Context().NotifyRayTracingMemoryWrite(vaddr, size);
 	}
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, known_cpu_clean);
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
@@ -1143,6 +1161,7 @@ void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {
 			m_checked_color_metadata[slot].Add(vaddr, size);
+			m_checked_color_metadata_mask |= static_cast<uint8_t>(1u << slot);
 		}
 	}
 }
@@ -1157,8 +1176,18 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 }
 
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
-	for (auto& checked: m_checked_color_metadata) {
+	uint8_t mask = m_checked_color_metadata_mask;
+	if (mask == 0) {
+		return;
+	}
+	while (mask != 0) {
+		const uint32_t slot = static_cast<uint32_t>(std::countr_zero(mask));
+		mask &= static_cast<uint8_t>(mask - 1u);
+		auto& checked = m_checked_color_metadata[slot];
 		checked.Subtract(vaddr, size);
+		if (checked.Empty()) {
+			m_checked_color_metadata_mask &= static_cast<uint8_t>(~(1u << slot));
+		}
 	}
 }
 
@@ -1199,6 +1228,12 @@ bool BufferCache::TryReadCleanSubpage(uint64_t vaddr, void* data, uint64_t size)
 	return LibKernel::Memory::TryReadBacking(vaddr, data, size);
 }
 
+void BufferCache::RefreshPendingSubpageBounds() noexcept {
+	m_has_pending_subpage_writes = !m_pending_subpage_writes.Empty();
+	m_pending_subpage_min        = m_pending_subpage_writes.MinAddress();
+	m_pending_subpage_max        = m_pending_subpage_writes.MaxEnd();
+}
+
 bool BufferCache::WriteCleanSubpageOnGpuThread(uint64_t vaddr, const void* data, uint64_t size) {
 	if (HasGpuDirtyBytes(vaddr, size)) {
 		return false;
@@ -1207,7 +1242,7 @@ bool BufferCache::WriteCleanSubpageOnGpuThread(uint64_t vaddr, const void* data,
 		return false;
 	}
 	m_pending_subpage_writes.Add(vaddr, size);
-	m_has_pending_subpage_writes = true;
+	RefreshPendingSubpageBounds();
 	return true;
 }
 
@@ -1216,16 +1251,18 @@ void BufferCache::DiscardPendingSubpageWrites(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_pending_subpage_writes.Subtract(vaddr, size);
-	m_has_pending_subpage_writes = !m_pending_subpage_writes.Empty();
+	RefreshPendingSubpageBounds();
 }
 
 void BufferCache::UploadSubpageWrites(const RangeSet& pending) {
 	if (pending.Empty()) {
 		return;
 	}
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
-	uint64_t                    total_size = 0;
+	auto&    copies     = m_upload_copies_scratch;
+	auto&    uploads    = m_uploads_scratch;
+	uint64_t total_size = 0;
+	copies.clear();
+	uploads.clear();
 	pending.ForEach([&](uint64_t start, uint64_t finish) {
 		ForgetColorMetadataChecks(start, finish - start);
 		auto it = m_buffers.upper_bound(start);
@@ -1255,12 +1292,15 @@ void BufferCache::FlushPendingSubpageWrites() {
 		return;
 	}
 	m_has_pending_subpage_writes = false;
+	m_pending_subpage_min        = UINT64_MAX;
+	m_pending_subpage_max        = 0;
 	const auto pending           = std::exchange(m_pending_subpage_writes, {});
 	UploadSubpageWrites(pending);
 }
 
 void BufferCache::FlushPendingSubpageWrites(uint64_t vaddr, uint64_t size) {
-	if (!m_has_pending_subpage_writes || size == 0) {
+	if (!m_has_pending_subpage_writes || size == 0 || vaddr >= m_pending_subpage_max ||
+	    vaddr + size <= m_pending_subpage_min) {
 		return;
 	}
 	if (!m_pending_subpage_writes.Intersects(vaddr, size)) {
@@ -1271,7 +1311,7 @@ void BufferCache::FlushPendingSubpageWrites(uint64_t vaddr, uint64_t size) {
 		matched.Add(begin, end - begin);
 	});
 	m_pending_subpage_writes.Subtract(vaddr, size);
-	m_has_pending_subpage_writes = !m_pending_subpage_writes.Empty();
+	RefreshPendingSubpageBounds();
 	UploadSubpageWrites(matched);
 }
 
@@ -1360,14 +1400,18 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	RangeSet pending;
 	if (m_has_pending_subpage_writes) {
 		m_has_pending_subpage_writes = false;
+		m_pending_subpage_min        = UINT64_MAX;
+		m_pending_subpage_max        = 0;
 		pending                      = std::exchange(m_pending_subpage_writes, {});
 	}
 	if (queued.Empty() && pending.Empty()) {
 		return;
 	}
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
-	uint64_t                    total_size = 0;
+	auto&    copies     = m_upload_copies_scratch;
+	auto&    uploads    = m_uploads_scratch;
+	uint64_t total_size = 0;
+	copies.clear();
+	uploads.clear();
 	if (!queued.Empty()) {
 		queued.ForEach([&](uint64_t begin, uint64_t end) {
 			mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {

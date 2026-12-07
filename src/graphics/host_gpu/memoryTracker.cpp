@@ -68,6 +68,39 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 
 // Queries take no lock: dirty words are read atomically, and a query runs on the GPU thread, which
 // alone writes GPU-dirty bits while other threads only set CPU-dirty ones, so it sees one instant.
+MemoryTracker::RegionDirtyState MemoryTracker::QueryRegionDirtyState(uint64_t vaddr,
+                                                                     uint64_t size) {
+	ValidateRange(vaddr, size);
+	RegionDirtyState state {};
+	uint64_t         remaining = size;
+	uint64_t         index     = vaddr / TRACKER_REGION_SIZE;
+	uint64_t         offset    = vaddr % TRACKER_REGION_SIZE;
+	while (remaining != 0) {
+		const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+		auto*      manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			state.cpu_modified = true;
+		} else {
+			if (!state.cpu_modified && manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+				state.cpu_modified = true;
+			}
+			if (!state.gpu_modified && manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+				state.gpu_modified = true;
+			}
+			if (!state.gpu_writeback && manager->IsGpuWriteBack(offset, bytes)) {
+				state.gpu_writeback = true;
+			}
+		}
+		if (state.cpu_modified && state.gpu_modified && state.gpu_writeback) {
+			break;
+		}
+		remaining -= bytes;
+		offset = 0;
+		index++;
+	}
+	return state;
+}
+
 bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		return manager->IsModified<DirtySource::Cpu>(offset, bytes);

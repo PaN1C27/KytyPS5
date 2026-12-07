@@ -277,9 +277,13 @@ void MarkGpuModified(MemoryTracker &tracker, uint64_t address, uint64_t size) {
 
 void TestRangeSet() {
   RangeSet ranges;
+  Check(ranges.MinAddress() == UINT64_MAX && ranges.MaxEnd() == 0,
+        "empty range set did not report empty sentinel bounds");
   ranges.Add(0x1000, 0x80);
   ranges.Add(0x1080, 0x80);
   ranges.Add(0x1200, 0x40);
+  Check(ranges.MinAddress() == 0x1000 && ranges.MaxEnd() == 0x1240,
+        "range set did not report exact min/max bounds");
   Check(ranges.Contains(0x1010, 0xe0) && !ranges.Contains(0x1010, 0x200),
         "range set containment did not require full coverage");
   Check(ranges.Intersects(0x0fff, 2) && ranges.Intersects(0x11ff, 2) &&
@@ -1316,6 +1320,64 @@ void TestAsyncDownloadWriteBackTracking() {
   Release(memory);
 }
 
+void TestQueryRegionDirtyState() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  const uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  uint8_t *memory = Allocate(4);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const uint64_t size = 4 * page_size;
+
+  // Unallocated region is conservatively reported as CPU-modified, not GPU-dirty or write-back.
+  {
+    const auto s = tracker.QueryRegionDirtyState(address, size);
+    Check(s.cpu_modified && !s.gpu_modified && !s.gpu_writeback,
+          "QueryRegionDirtyState on unallocated region must report cpu_modified only");
+  }
+
+  // Upload all 4 pages so the entire range becomes clean.
+  tracker.ForEachUploadRange(
+      address, size, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+  {
+    const auto s = tracker.QueryRegionDirtyState(address, size);
+    Check(!s.cpu_modified && !s.gpu_modified && !s.gpu_writeback,
+          "QueryRegionDirtyState on clean region must report all false");
+  }
+
+  // Mark page 1 GPU-dirty; whole span reports gpu_modified only, page 0 stays clean.
+  MarkGpuModified(tracker, address + page_size, page_size);
+  {
+    const auto s_all = tracker.QueryRegionDirtyState(address, size);
+    const auto s_p0 = tracker.QueryRegionDirtyState(address, page_size);
+    Check(!s_all.cpu_modified && s_all.gpu_modified && !s_all.gpu_writeback &&
+              !s_p0.cpu_modified && !s_p0.gpu_modified && !s_p0.gpu_writeback,
+          "QueryRegionDirtyState did not isolate GPU-dirty page");
+  }
+
+  // Move page 1 into async write-back; whole span reports gpu_writeback only.
+  tracker.BeginAsyncDownload(address + page_size, page_size);
+  {
+    const auto s_all = tracker.QueryRegionDirtyState(address, size);
+    Check(!s_all.cpu_modified && !s_all.gpu_modified && s_all.gpu_writeback,
+          "QueryRegionDirtyState did not report gpu_writeback after BeginAsyncDownload");
+  }
+
+  // Mark page 2 GPU-dirty and page 3 CPU-dirty; whole span reports all three flags true.
+  MarkGpuModified(tracker, address + 2 * page_size, page_size);
+  tracker.MarkRegionAsCpuModified(address + 3 * page_size, page_size);
+  {
+    const auto s_all = tracker.QueryRegionDirtyState(address, size);
+    Check(s_all.cpu_modified && s_all.gpu_modified && s_all.gpu_writeback,
+          "QueryRegionDirtyState did not combine cpu_modified, gpu_modified, and gpu_writeback");
+  }
+
+  // Clean up all watchers before releasing pages.
+  tracker.FinishAsyncDownload(address + page_size, page_size);
+  tracker.UnmarkRegionAsGpuModified(address, size);
+  tracker.MarkRegionAsCpuModified(address, size);
+  Release(memory);
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1355,6 +1417,7 @@ int main(int argc, char **argv) {
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
   TestAsyncDownloadWriteBackTracking();
+  TestQueryRegionDirtyState();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

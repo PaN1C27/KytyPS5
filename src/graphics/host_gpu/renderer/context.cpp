@@ -29,6 +29,8 @@ void CommandBuffer::Begin() {
 	auto result = buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	m_bound_graphics_pipeline = nullptr;
+	m_bound_compute_pipeline  = nullptr;
 	m_context.GetRenderExecutor().ResetComputeSyncState();
 }
 

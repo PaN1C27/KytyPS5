@@ -81,7 +81,10 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	// compat is derived in memory on load via PrepareModuleCompatCache.
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, compat] =
+	    stage;
+	(void)compat;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -253,6 +256,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 						m_retired_modules.push_back(old_module.module);
 					}
 					program->second.modules.clear();
+					program->second.last_module_index = 0;
 					program->second.resource_plan = std::move(loaded_plan);
 				} else if (loaded_plan.keep_payload_scalar_reads_on_gpu !=
 				           program->second.resource_plan.keep_payload_scalar_reads_on_gpu) {
@@ -260,6 +264,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				}
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			PrepareModuleCompatCache(program->second.resource_plan, module);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}

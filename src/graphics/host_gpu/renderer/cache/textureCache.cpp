@@ -316,6 +316,9 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+	image.lru_tick   = m_gc_tick;
+	(*m_image_base_refcount)[ImageBaseHashSlot(data.address)].fetch_add(1u,
+	                                                                    std::memory_order_release);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
 }
@@ -339,6 +342,8 @@ void TextureCache::UnregisterImage(ImageId id) {
 	});
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
+	(*m_image_base_refcount)[ImageBaseHashSlot(image.info.data.address)].fetch_sub(
+	    1u, std::memory_order_release);
 	image.registered = false;
 	m_resolve_cache.Invalidate();
 }
@@ -378,9 +383,11 @@ void TextureCache::FreeImage(ImageId id) {
 }
 
 void TextureCache::TouchImage(Image& image) {
-	if (image.registered) {
-		m_lru_cache.Touch(image.lru_id, m_gc_tick);
+	if (!image.registered || image.lru_tick >= m_gc_tick) {
+		return;
 	}
+	image.lru_tick = m_gc_tick;
+	m_lru_cache.Touch(image.lru_id, m_gc_tick);
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
@@ -2338,11 +2345,13 @@ bool TextureCache::ReadMemory(uint64_t address, uint64_t size, bool is_write) {
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+	if (size == 0 ||
+	    (*m_image_base_refcount)[ImageBaseHashSlot(address)].load(std::memory_order_acquire) ==
+	        0u) {
+		return;
+	}
 	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-		if (image.info.data.address != address) {
-			return;
-		}
+	ForEachImageWithAddress(address, [&](ImageId id, Image& image) {
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 		UntrackImageRead(id);

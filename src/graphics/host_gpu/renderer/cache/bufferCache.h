@@ -176,7 +176,7 @@ private:
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
-	void TouchBuffer(const Buffer& buffer);
+	void TouchBuffer(Buffer& buffer);
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
@@ -186,7 +186,8 @@ private:
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer);
+	                                     bool is_written, bool is_texel_buffer,
+	                                     bool known_cpu_clean = false);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
 	void UploadSubpageWrites(const RangeSet& pending);
@@ -195,6 +196,7 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               RefreshPendingSubpageBounds() noexcept;
 	void               RecordHotReadbackRange(uint64_t vaddr, uint64_t size);
 	void               TouchHotReadbackRange(uint64_t vaddr, uint64_t size);
 
@@ -220,8 +222,14 @@ private:
 	// GPU-thread-only clean sub-page guest writes pending batched upload to registered buffers.
 	RangeSet                                          m_pending_subpage_writes;
 	bool                                              m_has_pending_subpage_writes = false;
+	uint64_t                                          m_pending_subpage_min        = UINT64_MAX;
+	uint64_t                                          m_pending_subpage_max        = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+	uint8_t                                           m_checked_color_metadata_mask = 0;
+	std::vector<vk::BufferCopy>                       m_upload_copies_scratch;
+	std::vector<BufferUpload>                         m_uploads_scratch;
+	std::vector<vk::BufferMemoryBarrier>              m_upload_barriers_scratch;
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;

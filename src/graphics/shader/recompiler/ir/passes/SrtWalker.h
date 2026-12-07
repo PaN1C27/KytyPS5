@@ -20,8 +20,20 @@ static_assert(offsetof(SrtCleanBackingSlot, clean_lo) == 0);
 static_assert(offsetof(SrtCleanBackingSlot, clean_len) == 8);
 static_assert(offsetof(SrtCleanBackingSlot, backing_delta) == 16);
 
-inline constexpr uint32_t SrtCleanBackingShift = 14u;  // 16 KiB guest page
-inline constexpr uint32_t SrtCleanBackingSlots = 256u; // 8 KiB L1d direct-mapped table
+inline constexpr uint32_t SrtCleanBackingShift = 12u;   // 4 KiB tracker page granularity
+inline constexpr uint32_t SrtCleanBackingSets  = 1024u; // 1024 sets x 2 ways = 64 KiB L2-resident
+inline constexpr uint32_t SrtCleanBackingWays  = 2u;
+inline constexpr uint32_t SrtCleanBackingSlots = SrtCleanBackingSets * SrtCleanBackingWays;
+
+struct alignas(64) SrtCleanBackingSet {
+	SrtCleanBackingSlot ways[SrtCleanBackingWays];
+};
+static_assert(sizeof(SrtCleanBackingSet) == 64);
+static_assert(offsetof(SrtCleanBackingSet, ways) == 0);
+
+[[nodiscard]] constexpr uint32_t SrtCleanBackingSetIndex(uint64_t page) noexcept {
+	return static_cast<uint32_t>((page ^ (page >> 10u)) & (SrtCleanBackingSets - 1u));
+}
 
 struct ResourceSnapshot;
 struct ResourceSpecialization;

@@ -238,10 +238,10 @@ thread_local const Xbyak::CodeGenerator* t_running_walker            = nullptr;
 thread_local const ResourcePlan*         t_running_plan              = nullptr;
 thread_local bool*                       t_deferred_control_read     = nullptr;
 thread_local uint64_t                    t_srt_gpu_dirty_reads       = 0;
-thread_local std::array<SrtCleanBackingSlot, SrtCleanBackingSlots> t_srt_clean_backing_cache {};
+thread_local std::array<SrtCleanBackingSet, SrtCleanBackingSets> t_srt_clean_backing_cache {};
 thread_local uint64_t                    t_srt_clean_backing_epoch   = 0;
 thread_local bool                        t_srt_clean_backing_enabled = false;
-alignas(32) const std::array<SrtCleanBackingSlot, SrtCleanBackingSlots> kEmptyCleanBackingCache {};
+alignas(64) const std::array<SrtCleanBackingSet, SrtCleanBackingSets> kEmptyCleanBackingCache {};
 
 bool MaskImplies(Value mask, Value target) {
 	target = target.Resolve();
@@ -1704,6 +1704,25 @@ void WalkerCompiler::Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip
 void WalkerCompiler::Zero(uint32_t offset, uint32_t size) {
 	auto& c = m_code;
 	if (size == 0) return;
+	if (size <= 256u) {
+		c.xor_(c.eax, c.eax);
+		uint32_t pos = 0;
+		for (; pos + 8u <= size; pos += 8u) {
+			c.mov(c.qword[At(offset + pos)], c.rax);
+		}
+		if (pos + 4u <= size) {
+			c.mov(c.dword[At(offset + pos)], c.eax);
+			pos += 4u;
+		}
+		if (pos + 2u <= size) {
+			c.mov(c.word[At(offset + pos)], c.ax);
+			pos += 2u;
+		}
+		if (pos < size) {
+			c.mov(c.byte[At(offset + pos)], c.al);
+		}
+		return;
+	}
 	c.mov(c.r11, c.rdi);
 	c.lea(c.rdi, c.ptr[At(offset)]);
 	c.mov(c.ecx, size);
@@ -2088,17 +2107,28 @@ void WalkerCompiler::EmitRead(const Node& node, const Xbyak::Label& unknown) {
 				c.ja(zero, Near);
 			}
 		}
-		Xbyak::Label slow_load, loaded;
+		Xbyak::Label way1, slow_load, loaded;
 		c.mov(c.rax, c.r10);
 		c.shr(c.rax, SrtCleanBackingShift);
-		c.and_(c.eax, SrtCleanBackingSlots - 1u);
-		c.shl(c.eax, 5);
+		c.mov(c.rcx, c.rax);
+		c.shr(c.rcx, 10);
+		c.xor_(c.eax, c.ecx);
+		c.and_(c.eax, SrtCleanBackingSets - 1u);
+		c.shl(c.eax, 6);
 		c.add(c.rax, c.qword[At(m_clean_cache)]);
 		c.mov(c.rcx, c.r10);
 		c.sub(c.rcx, c.qword[c.rax]);
 		c.cmp(c.rcx, c.qword[c.rax + 8]);
-		c.jae(slow_load, Near);
+		c.jae(way1, Near);
 		c.mov(c.rcx, c.qword[c.rax + 16]);
+		c.mov(c.eax, c.dword[c.r10 + c.rcx]);
+		c.jmp(loaded, Near);
+		c.L(way1);
+		c.mov(c.rcx, c.r10);
+		c.sub(c.rcx, c.qword[c.rax + 32]);
+		c.cmp(c.rcx, c.qword[c.rax + 40]);
+		c.jae(slow_load, Near);
+		c.mov(c.rcx, c.qword[c.rax + 48]);
 		c.mov(c.eax, c.dword[c.r10 + c.rcx]);
 		c.jmp(loaded, Near);
 		c.L(slow_load);
@@ -2622,8 +2652,8 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t,
-	                                                 const SrtCleanBackingSlot*);
-	const SrtCleanBackingSlot* clean_cache        = kEmptyCleanBackingCache.data();
+	                                                 const SrtCleanBackingSet*);
+	const SrtCleanBackingSet* clean_cache        = kEmptyCleanBackingCache.data();
 	const bool                 prev_clean_enabled = t_srt_clean_backing_enabled;
 	if (runtime.clean_backing_epoch != 0u) {
 		if (t_srt_clean_backing_epoch != runtime.clean_backing_epoch) {
@@ -2762,40 +2792,81 @@ void InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept {
 	const uint64_t end        = vaddr + size;
 	const uint64_t first_page = vaddr >> SrtCleanBackingShift;
 	const uint64_t last_page  = (end - 1u) >> SrtCleanBackingShift;
-	const auto     clear_if_overlapping = [&](SrtCleanBackingSlot& slot) noexcept {
-		if (slot.clean_len == 0u) {
-			return;
-		}
-		const uint64_t slot_hi = slot.clean_lo + slot.clean_len + 3u;
-		if (slot.clean_lo < end && slot_hi > vaddr) {
-			slot.clean_len = 0u;
+	const auto     clear_if_overlapping = [&](SrtCleanBackingSet& set) noexcept {
+		for (auto& slot: set.ways) {
+			if (slot.clean_len == 0u) {
+				continue;
+			}
+			const uint64_t slot_hi = slot.clean_lo + slot.clean_len + 3u;
+			if (slot.clean_lo < end && slot_hi > vaddr) {
+				slot.clean_len = 0u;
+			}
 		}
 	};
-	if (last_page - first_page + 1u >= SrtCleanBackingSlots) {
-		for (auto& slot: t_srt_clean_backing_cache) {
-			clear_if_overlapping(slot);
+	if (last_page - first_page + 1u >= SrtCleanBackingSets) {
+		for (auto& set: t_srt_clean_backing_cache) {
+			clear_if_overlapping(set);
 		}
 		return;
 	}
 	for (uint64_t page = first_page; page <= last_page; ++page) {
-		clear_if_overlapping(t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)]);
+		clear_if_overlapping(t_srt_clean_backing_cache[SrtCleanBackingSetIndex(page)]);
 	}
 }
 
+namespace {
+
+void PopulateSetWindow(uint64_t clean_lo, uint64_t clean_hi, uint64_t backing_lo) noexcept {
+	if (clean_hi <= clean_lo || clean_hi - clean_lo < 4u) {
+		return;
+	}
+	const uint64_t first_page = clean_lo >> SrtCleanBackingShift;
+	const uint64_t last_page  = (clean_hi - 1u) >> SrtCleanBackingShift;
+	// Backing windows come from a single 16 KiB host backing page (at most 4 tracker pages).
+	if (last_page - first_page >= 16u) {
+		return;
+	}
+	constexpr uint64_t page_size = uint64_t {1} << SrtCleanBackingShift;
+	for (uint64_t page = first_page; page <= last_page; ++page) {
+		const uint64_t page_lo = page << SrtCleanBackingShift;
+		const uint64_t sub_lo  = std::max(clean_lo, page_lo);
+		const uint64_t sub_hi  = std::min(clean_hi, page_lo + page_size);
+		if (sub_hi - sub_lo < 4u) {
+			continue;
+		}
+		auto& set = t_srt_clean_backing_cache[SrtCleanBackingSetIndex(page)];
+		const auto overlaps = [&](const SrtCleanBackingSlot& slot) noexcept {
+			if (slot.clean_len == 0u) {
+				return false;
+			}
+			const uint64_t slot_hi = slot.clean_lo + slot.clean_len + 3u;
+			return slot.clean_lo < sub_hi && slot_hi > sub_lo;
+		};
+		uint32_t way = 0u;
+		if (set.ways[0].clean_len == 0u || overlaps(set.ways[0])) {
+			way = 0u;
+		} else if (set.ways[1].clean_len == 0u || overlaps(set.ways[1])) {
+			way = 1u;
+		} else {
+			way = static_cast<uint32_t>(set.ways[0].reserved & 1u);
+		}
+		auto& slot         = set.ways[way];
+		slot.clean_lo      = sub_lo;
+		slot.clean_len     = (sub_hi - sub_lo) - 3u;
+		slot.backing_delta = (backing_lo + (sub_lo - clean_lo)) - sub_lo;
+		// Record the other way as next victim (2-way pseudo-LRU).
+		set.ways[0].reserved = way ^ 1u;
+	}
+}
+
+} // namespace
+
 void PopulateSrtCleanBackingSlot(uint64_t clean_lo, uint64_t clean_hi,
                                  uint64_t backing_lo) noexcept {
-	if ((!t_srt_clean_backing_enabled && t_running_walker != nullptr) || clean_hi <= clean_lo ||
-	    clean_hi - clean_lo < 4u) {
+	if (!t_srt_clean_backing_enabled && t_running_walker != nullptr) {
 		return;
 	}
-	const uint64_t page = clean_lo >> SrtCleanBackingShift;
-	if (((clean_hi - 1u) >> SrtCleanBackingShift) != page) {
-		return;
-	}
-	auto& slot         = t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)];
-	slot.clean_lo      = clean_lo;
-	slot.clean_len     = (clean_hi - clean_lo) - 3u;
-	slot.backing_delta = backing_lo - clean_lo;
+	PopulateSetWindow(clean_lo, clean_hi, backing_lo);
 }
 
 bool TryReadSrtCleanBacking(uint64_t epoch, uint64_t vaddr,
@@ -2808,18 +2879,22 @@ bool TryReadSrtCleanBacking(uint64_t epoch, uint64_t vaddr,
 		t_srt_clean_backing_epoch = epoch;
 		return false;
 	}
-	const auto& slot =
-	    t_srt_clean_backing_cache[(vaddr >> SrtCleanBackingShift) & (SrtCleanBackingSlots - 1u)];
-	if (slot.clean_len == 0u) {
-		return false;
+	const auto& set =
+	    t_srt_clean_backing_cache[SrtCleanBackingSetIndex(vaddr >> SrtCleanBackingShift)];
+	const uint64_t bytes = values.size_bytes();
+	for (const auto& slot: set.ways) {
+		if (slot.clean_len == 0u) {
+			continue;
+		}
+		const uint64_t window_len = slot.clean_len + 3u;
+		if (vaddr >= slot.clean_lo && bytes <= window_len &&
+		    vaddr - slot.clean_lo <= window_len - bytes) {
+			std::memcpy(values.data(), reinterpret_cast<const void*>(vaddr + slot.backing_delta),
+			            bytes);
+			return true;
+		}
 	}
-	const uint64_t window_len = slot.clean_len + 3u;
-	const uint64_t bytes      = values.size_bytes();
-	if (vaddr < slot.clean_lo || bytes > window_len || vaddr - slot.clean_lo > window_len - bytes) {
-		return false;
-	}
-	std::memcpy(values.data(), reinterpret_cast<const void*>(vaddr + slot.backing_delta), bytes);
-	return true;
+	return false;
 }
 
 void PopulateSrtCleanBackingSlotForEpoch(uint64_t epoch, uint64_t clean_lo, uint64_t clean_hi,
@@ -2831,14 +2906,7 @@ void PopulateSrtCleanBackingSlotForEpoch(uint64_t epoch, uint64_t clean_lo, uint
 		t_srt_clean_backing_cache.fill({});
 		t_srt_clean_backing_epoch = epoch;
 	}
-	const uint64_t page = clean_lo >> SrtCleanBackingShift;
-	if (((clean_hi - 1u) >> SrtCleanBackingShift) != page) {
-		return;
-	}
-	auto& slot         = t_srt_clean_backing_cache[page & (SrtCleanBackingSlots - 1u)];
-	slot.clean_lo      = clean_lo;
-	slot.clean_len     = (clean_hi - clean_lo) - 3u;
-	slot.backing_delta = backing_lo - clean_lo;
+	PopulateSetWindow(clean_lo, clean_hi, backing_lo);
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

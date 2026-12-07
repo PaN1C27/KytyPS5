@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <map>
@@ -301,8 +302,15 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	static constexpr size_t ImageBaseHashSlots = 4096;
+	[[nodiscard]] static constexpr size_t ImageBaseHashSlot(uint64_t address) noexcept {
+		return static_cast<size_t>((address * 0x9e3779b97f4a7c15ull) >> 52u);
+	}
+
 	std::atomic<uint32_t>                             m_read_tracked_count {0};
 	std::atomic<uint32_t>                             m_pending_write_backs {0};
+	std::unique_ptr<std::array<std::atomic<uint32_t>, ImageBaseHashSlots>> m_image_base_refcount {
+	    std::make_unique<std::array<std::atomic<uint32_t>, ImageBaseHashSlots>>()};
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;

@@ -22,7 +22,14 @@ public:
 
 	KYTY_CLASS_NO_COPY(MemoryTracker);
 
-	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+	struct RegionDirtyState {
+		bool cpu_modified  = false;
+		bool gpu_modified  = false;
+		bool gpu_writeback = false;
+	};
+
+	[[nodiscard]] RegionDirtyState QueryRegionDirtyState(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool             IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuWriteBack(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);

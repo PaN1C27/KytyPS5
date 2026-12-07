@@ -104,6 +104,22 @@ public:
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
+	void BindPipeline(vk::PipelineBindPoint point, vk::Pipeline pipeline) const {
+		auto& bound = point == vk::PipelineBindPoint::eCompute ? m_bound_compute_pipeline
+		                                                       : m_bound_graphics_pipeline;
+		if (bound == pipeline) {
+			return;
+		}
+		bound = pipeline;
+		Handle().bindPipeline(point, pipeline);
+	}
+	void InvalidateBoundPipeline(vk::PipelineBindPoint point) const noexcept {
+		if (point == vk::PipelineBindPoint::eCompute) {
+			m_bound_compute_pipeline = nullptr;
+		} else {
+			m_bound_graphics_pipeline = nullptr;
+		}
+	}
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
@@ -126,8 +142,10 @@ private:
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
-	mutable RenderState m_render_state;
-	mutable bool        m_rendering   = false;
+	mutable RenderState  m_render_state;
+	mutable bool         m_rendering               = false;
+	mutable vk::Pipeline m_bound_graphics_pipeline = nullptr;
+	mutable vk::Pipeline m_bound_compute_pipeline  = nullptr;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -141,7 +159,8 @@ struct Request;
 
 class RenderExecutor {
 public:
-	explicit RenderExecutor(RenderContext& context): m_context(context) {}
+	explicit RenderExecutor(RenderContext& context)
+	    : m_context(context), m_texture_resolve_cache(TextureResolveCacheSize) {}
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
@@ -302,6 +321,15 @@ private:
 		bool    unclamped    = false;
 	};
 
+	struct TextureResolveCacheEntry {
+		uint64_t                              resource_key = 0;
+		ShaderRecompiler::IR::DescriptorValue value {};
+		ImageId                               image_id {};
+		TextureCache::ImageDesc               desc {};
+		vk::ImageLayout                       layout = vk::ImageLayout::eUndefined;
+	};
+	static constexpr size_t TextureResolveCacheSize = 256;
+
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
@@ -311,6 +339,9 @@ private:
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+	std::vector<vk::ImageMemoryBarrier2>  m_pending_image_barriers;
+	std::vector<uint32_t>                 m_rebind_slot_of;
+	std::vector<TextureResolveCacheEntry> m_texture_resolve_cache;
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;

@@ -114,18 +114,59 @@ struct alignas(4) GraphicsPipelineKey {
 // Keys are compared and hashed as bytes.
 static_assert(std::has_unique_object_representations_v<GraphicsPipelineKey>);
 
+// Precomputed per-module specialization compatibility checks (built once at compile/load).
+struct ModuleCompatCache {
+	enum class DirectBufferMode : uint8_t {
+		ExactMatch,
+		RequireScalarEmpty,
+		RequireInvalidFormat,
+		DynamicPlain,
+		DynamicUntypedFormatted,
+		DynamicStrict,
+	};
+	struct DirectBufferCheck {
+		uint32_t               index                = 0;
+		DirectBufferMode       mode                 = DirectBufferMode::ExactMatch;
+		bool                   check_untyped_fmt    = false;
+		uint32_t               expected_packed_high = 0;
+		Prospero::BufferFormat expected_format      = Prospero::BufferFormat::kInvalid;
+		uint32_t               expected_swizzle     = 0;
+		bool                   expected_zero_oob    = false;
+		bool                   expected_format_null = true;
+	};
+	struct IndirectBaseCheck {
+		uint32_t index         = 0;
+		bool     cand_active   = false;
+		bool     live          = false;
+		bool     has_root      = false;
+		bool     binary_search = false;
+	};
+
+	// 0 = not a root, 1 = root with binary_search=false, 2 = root with binary_search=true.
+	std::vector<uint8_t>           indirect_image_root_state;
+	std::vector<uint8_t>           indirect_sampler_root_state;
+	std::vector<DirectBufferCheck> direct_buffer_checks;
+	std::vector<IndirectBaseCheck> indirect_base_checks;
+	uint32_t                       base_count = 0;
+	bool                           ready      = false;
+};
+
 // A compiled stage with what pipeline creation needs from it besides the key.
 struct ShaderModule {
 	uint64_t                                     id     = 0;
 	vk::ShaderModule                             module = nullptr;
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
+	ModuleCompatCache                            compat;
 	std::vector<uint32_t>                        function_code;
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
 };
+
+void PrepareModuleCompatCache(const ShaderRecompiler::IR::ResourcePlan& resource_plan,
+                              ShaderModule&                             module);
 
 // A draw's depth target and its first color_count color targets.
 struct DrawTargets {
@@ -219,6 +260,7 @@ private:
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
+		size_t                                       last_module_index  = 0;
 		bool                                         skip_dispatch      = false;
 		uint32_t                                     gpu_dirty_srt_hits = 0;
 

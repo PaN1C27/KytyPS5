@@ -116,7 +116,13 @@ public:
 		}
 	}
 
-	[[nodiscard]] bool Empty() const { return m_ranges.empty(); }
+	[[nodiscard]] bool     Empty() const { return m_ranges.empty(); }
+	[[nodiscard]] uint64_t MinAddress() const noexcept {
+		return m_ranges.empty() ? UINT64_MAX : m_ranges.begin()->first;
+	}
+	[[nodiscard]] uint64_t MaxEnd() const noexcept {
+		return m_ranges.empty() ? 0 : m_ranges.rbegin()->second;
+	}
 
 private:
 	static uint64_t End(uint64_t address, uint64_t size) {

@@ -29,9 +29,10 @@ struct TextureBinding {
 
 struct PreparedBindings {
 	struct BufferSource {
-		uint64_t address = 0;
-		uint64_t size    = 0;
+		uint64_t address        = 0;
+		uint64_t size           = 0;
 		BufferId id;
+		uint32_t dynamic_stride = 0;
 	};
 	// What an image was resolved from; the module id fixes its resource.
 	struct ImageSource {

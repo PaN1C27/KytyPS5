@@ -2749,6 +2749,56 @@ void TestSrtCleanBackingCacheHitAndInvalidation() {
   Check(WalkSrt(plan, runtime, flat, nullptr) && flat[0] == 0x11110001u &&
             flat[1] == 0x11110002u && flat[2] == 0x11110003u,
         "bumping clean_backing_epoch should invalidate cached clean backing slots");
+
+  // Verify 2-way intra-page split windows: two disjoint clean windows in the same 4 KiB page
+  // must coexist simultaneously and invalidate independently.
+  PopulateSrtCleanBackingSlot(guest_addr, guest_addr + 12u, backing_addr);
+  PopulateSrtCleanBackingSlot(guest_addr + 16u, guest_addr + 48u, backing_addr + 16u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[0] == 0x22220001u &&
+            flat[1] == 0x22220002u && flat[2] == 0x22220003u,
+        "2-way intra-page split windows should both hit simultaneously");
+  InvalidateSrtCleanBackingRange(guest_addr + 16u, 4u);
+  Check(WalkSrt(plan, runtime, flat, nullptr) && flat[0] == 0x22220001u &&
+            flat[1] == 0x11110002u && flat[2] == 0x11110003u,
+        "narrow invalidation on one intra-page window must preserve sibling way");
+
+  // Verify cross-4-MiB XOR-folded set anti-aliasing and multi-4-KiB page-clipped windows.
+  constexpr size_t kFourMiB = 4u * 1024u * 1024u;
+  constexpr size_t kPageBytes = 1u << SrtCleanBackingShift;
+  std::vector<uint8_t> big_guest(kFourMiB + 5u * kPageBytes, 0u);
+  std::vector<uint8_t> big_backing(kFourMiB + 5u * kPageBytes, 0u);
+  const auto big_base_raw = reinterpret_cast<uintptr_t>(big_guest.data());
+  const auto align_pad = (kPageBytes - (big_base_raw & (kPageBytes - 1u))) & (kPageBytes - 1u);
+  const uint64_t g0 = static_cast<uint64_t>(big_base_raw + align_pad);
+  const uint64_t b0 = reinterpret_cast<uint64_t>(big_backing.data() + align_pad);
+  for (uint32_t p = 0; p < 4u; ++p) {
+    const uint32_t marker = 0x55550000u + p;
+    std::memcpy(reinterpret_cast<void *>(b0 + p * kPageBytes), &marker, sizeof(marker));
+  }
+  const uint32_t alias_marker = 0x66660001u;
+  std::memcpy(reinterpret_cast<void *>(b0 + kFourMiB), &alias_marker, sizeof(alias_marker));
+
+  // Populate a 16 KiB window across 4 contiguous 4 KiB pages + a window 4 MiB away.
+  PopulateSrtCleanBackingSlotForEpoch(runtime.clean_backing_epoch, g0, g0 + 4u * kPageBytes, b0);
+  PopulateSrtCleanBackingSlotForEpoch(runtime.clean_backing_epoch, g0 + kFourMiB,
+                                      g0 + kFourMiB + kPageBytes, b0 + kFourMiB);
+  std::array<uint32_t, 1> single{};
+  Check(TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0, single) &&
+            single[0] == 0x55550000u &&
+            TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0 + kFourMiB, single) &&
+            single[0] == alias_marker,
+        "4-MiB-apart pages must both stay cached via XOR-folded set indexing");
+
+  // Narrow invalidation of page 1 must only evict page 1 while keeping pages 0, 2, and 3 intact.
+  InvalidateSrtCleanBackingRange(g0 + kPageBytes, kPageBytes);
+  Check(TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0, single) &&
+            single[0] == 0x55550000u &&
+            !TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0 + kPageBytes, single) &&
+            TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0 + 2u * kPageBytes, single) &&
+            single[0] == 0x55550002u &&
+            TryReadSrtCleanBacking(runtime.clean_backing_epoch, g0 + 3u * kPageBytes, single) &&
+            single[0] == 0x55550003u,
+        "narrow invalidation of one 4 KiB page inside a 16 KiB window must preserve sibling pages");
   InvalidateSrtCleanBackingAll();
 }
 

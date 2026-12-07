@@ -53,6 +53,10 @@ public:
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
+	[[nodiscard]] static vk::PipelineStageFlags2 TransitStage(vk::AccessFlags2 destination_access) noexcept;
+	void AppendBarriers(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	                    vk::PipelineStageFlags2              destination_stage,
+	                    std::optional<ImageSubresourceRange> range, Barriers& out_barriers);
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
@@ -161,6 +165,7 @@ public:
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
+	uint64_t         lru_tick           = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 

@@ -434,7 +434,7 @@ void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffe
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().PopPendingOperations(false);
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -606,7 +606,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetGraphics().RecordDeviceCheckpoint(
 	    vk_buffer, {
 	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
@@ -647,7 +647,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().PopPendingOperations(false);
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	const bool cpu_known = !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
@@ -779,7 +779,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                    std::max(input_info.threads_num[2], 1u)},
 		    .reserved    = 0,
 		};
-		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, m_dispatch_threads_pipeline);
+		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_dispatch_threads_pipeline);
 		vk_buffer.pushConstants(m_dispatch_threads_pipeline_layout,
 		                        vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params);
 		vk_buffer.dispatch(1, 1, 1);
@@ -801,7 +801,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	EmitComputePreBarrier(vk_buffer, input_info, bindings);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetGraphics().RecordDeviceCheckpoint(
 	    vk_buffer, {
 	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
