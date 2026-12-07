@@ -210,9 +210,10 @@ bool Near(float a, float b) {
 
 void TestTouchPadSwipes() {
 	Inputs               inputs;
-	constexpr std::array keys = {SDLK_U, SDLK_N, SDLK_B, SDLK_M};
-	constexpr std::array dx   = {0.0f, 0.0f, -0.3f, 0.3f};
-	constexpr std::array dy   = {-0.3f, 0.3f, 0.0f, 0.0f};
+	constexpr float      diag = 0.3f * DIAGONAL_SWIPE;
+	constexpr std::array keys = {SDLK_U, SDLK_N, SDLK_B, SDLK_M, SDLK_Y, SDLK_O, SDLK_V, SDLK_P};
+	constexpr std::array dx   = {0.0f, 0.0f, -0.3f, 0.3f, -diag, diag, -diag, diag};
+	constexpr std::array dy   = {-0.3f, 0.3f, 0.0f, 0.0f, -diag, -diag, diag, diag};
 	for (std::size_t i = 0; i < keys.size(); i++) {
 		host_touches.clear();
 		now = 1000;
@@ -296,9 +297,12 @@ void TestDisabledMappingTabs() {
 int main() {
 	Config::Initialize();
 	Config::ConfigOptions options;
-	options.keymap = {"Pad:Cross=LeftTrigger", "Pad:Circle=RightTrigger", "TouchPadMode=F6",
-	                  "TouchPadSwipeUp=U",     "TouchPadSwipeDown=N",     "TouchPadSwipeLeft=B",
-	                  "TouchPadSwipeRight=M"};
+	options.keymap = {"Pad:Cross=LeftTrigger",    "Pad:Circle=RightTrigger",
+	                  "TouchPadMode=F6",          "TouchPadSwipeUp=U",
+	                  "TouchPadSwipeDown=N",      "TouchPadSwipeLeft=B",
+	                  "TouchPadSwipeRight=M",     "TouchPadSwipeUpLeft=Y",
+	                  "TouchPadSwipeUpRight=O",   "TouchPadSwipeDownLeft=V",
+	                  "TouchPadSwipeDownRight=P"};
 	Config::Load(options);
 	TestTouchPadStickHandoff();
 	TestKeyboardSwitchesFromGamepadTouchPad();

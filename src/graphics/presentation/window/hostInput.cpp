@@ -36,6 +36,8 @@ struct ControlInfo {
 	float swipe_y = 0.0f;
 };
 
+constexpr float DIAGONAL_SWIPE = 0.70710678f;
+
 static constexpr std::array CONTROL_INFO = {
     ControlInfo {"L3", Controller::PAD_BUTTON_L3},
     ControlInfo {"R3", Controller::PAD_BUTTON_R3},
@@ -74,6 +76,10 @@ static constexpr std::array CONTROL_INFO = {
     ControlInfo {.name = "TouchPadSwipeDown", .swipe_y = 1.0f},
     ControlInfo {.name = "TouchPadSwipeLeft", .swipe_x = -1.0f},
     ControlInfo {.name = "TouchPadSwipeRight", .swipe_x = 1.0f},
+    ControlInfo {.name = "TouchPadSwipeUpLeft", .swipe_x = -DIAGONAL_SWIPE, .swipe_y = -DIAGONAL_SWIPE},
+    ControlInfo {.name = "TouchPadSwipeUpRight", .swipe_x = DIAGONAL_SWIPE, .swipe_y = -DIAGONAL_SWIPE},
+    ControlInfo {.name = "TouchPadSwipeDownLeft", .swipe_x = -DIAGONAL_SWIPE, .swipe_y = DIAGONAL_SWIPE},
+    ControlInfo {.name = "TouchPadSwipeDownRight", .swipe_x = DIAGONAL_SWIPE, .swipe_y = DIAGONAL_SWIPE},
 };
 
 constexpr std::size_t INVALID_CONTROL = CONTROL_INFO.size();
