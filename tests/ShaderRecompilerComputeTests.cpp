@@ -46105,10 +46105,10 @@ void CheckWave64WholeWaveResults() {
           ballots != 0 &&
               CountText(emulated_text, "OpGroupNonUniformBallot ") == ballots * 2,
           "emulated halves repeated a whole-wave ballot");
-  // READLANE still emits two shuffles per half; READFIRSTLANE needs one shared pair.
+  // Uniform-index READLANE and READFIRSTLANE each need one shared pair across halves.
   Require(test.name, "whole-wave first-lane reuse",
-          CountText(emulated_text, "OpGroupNonUniformShuffle ") == 6,
-          "emulated halves repeated the first-active-lane broadcast");
+          CountText(emulated_text, "OpGroupNonUniformShuffle ") == 4,
+          "emulated halves repeated a whole-wave lane broadcast");
 }
 
 void CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(VulkanHarness &vulkan) {
@@ -46197,6 +46197,474 @@ void CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(Vulka
 
   // Verify bit-exact GPU execution across all 64 lanes.
   RunCase(&vulkan, test);
+}
+
+void CheckOptimizeMemoryLoadsCseAndLicm(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 kDataOffset = 4096u;
+  constexpr u32 kDescriptorFormat = 0x5204u;
+
+  auto make_cse_case = [&](const char *name, bool with_store_clobber, bool coherent) {
+    TestCase test;
+    test.name = name;
+    test.initial.resize(2048, 0);
+    // Descriptor at initial[130..133] pointing to GuestBase + kDataOffset (stride 16, 4 records).
+    test.initial[130] = static_cast<u32>(GuestBase + kDataOffset);
+    test.initial[131] = (16u << 16u) | 1u;
+    test.initial[132] = 4u;
+    test.initial[133] = kDescriptorFormat;
+    test.initial[64] = 0u; // GPU-loaded selector so descriptor stays IndirectBuffer.
+    for (u32 w = 0; w < 4u; ++w) {
+      test.initial[kDataOffset / 4u + w] = 10u + w;
+    }
+
+    auto &code = test.code;
+    AppendVMovU32(&code, 30, 64u * 4u);
+    AppendBufferLoadDword(&code, 0, 30);
+    code.push_back(EncodeVop1(0x02, 20, Vgpr(0))); // s20 = readfirstlane(v0)
+    code.push_back(EncodeSmem0(0x0a, 8, 0));       // s_load_dwordx4 s[8:11], s[0:3], s20 + 520
+    code.push_back(EncodeSmem1(520, 20));
+    AppendSMovLiteral(&code, 22, 0u);
+    AppendVMovU32(&code, 21, 0u);
+    // First LoadBufferU32x4 into v[4:7].
+    code.push_back(EncodeMubuf0(0x0e, 0, true, false, coherent));
+    code.push_back(EncodeMubuf1(4, 2, 21, 22));
+    if (with_store_clobber) {
+      AppendVMovU32(&code, 28, 77u);
+      AppendStoreVgpr(&code, 28, 100u);
+    }
+    // Identical second LoadBufferU32x4 into v[8:11].
+    code.push_back(EncodeMubuf0(0x0e, 0, true, false, coherent));
+    code.push_back(EncodeMubuf1(8, 2, 21, 22));
+    for (u32 c = 0; c < 4u; ++c) {
+      code.push_back(EncodeVop2(0x25, 4u + c, Vgpr(4u + c), 8u + c)); // v[4+c] += v[8+c]
+      AppendStoreVgpr(&code, 4u + c, c);
+    }
+    AppendEnd(&code);
+
+    test.expected = {20u, 22u, 24u, 26u};
+    test.bda_mappings = {{GuestBase, 0}};
+    test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32,
+                    O::S_LOAD_DWORDX4, O::S_MOV_B32, O::BUFFER_LOAD_DWORDX4,
+                    O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    test.compute_info.threads_num[0] = 32;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 32;
+    test.has_compute_info = true;
+    return test;
+  };
+
+  const auto count_ir_opcode = [](const ShaderRecompiler::IR::Program &prog,
+                                  ShaderRecompiler::IR::ValueOpcode op) {
+    u32 count = 0;
+    for (const auto *block : prog.blocks) {
+      for (const auto &inst : *block) {
+        if (inst.GetOpcode() == op) ++count;
+      }
+    }
+    return count;
+  };
+
+  // Non-coherent duplicate loads collapse to 1 IR LoadBufferU32x4 and execute bit-exact.
+  {
+    auto test = make_cse_case("OptimizeMemoryLoadsCseIndirect", false, false);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    const auto loads = count_ir_opcode(compiled.program,
+                                       ShaderRecompiler::IR::ValueOpcode::LoadBufferU32x4);
+    Require(test.name, "indirect load CSE", loads == 1u,
+            "expected 1 LoadBufferU32x4 after CSE, got " + std::to_string(loads));
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+    vulkan.Dispatch(test, compiled, buffer);
+    CompareWords(test, "CSE indirect load execution", test.expected,
+                 vulkan.ReadBuffer(test.name, buffer, test.expected.size()));
+    vulkan.DestroyBuffer(&buffer);
+  }
+  // Store clobber between loads blocks CSE.
+  {
+    auto test = make_cse_case("OptimizeMemoryLoadsCseBlockedByStore", true, false);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    const auto loads = count_ir_opcode(compiled.program,
+                                       ShaderRecompiler::IR::ValueOpcode::LoadBufferU32x4);
+    Require(test.name, "store clobber blocks CSE", loads == 2u,
+            "expected 2 LoadBufferU32x4 across store clobber, got " + std::to_string(loads));
+  }
+  // Coherent loads are never CSE'd.
+  {
+    auto test = make_cse_case("OptimizeMemoryLoadsCseBlockedByCoherent", false, true);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    const auto loads = count_ir_opcode(compiled.program,
+                                       ShaderRecompiler::IR::ValueOpcode::LoadBufferU32x4);
+    Require(test.name, "coherent blocks CSE", loads == 2u,
+            "expected 2 coherent LoadBufferU32x4, got " + std::to_string(loads));
+  }
+
+  // Zero-speculation LICM: hoist loop-invariant IndirectBuffer load out of write-free loop.
+  auto make_licm_case = [&](const char *name, u32 trip_count, bool unmapped_target,
+                            bool with_store_in_loop) {
+    TestCase test;
+    test.name = name;
+    test.initial.resize(2048, 0);
+    const uint64_t target_addr = unmapped_target ? 0x0000000180000000ull : (GuestBase + kDataOffset);
+    test.initial[130] = static_cast<u32>(target_addr);
+    test.initial[131] = (16u << 16u) | static_cast<u32>(target_addr >> 32u);
+    test.initial[132] = 4u;
+    test.initial[133] = kDescriptorFormat;
+    test.initial[64] = 0u;
+    test.initial[65] = trip_count;
+    for (u32 w = 0; w < 4u; ++w) {
+      test.initial[kDataOffset / 4u + w] = 100u + w;
+    }
+
+    auto &code = test.code;
+    AppendVMovU32(&code, 30, 64u * 4u);
+    AppendBufferLoadDword(&code, 0, 30);
+    code.push_back(EncodeVop1(0x02, 20, Vgpr(0))); // s20 = 0 (selector)
+    AppendVMovU32(&code, 31, 65u * 4u);
+    AppendBufferLoadDword(&code, 1, 31);
+    code.push_back(EncodeVop1(0x02, 24, Vgpr(1))); // s24 = trip_count
+    code.push_back(EncodeSmem0(0x0a, 8, 0));       // s[8:11] = V#
+    code.push_back(EncodeSmem1(520, 20));
+    AppendSMovLiteral(&code, 22, 0u);
+    AppendVMovU32(&code, 21, 0u);
+    AppendVMovU32(&code, 10, 0u); // v10 = accumulator
+    code.push_back(EncodeSMovB32(23, InlineU32(0))); // s23 = i = 0
+
+    const auto loop_head = code.size();
+    code.push_back(EncodeSopc(0x0a, 23, 24)); // s_cmp_lt_u32 s23, s24
+    const auto exit_branch_idx = code.size();
+    code.push_back(EncodeSopp(0x04, 0)); // s_cbranch_scc0 exit (patched below)
+    // Loop body: invariant LoadBufferU32x4 + accumulate v10 += v4.
+    code.push_back(EncodeMubuf0(0x0e, 0, true, false));
+    code.push_back(EncodeMubuf1(4, 2, 21, 22));
+    code.push_back(EncodeVop2(0x25, 10, Vgpr(10), 4));
+    if (with_store_in_loop) {
+      AppendStoreVgpr(&code, 10, 100u);
+    }
+    code.push_back(EncodeSop2(0x00, 23, 23, InlineU32(1))); // s23 += 1
+    const auto back_offset =
+        static_cast<int32_t>(loop_head) - static_cast<int32_t>(code.size()) - 1;
+    code.push_back(EncodeSopp(0x02, static_cast<u32>(back_offset))); // s_branch loop_head
+
+    const auto exit_pos = code.size();
+    code[exit_branch_idx] = EncodeSopp(
+        0x04, static_cast<u32>(static_cast<int32_t>(exit_pos) -
+                               static_cast<int32_t>(exit_branch_idx) - 1));
+    AppendStoreVgpr(&code, 10, 0u);
+    AppendEnd(&code);
+
+    test.expected = {trip_count == 0u ? 0u : trip_count * 100u};
+    test.bda_mappings = {{GuestBase, 0}};
+    if (unmapped_target && trip_count == 0u) {
+      test.faults = {target_addr, {0u}};
+    }
+    test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32,
+                    O::S_LOAD_DWORDX4, O::S_MOV_B32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC0,
+                    O::BUFFER_LOAD_DWORDX4, O::V_ADD_NC_U32, O::S_ADD_U32, O::S_BRANCH,
+                    O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    test.compute_info.threads_num[0] = 32;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 32;
+    test.has_compute_info = true;
+    return test;
+  };
+
+  const auto is_load_in_preheader = [](const ShaderRecompiler::IR::Program &prog) {
+    for (size_t i = 0; i < prog.blocks.size(); ++i) {
+      const auto *block = prog.blocks[i];
+      for (const auto &inst : *block) {
+        if (inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::LoadBufferU32x4) {
+          if (block->terminator.kind != ShaderRecompiler::CFG::TerminatorKind::Branch ||
+              block->terminator.true_block == nullptr ||
+              !block->terminator.true_block->terminator.loop_header) {
+            return false;
+          }
+          // Preheader precedes the loop header in RPO; the loop latch follows it.
+          for (size_t j = 0; j < prog.blocks.size(); ++j) {
+            if (prog.blocks[j] == block->terminator.true_block) {
+              return i < j;
+            }
+          }
+          return false;
+        }
+      }
+    }
+    return false;
+  };
+
+  // LICM with trip_count = 4: load hoisted into preheader and executes bit-exact.
+  {
+    auto test = make_licm_case("OptimizeMemoryLoadsLicmExecuted", 4u, false, false);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    Require(test.name, "LICM hoisted to preheader", is_load_in_preheader(compiled.program),
+            "expected LoadBufferU32x4 to be hoisted into the loop preheader");
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+    vulkan.Dispatch(test, compiled, buffer);
+    CompareWords(test, "LICM trip_count=4 execution", test.expected,
+                 vulkan.ReadBuffer(test.name, buffer, test.expected.size()));
+    vulkan.DestroyBuffer(&buffer);
+  }
+  // LICM with trip_count = 0 and unmapped guest BDA page: zero speculation -> 0 faults!
+  {
+    auto test = make_licm_case("OptimizeMemoryLoadsLicmZeroTripNoFault", 0u, true, false);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    Require(test.name, "LICM zero-trip hoisted", is_load_in_preheader(compiled.program),
+            "expected LoadBufferU32x4 to be hoisted into the loop preheader");
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+    vulkan.Dispatch(test, compiled, buffer);
+    CompareWords(test, "LICM trip_count=0 execution", test.expected,
+                 vulkan.ReadBuffer(test.name, buffer, test.expected.size()));
+    vulkan.DestroyBuffer(&buffer);
+  }
+  // Clobbering store inside loop blocks LICM.
+  {
+    auto test = make_licm_case("OptimizeMemoryLoadsLicmBlockedByStore", 4u, false, true);
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    Require(test.name, "store blocks LICM", !is_load_in_preheader(compiled.program),
+            "expected LoadBufferU32x4 NOT to be hoisted out of clobbering loop");
+  }
+}
+
+void CheckWave64UniformDeduplication(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Uniform scalar loop: s20 = 0..7, s21 += loaded_const (initial[64] = 10), then v1 = v0 + s21.
+  AppendVMovU32(&code, 30, 64u * 4u);
+  AppendBufferLoadDword(&code, 2, 30);
+  code.push_back(EncodeVop1(0x02, 22, Vgpr(2))); // s22 = 10
+  code.push_back(EncodeSMovB32(20, InlineU32(0)));
+  code.push_back(EncodeSMovB32(21, InlineU32(0)));
+
+  const auto loop_head = code.size();
+  code.push_back(EncodeSop2(0x00, 21, 21, 22));          // s21 += s22
+  code.push_back(EncodeSop2(0x00, 20, 20, InlineU32(1))); // s20 += 1
+  code.push_back(EncodeSopc(0x0a, 20, InlineU32(8)));     // s20 < 8
+  const auto back_offset =
+      static_cast<int32_t>(loop_head) - static_cast<int32_t>(code.size()) - 1;
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(back_offset))); // s_cbranch_scc1
+
+  code.push_back(EncodeVop2(0x25, 1, 21, 0)); // v1 = s21 + v0
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64UniformDeduplication";
+  test.code = std::move(code);
+  test.initial.resize(65, 0);
+  test.initial[64] = 10u;
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(80u + lane);
+  }
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32,
+                  O::S_MOV_B32, O::S_ADD_U32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC1,
+                  O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+
+  const auto native = CompileCase(test, 64);
+  const auto emulated = CompileCase(test, 32);
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+  std::string native_text, text;
+  Require(test.name, "disassembly",
+          tools.Disassemble(native.spirv, &native_text) &&
+              tools.Disassemble(emulated.spirv, &text),
+          "failed to disassemble wave64 uniform deduplication shader");
+  const auto native_phis = CountText(native_text, "OpPhi ");
+  const auto phi_count = CountText(text, "OpPhi ");
+  // s20, s21 and the uniform load are all half-invariant: identical OpPhi count to native wave64.
+  Require(test.name, "uniform phi deduplication",
+          phi_count == native_phis && phi_count <= 3u,
+          "expected emulated OpPhi (" + std::to_string(phi_count) +
+              ") to match native wave64 (" + std::to_string(native_phis) + ") and be <= 3");
+
+  RunCase(&vulkan, test);
+}
+
+void CheckBranchlessRobustBufferLoads(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Save EXEC, deactivate lanes >= 16, compute OOB byte offset on inactive lanes, run
+  // predicated BUFFER_LOAD_DWORD and BUFFER_LOAD_DWORDX4, restore EXEC, store all 32 lanes.
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0)); // v2 = lane * 4
+  AppendVMovLiteral(&code, 3, 0x10000000u);             // huge OOB offset for inactive lanes
+  AppendVMovU32(&code, 5, 16u);
+  code.push_back(EncodeVopc(0xc1, Vgpr(0), 5));         // vcc = (lane < 16)
+  // v2 = vcc ? v2 : v3 (so inactive lanes have huge OOB address 0x10000000)
+  code.push_back(EncodeVop2(0x01, 2, Vgpr(3), 2)); // v_cndmask_b32 v2, v3, v2, vcc
+  code.push_back(EncodeSop1(0x3c, 10, 106));       // s_and_saveexec_b32 s10, vcc_lo
+  // Predicated LoadBufferU32 (v4) and LoadBufferU32x4 (v[8:11]) at offset v2 + 256.
+  code.push_back(EncodeMubuf0(0x0c, 256, false, true));
+  code.push_back(EncodeMubuf1(4, 0, 2));
+  code.push_back(EncodeMubuf0(0x0e, 256, false, true));
+  code.push_back(EncodeMubuf1(8, 0, 2));
+  code.push_back(EncodeSop1(0x03, 126, 10)); // restore EXEC
+  // Inactive lanes keep 0 from v4/v8 initialization? Initialize v4/v8 = 0 before narrow EXEC.
+  // Actually pre-initialize v4 = 0, v8 = 0 before s_and_saveexec_b32:
+  // Wait: put stores after restore; since v4/v8 were set inside narrow EXEC, we want to
+  // test the load's own value directly (set v4/v8 = 0xdeadbeef before EXEC narrow? No:
+  // RDNA2 preserves inactive lane VGPRs on narrowed EXEC; to observe the IR LoadBuffer's
+  // inactive-lane 0 value, don't write v4 before, or select with exec!).
+  // Here v4 = 0 initially; let's store v4 at [0..31] and v8 at [32..63].
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+  AppendStoreVgprAtLaneDwordOffset(&code, 8, 0, 32);
+  AppendEnd(&code);
+
+  // Prepend v4 = 0, v8 = 0 at start so inactive lanes hold 0 cleanly.
+  std::vector<u32> full_code;
+  AppendVMovU32(&full_code, 4, 0);
+  AppendVMovU32(&full_code, 8, 0);
+  full_code.insert(full_code.end(), code.begin(), code.end());
+
+  TestCase test;
+  test.name = "BranchlessRobustBufferLoads";
+  test.code = std::move(full_code);
+  test.initial.resize(128, 0);
+  for (u32 i = 0; i < 32u; ++i) {
+    test.initial[64u + i] = 0x5000u + i;
+  }
+  for (u32 lane = 0; lane < 32u; ++lane) {
+    test.expected.push_back(lane < 16u ? (0x5000u + lane) : 0u);
+  }
+  for (u32 lane = 0; lane < 32u; ++lane) {
+    test.expected.push_back(lane < 16u ? (0x5000u + lane) : 0u);
+  }
+  test.opcodes = {O::V_MOV_B32, O::V_LSHLREV_B32, O::V_CMP_LT_U32, O::V_CNDMASK_B32,
+                  O::S_AND_SAVEEXEC_B32, O::BUFFER_LOAD_DWORD, O::BUFFER_LOAD_DWORDX4,
+                  O::S_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 32;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 32;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+
+  ShaderRecompiler::Spirv::Profile robust_profile = *test.profile;
+  robust_profile.robust_buffer_access = true;
+  test.profile = &robust_profile;
+  const auto robust_compiled = CompileCase(test, vulkan.SubgroupSize());
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+  std::string robust_text;
+  Require(test.name, "robust disassembly", tools.Disassemble(robust_compiled.spirv, &robust_text),
+          "failed to disassemble robust buffer load shader");
+  // Store still has its exec OpSelectionMerge? No: final stores run with EXEC=all-ones!
+  // Both predicated loads must emit 0 OpSelectionMerge under robustBufferAccess.
+  const auto robust_merges = CountText(robust_text, "OpSelectionMerge ");
+  Require(test.name, "branchless robust loads", robust_merges == 0u,
+          "expected 0 OpSelectionMerge under robust_buffer_access, got " +
+              std::to_string(robust_merges));
+
+  ShaderRecompiler::Spirv::Profile non_robust_profile = *test.profile;
+  non_robust_profile.robust_buffer_access = false;
+  test.profile = &non_robust_profile;
+  const auto non_robust_compiled = CompileCase(test, vulkan.SubgroupSize());
+  std::string non_robust_text;
+  Require(test.name, "non-robust disassembly",
+          tools.Disassemble(non_robust_compiled.spirv, &non_robust_text),
+          "failed to disassemble non-robust buffer load shader");
+  Require(test.name, "non-robust keeps guard",
+          CountText(non_robust_text, "OpSelectionMerge ") > 0u,
+          "expected OpSelectionMerge when robust_buffer_access=false");
+
+  test.profile = &robust_profile;
+  RunCase(&vulkan, test);
+}
+
+void CheckAlignedLoadBdaFastPath(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+
+  auto make_global_case = [&](const char *name, bool aligned) {
+    TestCase test;
+    test.name = name;
+    test.initial.resize(128, 0);
+    // Data words starting at byte offset 256 (dword 64):
+    test.initial[64] = 0x11223344u;
+    test.initial[65] = 0x55667788u;
+    test.initial[66] = 0x99aabbccu;
+    test.initial[67] = 0xddeeff00u;
+
+    auto &code = test.code;
+    AppendSMovLiteral(&code, 10, static_cast<u32>(GuestBase + 256u));
+    AppendSMovLiteral(&code, 11, static_cast<u32>((GuestBase + 256u) >> 32u));
+    // Restrict lane to 0..1 for clean verification.
+    if (aligned) {
+      code.push_back(EncodeVop2(0x1b, 2, InlineU32(3), 0)); // v2 = lane & 3
+      code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 2)); // v2 = (lane & 3) << 2 (aligned4!)
+    } else {
+      code.push_back(EncodeVop2(0x1b, 2, InlineU32(3), 0)); // v2 = lane & 3
+      code.push_back(EncodeVop2(0x25, 2, InlineU32(1), 2)); // v2 = (lane & 3) + 1 (unaligned!)
+    }
+    code.push_back(EncodeFlat0(0x0c, 2, 0));       // global_load_dword v4, v2, s[10:11]
+    code.push_back(EncodeFlat1(4, 10, 0, 2));
+    AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+    AppendEnd(&code);
+
+    for (u32 lane = 0; lane < 4u; ++lane) {
+      if (aligned) {
+        test.expected.push_back(test.initial[64u + lane]);
+      } else {
+        const u32 byte_off = lane + 1u;
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&test.initial[64]);
+        u32 expected_word = 0;
+        std::memcpy(&expected_word, bytes + byte_off, sizeof(u32));
+        test.expected.push_back(expected_word);
+      }
+    }
+    test.bda_mappings = {{GuestBase, 0}};
+    test.opcodes = {O::S_MOV_B32, O::V_AND_B32,
+                    aligned ? O::V_LSHLREV_B32 : O::V_ADD_NC_U32,
+                    O::FLAT_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    test.compute_info.threads_num[0] = 4;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 32;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    return test;
+  };
+
+  auto count_bda_calls = [](const std::vector<u32> &spirv) {
+    u32 bda_fn = 0, calls = 0;
+    for (size_t offset = 5; offset < spirv.size();) {
+      const auto words = std::span(spirv).subspan(offset, spirv[offset] >> 16u);
+      const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
+      if (op == spv::OpName) {
+        const std::string_view n(reinterpret_cast<const char *>(words.data() + 2));
+        if (n == "get_bda_pointer") bda_fn = words[1];
+      } else if (op == spv::OpFunctionCall && bda_fn != 0 && words[3] == bda_fn) {
+        ++calls;
+      }
+      offset += words.size();
+    }
+    return calls;
+  };
+
+  auto aligned_test = make_global_case("AlignedLoadBdaFastPath", true);
+  const auto aligned_compiled = CompileCase(aligned_test, vulkan.SubgroupSize());
+  Require(aligned_test.name, "aligned single BDA lookup",
+          count_bda_calls(aligned_compiled.spirv) == 1u,
+          "expected 1 get_bda_pointer call for statically 4-byte aligned LoadBda, got " +
+              std::to_string(count_bda_calls(aligned_compiled.spirv)));
+  auto aligned_buf = vulkan.CreateStorageBuffer(aligned_test.name, aligned_test.initial,
+                                                aligned_test.initial.size(), true);
+  vulkan.Dispatch(aligned_test, aligned_compiled, aligned_buf);
+  CompareWords(aligned_test, "aligned LoadBda GPU execution", aligned_test.expected,
+               vulkan.ReadBuffer(aligned_test.name, aligned_buf, aligned_test.expected.size()));
+  vulkan.DestroyBuffer(&aligned_buf);
+
+  auto unaligned_test = make_global_case("UnalignedLoadBdaCrossingPath", false);
+  const auto unaligned_compiled = CompileCase(unaligned_test, vulkan.SubgroupSize());
+  Require(unaligned_test.name, "unaligned dual BDA lookup",
+          count_bda_calls(unaligned_compiled.spirv) == 2u,
+          "expected 2 get_bda_pointer calls for unaligned LoadBda, got " +
+              std::to_string(count_bda_calls(unaligned_compiled.spirv)));
+  auto unaligned_buf = vulkan.CreateStorageBuffer(unaligned_test.name, unaligned_test.initial,
+                                                  unaligned_test.initial.size(), true);
+  vulkan.Dispatch(unaligned_test, unaligned_compiled, unaligned_buf);
+  CompareWords(unaligned_test, "unaligned LoadBda GPU execution", unaligned_test.expected,
+               vulkan.ReadBuffer(unaligned_test.name, unaligned_buf, unaligned_test.expected.size()));
+  vulkan.DestroyBuffer(&unaligned_buf);
 }
 
 TestCase WaveLdsWithoutBarrier(u32 wave_size, bool storage_lds = false) {
@@ -64919,6 +65387,10 @@ int main(int argc, char **argv) {
   CheckSamplerCandidateTables(vulkan);
   CheckWave64WholeWaveResults();
   CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(vulkan);
+  CheckOptimizeMemoryLoadsCseAndLicm(vulkan);
+  CheckWave64UniformDeduplication(vulkan);
+  CheckBranchlessRobustBufferLoads(vulkan);
+  CheckAlignedLoadBdaFastPath(vulkan);
   CheckWaveLdsWithoutBarrierBarrierCount();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();

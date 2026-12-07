@@ -12,5 +12,6 @@ bool               FoldDominatedBranchConditions(const BlockList& blocks);
 [[nodiscard]] bool ImpliesU1(Value premise, Value conclusion, uint32_t depth = 0);
 [[nodiscard]] bool ImpliesNotU1(Value premise, Value conclusion, uint32_t depth = 0);
 [[nodiscard]] bool SimplifyLaneMasks(const Program& program);
+[[nodiscard]] bool OptimizeMemoryLoads(Program& program);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

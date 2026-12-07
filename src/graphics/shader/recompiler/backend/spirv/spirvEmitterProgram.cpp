@@ -541,8 +541,309 @@ LdsSyncPlan BuildLdsSyncPlan(const EmitterState& state) {
 	return plan;
 }
 
+enum class HalfUniformKind : uint8_t { Never, Always, IfArg1, IfAllArgs };
+
+HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst& inst) {
+	using Op = IR::ValueOpcode;
+	const auto op = inst.GetOpcode();
+	switch (op) {
+		case Op::Ballot:
+		case Op::ReadFirstLane:
+		case Op::SubgroupReduceU32:
+		case Op::ConditionRef:
+		case Op::ReadRealtimeClock:
+		case Op::GetUserData:
+		case Op::GetShaderBase:
+		case Op::GetDispatchThreadExtent:
+		case Op::MeshDrawParameter:
+		case Op::TessellationBase:
+		case Op::GetSrtResource:
+		case Op::DataAppend:
+		case Op::DataConsume:
+		case Op::ReadConstBuffer: return HalfUniformKind::Always;
+		case Op::GetBuiltin: {
+			if (inst.NumArgs() < 1u) return HalfUniformKind::Never;
+			const auto kind = inst.Arg(0).Resolve();
+			if (kind.IsImmediate() && kind.GetType() == IR::Type::U32 &&
+			    (kind.U32() == static_cast<uint32_t>(IR::StageInputKind::WorkgroupId) ||
+			     kind.U32() == static_cast<uint32_t>(IR::StageInputKind::NumWorkgroups))) {
+				return HalfUniformKind::Always;
+			}
+			return HalfUniformKind::Never;
+		}
+		case Op::ReadLane:
+			return inst.NumArgs() >= 2u ? HalfUniformKind::IfArg1 : HalfUniformKind::Never;
+		case Op::Phi:
+			return inst.NumArgs() > 0u ? HalfUniformKind::IfAllArgs : HalfUniformKind::Never;
+		case Op::Identity:
+		case Op::UndefU1:
+		case Op::UndefU32:
+		case Op::GetBufferResource:
+		case Op::GetBufferResourceIndex:
+		case Op::GetAddressResource:
+		case Op::GetImageResource:
+		case Op::GetSamplerResource:
+		case Op::MakeImageAddress:
+		case Op::ReadConst:
+		case Op::BitCastU16F16:
+		case Op::BitCastF16U16:
+		case Op::BitCastU32F32:
+		case Op::BitCastF32U32:
+		case Op::BitCastU64F64:
+		case Op::BitCastF64U64:
+		case Op::ConvertU16U32:
+		case Op::ConvertU32U16:
+		case Op::ConvertU8U32:
+		case Op::ConvertU32U8:
+		case Op::ConvertF32F16:
+		case Op::ConvertF16F32:
+		case Op::ConvertS32F32:
+		case Op::ConvertU32F32:
+		case Op::ConvertF32S32:
+		case Op::ConvertF64S32:
+		case Op::ConvertF32F64:
+		case Op::ConvertF64F32:
+		case Op::ConvertF32U32:
+		case Op::ConvertF64U32:
+		case Op::CompositeConstructU64:
+		case Op::CompositeConstructU32x2:
+		case Op::CompositeConstructU32x3:
+		case Op::CompositeConstructF32x2:
+		case Op::CompositeConstructU32x4:
+		case Op::CompositeExtractU64:
+		case Op::CompositeExtractU32x2:
+		case Op::CompositeExtractU32x3:
+		case Op::CompositeExtractU32x4:
+		case Op::PackHalf2x16:
+		case Op::PackSnorm2x16:
+		case Op::PackUnorm2x16:
+		case Op::PackFloat2x16Rtz:
+		case Op::FPAbs32:
+		case Op::FPNeg32:
+		case Op::FPSaturate32:
+		case Op::BitFieldInsert:
+		case Op::BitFieldUExtract:
+		case Op::BitFieldSExtract:
+		case Op::SelectU1:
+		case Op::SelectU32:
+		case Op::SelectF32:
+		case Op::SelectF64:
+		case Op::IAdd32:
+		case Op::IAdd64:
+		case Op::ISub32:
+		case Op::ISub64:
+		case Op::IMul32:
+		case Op::UDiv32:
+		case Op::SMulHi:
+		case Op::UMulHi:
+		case Op::IAbs32:
+		case Op::ShiftLeftLogical32:
+		case Op::ShiftLeftLogical64:
+		case Op::ShiftRightLogical32:
+		case Op::ShiftRightLogical64:
+		case Op::ShiftRightArithmetic32:
+		case Op::ShiftRightArithmetic64:
+		case Op::BitwiseAnd32:
+		case Op::BitwiseAnd64:
+		case Op::BitwiseOr32:
+		case Op::BitwiseXor32:
+		case Op::BitwiseNot32:
+		case Op::BitReverse32:
+		case Op::BitCount32:
+		case Op::FindUMsb32:
+		case Op::FindILsb32:
+		case Op::SMin32:
+		case Op::UMin32:
+		case Op::SMax32:
+		case Op::UMax32:
+		case Op::SMinTri32:
+		case Op::UMinTri32:
+		case Op::SMaxTri32:
+		case Op::UMaxTri32:
+		case Op::SMedTri32:
+		case Op::UMedTri32:
+		case Op::SLessThan32:
+		case Op::SLessThan64:
+		case Op::SLessThanEqual64:
+		case Op::ULessThanEqual64:
+		case Op::UGreaterThanEqual64:
+		case Op::ULessThan32:
+		case Op::ULessThan64:
+		case Op::IEqual32:
+		case Op::IEqual64:
+		case Op::SLessThanEqual32:
+		case Op::ULessThanEqual32:
+		case Op::SGreaterThan32:
+		case Op::UGreaterThan32:
+		case Op::UGreaterThan64:
+		case Op::INotEqual32:
+		case Op::INotEqual64:
+		case Op::SGreaterThanEqual32:
+		case Op::UGreaterThanEqual32:
+		case Op::LogicalOr:
+		case Op::LogicalAnd:
+		case Op::LogicalXor:
+		case Op::LogicalNot:
+		case Op::FPOrdEqual32:
+		case Op::FPOrdEqual64:
+		case Op::FPOrdLessThanEqual64:
+		case Op::FPOrdGreaterThanEqual64:
+		case Op::FPOrdNotEqual64:
+		case Op::FPOrdLessThan64:
+		case Op::FPOrdGreaterThan64:
+		case Op::FPUnordEqual64:
+		case Op::FPUnordNotEqual64:
+		case Op::FPUnordLessThan64:
+		case Op::FPUnordGreaterThan64:
+		case Op::FPUnordLessThanEqual64:
+		case Op::FPUnordGreaterThanEqual64:
+		case Op::FPUnordEqual32:
+		case Op::FPOrdNotEqual32:
+		case Op::FPUnordNotEqual32:
+		case Op::FPOrdLessThan32:
+		case Op::FPUnordLessThan32:
+		case Op::FPOrdGreaterThan32:
+		case Op::FPUnordGreaterThan32:
+		case Op::FPOrdLessThanEqual32:
+		case Op::FPUnordLessThanEqual32:
+		case Op::FPOrdGreaterThanEqual32:
+		case Op::FPUnordGreaterThanEqual32:
+		case Op::FPIsNan32:
+		case Op::FPIsNan64:
+		case Op::FPCmpClass32:
+		case Op::FPCmpClass16:
+		case Op::FPAdd32:
+		case Op::FPSub32:
+		case Op::FPFma32:
+		case Op::FPMad32:
+		case Op::FPMul32:
+		case Op::FPAdd64:
+		case Op::FPMul64:
+		case Op::FPFma64:
+		case Op::FPRecip64:
+		case Op::FPMin32:
+		case Op::FPMax32:
+		case Op::FPMin64:
+		case Op::FPMax64:
+		case Op::FPMinTri32:
+		case Op::FPMaxTri32:
+		case Op::FPMedTri32:
+		case Op::FPRecip32:
+		case Op::FPRecipIFlag32:
+		case Op::FPRecipSqrt32:
+		case Op::FPSqrt:
+		case Op::FPSin:
+		case Op::FPCos:
+		case Op::FPExp2:
+		case Op::FPLog2:
+		case Op::FPLdexp:
+		case Op::FPRoundEven32:
+		case Op::FPFloor32:
+		case Op::FPCeil32:
+		case Op::FPTrunc32:
+		case Op::FPFloor64:
+		case Op::FPCeil64:
+		case Op::FPTrunc64:
+		case Op::FPFract32:
+		case Op::FPFract64:
+		case Op::LoadDeviceAddressU32:
+		case Op::ImageQueryDimensions:
+		case Op::ImageQueryLod:
+		case Op::ImageSampleRaw:
+		case Op::ImageGatherRaw: return HalfUniformKind::IfAllArgs;
+		case Op::LoadBufferU8:
+		case Op::LoadBufferU16:
+		case Op::LoadBufferU32:
+		case Op::LoadBufferU32x2:
+		case Op::LoadBufferU32x3:
+		case Op::LoadBufferU32x4: {
+			const auto idx = inst.Flags<IR::MemoryFlags>().index;
+			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
+			const auto& mem = state.program.memory_info[idx];
+			if (mem.kind != IR::ResourceKind::Buffer || mem.coherent ||
+			    mem.resource >= state.program.info.buffers.size()) {
+				return HalfUniformKind::Never;
+			}
+			const auto& buf = state.program.info.buffers[mem.resource];
+			if (buf.indirect_root == mem.resource || (buf.packed_stride & (1u << 20u)) != 0u) {
+				return HalfUniformKind::Never;
+			}
+			return HalfUniformKind::IfAllArgs;
+		}
+		case Op::LoadAddressU8:
+		case Op::LoadAddressU16:
+		case Op::LoadAddressU32: {
+			const auto idx = inst.Flags<IR::MemoryFlags>().index;
+			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
+			const auto& mem = state.program.memory_info[idx];
+			if (op == Op::LoadAddressU32 && mem.kind == IR::ResourceKind::ScalarAddress) {
+				return HalfUniformKind::Always;
+			}
+			if (!mem.coherent &&
+			    (mem.kind == IR::ResourceKind::Global || mem.kind == IR::ResourceKind::Flat)) {
+				return HalfUniformKind::IfAllArgs;
+			}
+			return HalfUniformKind::Never;
+		}
+		case Op::ImageRead: {
+			const auto idx = inst.Flags<IR::MemoryFlags>().index;
+			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
+			return state.program.memory_info[idx].coherent ? HalfUniformKind::Never
+			                                               : HalfUniformKind::IfAllArgs;
+		}
+		default: return HalfUniformKind::Never;
+	}
+}
+
+std::unordered_set<const IR::Inst*> ComputeHalfInvariantInsts(const EmitterState& state) {
+	std::unordered_set<const IR::Inst*> uniform;
+	if (state.lane_count != 2u || state.program.dispatcher_fallback) {
+		return uniform;
+	}
+	std::vector<std::pair<const IR::Inst*, HalfUniformKind>> candidates;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			const auto kind = ClassifyHalfUniformity(state, inst);
+			if (kind != HalfUniformKind::Never) {
+				uniform.insert(&inst);
+				if (kind != HalfUniformKind::Always) {
+					candidates.emplace_back(&inst, kind);
+				}
+			}
+		}
+	}
+	const auto is_val_uniform = [&](IR::Value v) {
+		const auto* def = v.Resolve().TryInstruction();
+		return def == nullptr || uniform.contains(def);
+	};
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (const auto& [inst, kind]: candidates) {
+			if (!uniform.contains(inst)) continue;
+			bool ok = true;
+			if (kind == HalfUniformKind::IfArg1) {
+				ok = is_val_uniform(inst->Arg(1));
+			} else {
+				for (size_t i = 0; i < inst->NumArgs(); ++i) {
+					if (!is_val_uniform(inst->Arg(i))) {
+						ok = false;
+						break;
+					}
+				}
+			}
+			if (!ok) {
+				uniform.erase(inst);
+				changed = true;
+			}
+		}
+	}
+	return uniform;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, const LdsSyncPlan& lds_sync,
+               const std::unordered_set<const IR::Inst*>& uniform_insts,
                EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
@@ -569,6 +870,12 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, const LdsSyncPlan&
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
 			ctx.state.lane_half = half;
+			if (half != 0 && uniform_insts.contains(&inst)) {
+				if (inst.Definition(0) != 0) {
+					lane.Define(inst, ctx.Result(inst));
+				}
+				continue;
+			}
 			if (half == 0 || (inst.GetOpcode() != IR::ValueOpcode::Barrier &&
 			                  inst.GetOpcode() != IR::ValueOpcode::StoreCompletion &&
 			                  inst.GetOpcode() != IR::ValueOpcode::DataCacheInvalidate &&
@@ -599,14 +906,16 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 }
 
 void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) {
-	const auto& program = ctx.state.program;
+	const auto&             program       = ctx.state.program;
+	const auto              uniform_insts = ComputeHalfInvariantInsts(ctx.state);
 	StructuredFunctionState structured;
 	ctx.state.builder.AddFunction(spv::OpBranch, program.blocks.front()->Definition());
 	for (size_t index = 0; index < program.blocks.size(); index++) {
 		const auto* block = program.blocks[index];
-		EmitBlock(ctx, block, lds_sync, [&](ValueEmitContext& lane, const IR::Inst& inst) {
-			EmitStructuredInstruction(lane, structured, inst);
-		});
+		EmitBlock(ctx, block, lds_sync, uniform_insts,
+		          [&](ValueEmitContext& lane, const IR::Inst& inst) {
+			          EmitStructuredInstruction(lane, structured, inst);
+		          });
 		structured.block_exit_labels.emplace(block, ctx.state.current_label);
 		EmitStructuredTerminator(ctx, block);
 	}
@@ -615,12 +924,14 @@ void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) 
 
 void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
                             const LdsSyncPlan& lds_sync) {
-	auto&       state = ctx.state;
-	const auto* entry = state.program.blocks.front();
+	auto&                                     state = ctx.state;
+	const auto*                               entry = state.program.blocks.front();
+	const std::unordered_set<const IR::Inst*> no_uniform;
 	state.builder.AddFunction(spv::OpBranch, entry->Definition());
-	EmitBlock(ctx, entry, lds_sync, [&](ValueEmitContext& lane, const IR::Inst& inst) {
-		EmitDispatcherInstruction(lane, dispatcher, inst);
-	});
+	EmitBlock(ctx, entry, lds_sync, no_uniform,
+	          [&](ValueEmitContext& lane, const IR::Inst& inst) {
+		          EmitDispatcherInstruction(lane, dispatcher, inst);
+	          });
 	const auto initial_pc     = EmitDispatcherNextPc(ctx, dispatcher, entry);
 	const auto initial_parent = state.current_label;
 	state.builder.AddFunction(spv::OpBranch, dispatcher.header_label);
@@ -652,7 +963,7 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 	                                     ConstantU32(state, UINT32_MAX), dispatcher.select_label};
 
 	for (size_t index = 1; index < state.program.blocks.size(); index++) {
-		EmitBlock(ctx, state.program.blocks[index], lds_sync,
+		EmitBlock(ctx, state.program.blocks[index], lds_sync, no_uniform,
 		          [&](ValueEmitContext& lane, const IR::Inst& inst) {
 			          EmitDispatcherInstruction(lane, dispatcher, inst);
 		          });

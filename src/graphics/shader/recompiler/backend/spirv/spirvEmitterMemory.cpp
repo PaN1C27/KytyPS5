@@ -282,26 +282,124 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	});
 }
 
+bool IsStaticallyAligned4(IR::Value value, std::vector<const IR::Inst*>& visited_phis,
+                          uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value.IsEmpty()) {
+		return false;
+	}
+	if (value.IsImmediate()) {
+		return value.GetType() == IR::Type::U32 && (value.U32() & 3u) == 0u;
+	}
+	if (depth >= 12u) {
+		return false;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	using Op = IR::ValueOpcode;
+	switch (inst->GetOpcode()) {
+		case Op::IAdd32:
+		case Op::ISub32:
+		case Op::BitwiseOr32:
+		case Op::BitwiseXor32:
+			return IsStaticallyAligned4(inst->Arg(0), visited_phis, depth + 1u) &&
+			       IsStaticallyAligned4(inst->Arg(1), visited_phis, depth + 1u);
+		case Op::BitwiseAnd32:
+		case Op::IMul32:
+			return IsStaticallyAligned4(inst->Arg(0), visited_phis, depth + 1u) ||
+			       IsStaticallyAligned4(inst->Arg(1), visited_phis, depth + 1u);
+		case Op::ShiftLeftLogical32: {
+			const auto shift = inst->Arg(1).Resolve();
+			if (shift.IsImmediate() && shift.GetType() == IR::Type::U32 && shift.U32() >= 2u &&
+			    shift.U32() < 32u) {
+				return true;
+			}
+			return IsStaticallyAligned4(inst->Arg(0), visited_phis, depth + 1u);
+		}
+		case Op::SelectU32:
+			return IsStaticallyAligned4(inst->Arg(1), visited_phis, depth + 1u) &&
+			       IsStaticallyAligned4(inst->Arg(2), visited_phis, depth + 1u);
+		case Op::Phi: {
+			if (depth >= 6u || inst->NumArgs() == 0u || inst->NumArgs() > 4u) {
+				return false;
+			}
+			if (std::ranges::find(visited_phis, inst) != visited_phis.end()) {
+				return true;
+			}
+			visited_phis.push_back(inst);
+			bool has_base = false;
+			bool all_ok   = true;
+			for (size_t i = 0; i < inst->NumArgs(); ++i) {
+				const auto arg = inst->Arg(i).Resolve();
+				const auto* ai = arg.TryInstruction();
+				const bool  is_visited =
+				    ai != nullptr && std::ranges::find(visited_phis, ai) != visited_phis.end();
+				if (is_visited) {
+					continue;
+				}
+				if (!IsStaticallyAligned4(arg, visited_phis, depth + 1u)) {
+					all_ok = false;
+					break;
+				}
+				has_base = true;
+			}
+			visited_phis.pop_back();
+			return all_ok && has_base;
+		}
+		default: return false;
+	}
+}
+
+bool IsGuestAddressAligned4(const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	if ((mem.offset & 3u) != 0u) {
+		return false;
+	}
+	std::vector<const IR::Inst*> visited_phis;
+	if (mem.address_is_full) {
+		return IsStaticallyAligned4(inst.Arg(1), visited_phis);
+	}
+	const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+	if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetAddressResource ||
+	    handle->NumArgs() != 2u) {
+		return false;
+	}
+	return IsStaticallyAligned4(handle->Arg(0), visited_phis) &&
+	       IsStaticallyAligned4(inst.Arg(1), visited_phis);
+}
+
 uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
-                 bool coherent = false) {
+                 bool coherent = false, bool aligned4 = false) {
 	auto& state = ctx.state;
 	return EmitValueOrZeroIfCondition(state, active, [&]() {
+		if (aligned4) {
+			const auto word = LoadBdaDword(ctx, address, coherent);
+			return bits == 32u
+			           ? word
+			           : Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,
+			                    ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
+		}
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address,
 		                            ConstantU64(state, ~uint64_t {3}));
 		const auto first   = LoadBdaDword(ctx, aligned, coherent);
 		const auto byte =
 		    Binary(state, spv::OpBitwiseAnd, TypeU32(state),
 		           Unary(state, spv::OpUConvert, TypeU32(state), address), ConstantU32(state, 3));
+		const auto shift =
+		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte, ConstantU32(state, 3));
+		if (bits == 8u) {
+			return Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+			              Binary(state, spv::OpShiftRightLogical, TypeU32(state), first, shift),
+			              ConstantU32(state, 0xffu));
+		}
 		const auto crosses =
-		    bits == 8u ? ConstantBool(state, false)
-		               : Binary(state, bits == 16u ? spv::OpUGreaterThan : spv::OpINotEqual,
-		                        TypeBool(state), byte, ConstantU32(state, bits == 16u ? 2u : 0u));
+		    Binary(state, bits == 16u ? spv::OpUGreaterThan : spv::OpINotEqual, TypeBool(state),
+		           byte, ConstantU32(state, bits == 16u ? 2u : 0u));
 		const auto second = EmitValueOrZeroIfCondition(state, crosses, [&]() {
 			return LoadBdaDword(ctx, Binary(state, spv::OpIAdd, TypeU64(state), aligned,
 			                                ConstantU64(state, sizeof(uint32_t))), coherent);
 		});
-		const auto shift =
-		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte, ConstantU32(state, 3));
 		const auto upper_shift =
 		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
 		           Binary(state, spv::OpBitwiseAnd, TypeU32(state),
@@ -314,7 +412,7 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 		           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), second, upper_shift));
 		return bits == 32u ? merged
 		                   : Binary(state, spv::OpBitwiseAnd, TypeU32(state), merged,
-		                            ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
+		                            ConstantU32(state, 0xffffu));
 	});
 }
 
@@ -478,7 +576,27 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	    [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
 
+bool CanEmitBranchlessStorageBufferLoad(const EmitterState& state, const IR::MemoryInfo& mem) {
+	return state.profile.robust_buffer_access && mem.kind == IR::ResourceKind::Buffer &&
+	       !mem.coherent && !mem.formatted && mem.resource < state.program.info.buffers.size() &&
+	       state.program.info.buffers[mem.resource].indirect_root != mem.resource &&
+	       !IsEmptyIndirectBufferCandidate(state, mem.resource);
+}
+
 uint32_t LoadWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) {
+	if (CanEmitBranchlessStorageBufferLoad(ctx.state, mem)) {
+		auto&      state         = ctx.state;
+		const auto exec          = ctx.Arg(inst, inst.NumArgs() - 1);
+		const auto always_active = exec == ConstantBool(state, true);
+		const auto resource      = PrepareMemoryResourceAccess(state, mem);
+		const auto raw_index     = DwordIndex(ctx, inst, mem, resource.byte_offset, resource.stride);
+		if (always_active) {
+			return LoadWordInBounds(ctx, resource, raw_index);
+		}
+		const auto index  = Select(state, TypeU32(state), exec, raw_index, ConstantU32(state, 0));
+		const auto loaded = LoadWordInBounds(ctx, resource, index);
+		return Select(state, TypeU32(state), exec, loaded, ConstantU32(state, 0));
+	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		return LoadWordPrepared(ctx, inst, mem, resource);
@@ -530,6 +648,20 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 
 uint32_t LoadSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem,
                      uint32_t bits) {
+	if (CanEmitBranchlessStorageBufferLoad(ctx.state, mem)) {
+		auto&      state         = ctx.state;
+		const auto exec          = ctx.Arg(inst, inst.NumArgs() - 1);
+		const auto always_active = exec == ConstantBool(state, true);
+		const auto resource      = PrepareMemoryResourceAccess(state, mem);
+		const auto raw_address = ByteAddress(ctx, inst, mem, resource.byte_offset, resource.stride);
+		const auto address =
+		    always_active ? raw_address
+		                  : Select(state, TypeU32(state), exec, raw_address, ConstantU32(state, 0));
+		const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address,
+		                          ConstantU32(state, std::countr_zero(resource.element_bits / 8u)));
+		const auto loaded = LoadSubwordInBounds(ctx, resource, address, index, bits);
+		return always_active ? loaded : Select(state, TypeU32(state), exec, loaded, ConstantU32(state, 0));
+	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		return LoadSubwordPrepared(ctx, inst, mem, resource, bits);
@@ -1444,6 +1576,23 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 		                          result, function, args);
 		return result;
 	}
+	if (CanEmitBranchlessStorageBufferLoad(state, mem)) {
+		const auto              exec          = ctx.Arg(inst, inst.NumArgs() - 1);
+		const auto              always_active = exec == ConstantBool(state, true);
+		const auto              resource      = PrepareMemoryResourceAccess(state, mem);
+		const auto              zero          = ConstantU32(state, 0);
+		std::array<uint32_t, 4> values {};
+		for (uint32_t component = 0; component < components; ++component) {
+			const auto raw_index = DwordIndex(ctx, inst, RebaseRawComponent(mem, component),
+			                                  resource.byte_offset, resource.stride);
+			const auto index =
+			    always_active ? raw_index : Select(state, TypeU32(state), exec, raw_index, zero);
+			const auto loaded = LoadWordInBounds(ctx, resource, index);
+			values[component] =
+			    always_active ? loaded : Select(state, TypeU32(state), exec, loaded, zero);
+		}
+		return ConstructU32Composite(state, components, values);
+	}
 	return EmitValueOrDefaultIfCondition(
 	    state, ctx.Arg(inst, inst.NumArgs() - 1), TypeU32Composite(state, components),
 	    ConstantU32CompositeZero(state, components), [&]() {
@@ -2278,7 +2427,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	else if (address_info.access == IR::AddressAccess::Read &&
 	         mem.kind != IR::ResourceKind::Scratch)
 		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
-		                address_info.data_bits, mem.coherent);
+		                address_info.data_bits, mem.coherent, IsGuestAddressAligned4(inst, mem));
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
 	else if (inst.GetType() == IR::Type::U16)
