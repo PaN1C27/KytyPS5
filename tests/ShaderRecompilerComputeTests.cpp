@@ -42071,9 +42071,13 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
               "indirect buffer loads emitted call-site selection blocks in main");
       Require(test.name, "indirect load function scope", functions.size() == profiles.size() && inline_reads == 0u,
               "an indirect load profile was unused, missing or still emitted inline");
+      const u32 wg_threads = std::max(test.compute_info.threads_num[0], 1u) *
+                             std::max(test.compute_info.threads_num[1], 1u) *
+                             std::max(test.compute_info.threads_num[2], 1u);
+      const u32 halves = (wave == 64u && vulkan.SubgroupSize() == 32u && wg_threads != 64u) ? 2u : 1u;
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
-                    profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
+                    profile.calls == profile.uses * halves &&
                     profile.reads == (name.ends_with("_formatted") ? profile.components : std::min(profile.components, 2u)),
                 "indirect load helpers duplicated definitions, calls or component reads");
       auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
@@ -42329,7 +42333,7 @@ void CheckCoalescedIndirectBufferMultiPageAndCompileTime(VulkanHarness &vulkan) 
       offset += words.size();
     }
     Require(bench.name, "indirect helper call count",
-            indirect_calls == (vulkan.SubgroupSize() == 32u ? 1008u : 504u),
+            indirect_calls == 504u,
             "benchmark did not emit indirect buffer helper calls");
     auto buffer = vulkan.CreateStorageBuffer(bench.name, bench.initial, bench.initial.size(), true);
     const auto t2 = std::chrono::steady_clock::now();
@@ -44897,7 +44901,10 @@ TestCase ScalarBufferFromLoopReadlane(u32 wave_size) {
                    0x44444444u, 0x55555555u, 0x66666666u, 0x77777777u,
                    0, 0, 0, 0};
   test.bda_mappings = {{GuestBase, 512}};
-  test.required_spirv = {"get_bda_pointer", "OpLoopMerge", "OpGroupNonUniformShuffle"};
+  test.required_spirv = {"get_bda_pointer", "OpLoopMerge"};
+  if (wave_size == 32u) {
+    test.required_spirv.push_back("OpGroupNonUniformShuffle");
+  }
   test.forbidden_spirv = {"flattened_srt"};
   test.opcodes = {O::V_LSHLREV_B32, O::BUFFER_LOAD_DWORD, O::S_MOV_B32,
                   O::S_MOV_B64, O::S_LOAD_DWORDX8, O::S_BUFFER_LOAD_DWORDX4,
@@ -47033,6 +47040,258 @@ void CheckWave64UniformDeduplication(VulkanHarness &vulkan) {
   RunCase(&vulkan, test);
 }
 
+TestCase Wave64Workgroup64x1x1CrossHalfOps() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // v1 = v0 + 100
+  AppendVMovU32(&code, 1, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  // Cross-half V_READLANE_B32: s8 = lane 45 (145), s9 = lane 12 (112)
+  AppendVop3(&code, 0x360, 8, Vgpr(1), InlineU32(45));
+  AppendVop3(&code, 0x360, 9, Vgpr(1), InlineU32(12));
+  // v2 = 0
+  AppendVMovU32(&code, 2, 0);
+  // Save EXEC into s[10:11]
+  code.push_back(EncodeSop1(0x04, 10, 126));
+  // vcc = (36 < v0) -> lanes 37..63 active (warp 0 all 0, warp 1 bits 5..31)
+  code.push_back(EncodeVopc(0xc1, InlineU32(36), 0));
+  code.push_back(EncodeSop1(0x03, 14, 106)); // s14 = vcc_lo (0)
+  code.push_back(EncodeSop1(0x03, 15, 107)); // s15 = vcc_hi (0xffffffe0)
+  // EXEC = vcc; s12 = readfirstlane(v1) -> 137 (first active lane is in warp 1!)
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  code.push_back(EncodeVop1(0x02, 12, Vgpr(1)));
+  // Divergent-across-halves S_CBRANCH_EXECZ (warp 0 empty, warp 1 active): must NOT skip!
+  const size_t skip_branch = code.size();
+  code.push_back(0u);
+  AppendVMovLiteral(&code, 3, 1000u);
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(1), 3)); // v2 = 1100 + lane (for lanes 37..63)
+  code[skip_branch] =
+      EncodeSopp(0x08, static_cast<u32>(code.size() - skip_branch - 1u));
+  // Restore EXEC
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  // Second V_READFIRSTLANE_B32 with first active lane 5 (warp 0)
+  code.push_back(EncodeVopc(0xc1, InlineU32(4), 0));
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  code.push_back(EncodeVop1(0x02, 13, Vgpr(1))); // s13 = 105
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  // Uniform scalar loop: s20 = 0..5, s21 += 7 -> 35 (S_CBRANCH_SCC1 skips cross-warp vote)
+  code.push_back(EncodeSMovB32(20, InlineU32(0)));
+  code.push_back(EncodeSMovB32(21, InlineU32(0)));
+  const size_t loop_head = code.size();
+  code.push_back(EncodeSop2(0x00, 21, 21, InlineU32(7)));
+  code.push_back(EncodeSop2(0x00, 20, 20, InlineU32(1)));
+  code.push_back(EncodeSopc(0x0a, 20, InlineU32(5)));
+  const int32_t back =
+      static_cast<int32_t>(loop_head) - static_cast<int32_t>(code.size()) - 1;
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(back)));
+  // Store all 8 outputs across all 64 lanes
+  AppendStoreSgprAtLaneDwordOffset(&code, 8, 0, 0);
+  AppendStoreSgprAtLaneDwordOffset(&code, 9, 0, 64);
+  AppendStoreSgprAtLaneDwordOffset(&code, 12, 0, 128);
+  AppendStoreSgprAtLaneDwordOffset(&code, 13, 0, 192);
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 256);
+  AppendStoreSgprAtLaneDwordOffset(&code, 14, 0, 320);
+  AppendStoreSgprAtLaneDwordOffset(&code, 15, 0, 384);
+  AppendStoreSgprAtLaneDwordOffset(&code, 21, 0, 448);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64Workgroup64x1x1CrossHalfOps";
+  test.code = std::move(code);
+  test.initial.resize(512, 0);
+  test.expected.insert(test.expected.end(), 64, 145u);
+  test.expected.insert(test.expected.end(), 64, 112u);
+  test.expected.insert(test.expected.end(), 64, 137u);
+  test.expected.insert(test.expected.end(), 64, 105u);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(lane >= 37u ? 1100u + lane : 0u);
+  }
+  test.expected.insert(test.expected.end(), 64, 0u);
+  test.expected.insert(test.expected.end(), 64, 0xffffffe0u);
+  test.expected.insert(test.expected.end(), 64, 35u);
+  test.opcodes = {O::V_MOV_B32,        O::V_ADD_NC_U32,       O::V_READLANE_B32,
+                  O::S_MOV_B64,        O::V_CMP_LT_U32,       O::S_MOV_B32,
+                  O::V_READFIRSTLANE_B32, O::S_CBRANCH_EXECZ, O::S_ADD_U32,
+                  O::S_CMP_LT_U32,     O::S_CBRANCH_SCC1,     O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"LocalSize 64 1 1"};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase Wave64Workgroup8x8x1AndIntraHalfOps() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // v0 = lid.x (0..7), v1 = lid.y (0..7); linear v2 = (v1 << 3) | v0 (0..63), v3 = v2 + 100
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(3), 1));
+  code.push_back(EncodeVop2(0x1c, 2, Vgpr(0), 2));
+  AppendVMovU32(&code, 3, 100);
+  code.push_back(EncodeVop2(0x25, 3, Vgpr(2), 3));
+  // V_DPP row_shr:1 with bound_ctrl=1 (zeroes lane % 16 == 0)
+  AppendVMovU32(&code, 4, 0);
+  code.push_back(EncodeVop1(0x01, 4, 250));
+  code.push_back(EncodeVop1Dpp(3, 0x111u, 0xfu, 0xfu) | (1u << 19u));
+  // V_PERMLANE16_B32 swapping neighbor lane^1 within each 16-lane row
+  AppendSMovLiteral(&code, 0, 0x67452301u);
+  AppendSMovLiteral(&code, 1, 0xefcdab89u);
+  AppendVMovU32(&code, 5, 0);
+  AppendVop3(&code, 0x377, 5, Vgpr(3), 0, 1, 0, 0);
+  // DS_BPERMUTE_B32: v17 = ((v2 ^ 31) << 2), ds_bpermute_b32 v6, v17, v3
+  code.push_back(EncodeVop2(0x1d, 17, InlineU32(31), 2));
+  code.push_back(EncodeVop2(0x1a, 17, InlineU32(2), 17));
+  code.push_back(0xdacc0000u);
+  code.push_back(0x06000311u);
+  // DS_PERMUTE_B32: v18 = ((v2 ^ 15) << 2), ds_permute_b32 v7, v18, v3
+  code.push_back(EncodeVop2(0x1d, 18, InlineU32(15), 2));
+  code.push_back(EncodeVop2(0x1a, 18, InlineU32(2), 18));
+  code.push_back(0xdac80000u);
+  code.push_back(0x07000312u);
+  // Store v2, v4, v5, v6, v7 at linear lane index v2
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 2, 0);
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 2, 64);
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 2, 128);
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 2, 192);
+  AppendStoreVgprAtLaneDwordOffset(&code, 7, 2, 256);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64Workgroup8x8x1AndIntraHalfOps";
+  test.code = std::move(code);
+  test.initial.resize(320, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(lane);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back((lane % 16u) == 0u ? 0u : 100u + lane - 1u);
+  }
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(100u + (lane ^ 1u));
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(100u + (lane ^ 31u));
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(100u + (lane ^ 15u));
+  test.opcodes = {O::V_LSHLREV_B32,    O::V_OR_B32,         O::V_MOV_B32,
+                  O::V_ADD_NC_U32,     O::S_MOV_B32,        O::V_PERMLANE16_B32,
+                  O::V_XOR_B32,        O::DS_BPERMUTE_B32,  O::DS_PERMUTE_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"LocalSize 8 8 1", "OpGroupNonUniformShuffle"};
+  test.forbidden_spirv = {"OpControlBarrier"};
+  test.compute_info.threads_num[0] = 8;
+  test.compute_info.threads_num[1] = 8;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 2;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase Wave64WorkgroupLdsLockstepAndInt64Atomics() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // 1. Lockstep LDS cross-half write -> read WITHOUT S_BARRIER:
+  //    lds[v0 * 4] = 1000 + v0; v4 = lds[(v0 ^ 32) * 4]
+  AppendVMovLiteral(&code, 1, 1000u);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0)); // v2 = v0 * 4
+  code.push_back(EncodeDs0(0x0d, 0));
+  code.push_back(EncodeDs1(0, 1, 2)); // ds_write_b32 v2, v1
+  code.push_back(EncodeVop2(0x1d, 3, InlineU32(32), 0));
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 3)); // v3 = (v0 ^ 32) * 4
+  code.push_back(EncodeDs0(0x36, 0));
+  code.push_back(EncodeDs1(4, 0, 3)); // ds_read_b32 v4, v3 (no S_BARRIER!)
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+
+  // 2. Initialize 64-bit LDS slot at byte offset 256 to 0 (lane 0), then S_BARRIER
+  AppendVMovU32(&code, 5, 0);
+  AppendVMovU32(&code, 6, 0);
+  AppendVMovU32(&code, 7, 0);
+  code.push_back(EncodeSop1(0x04, 10, 126));
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 0));
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  code.push_back(EncodeDs0(0x4d, 256));
+  code.push_back(EncodeDs1(0, 5, 7)); // ds_write_b64 at 256 = 0
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  code.push_back(EncodeSopp(0x0a, 0)); // s_barrier
+
+  // 3. Write sentinel 0x5a5a0000 + v0 into lds[v0 * 4] BEFORE cross-half wave64 ops,
+  //    then run DS_MAX_RTN_U64 + cross-half V_READFIRSTLANE_B32 & V_READLANE_B32
+  //    to prove wave64_shared is at a disjoint explicit offset and never corrupts LDS[0..63].
+  AppendVMovLiteral(&code, 8, 0x5a5a0000u);
+  code.push_back(EncodeVop2(0x25, 8, Vgpr(0), 8));
+  code.push_back(EncodeDs0(0x0d, 0));
+  code.push_back(EncodeDs1(0, 8, 2)); // ds_write_b32 v2, v8
+  // 64-bit atomic max at byte offset 256: value = (1ull << 32) | v0 -> final max = (1ull << 32) | 63
+  code.push_back(EncodeVop1(0x01, 10, Vgpr(0)));
+  AppendVMovU32(&code, 11, 1);
+  code.push_back(EncodeDs0(0x68, 256));
+  code.push_back(EncodeDs1(12, 10, 7)); // ds_max_rtn_u64 v[12:13], v7, v[10:11] offset:256
+  // Cross-half readfirstlane (lane 41) & readlane (lane 50) using wave64_shared
+  code.push_back(EncodeVopc(0xc1, InlineU32(40), 0));
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  code.push_back(EncodeVop1(0x02, 16, Vgpr(8))); // s16 = 0x5a5a0029
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  AppendVop3(&code, 0x360, 17, Vgpr(8), InlineU32(50)); // s17 = 0x5a5a0032
+  code.push_back(EncodeSopp(0x0a, 0)); // s_barrier
+  // Read back lds[v0 * 4] sentinel AND lds_qword[256] atomic result
+  code.push_back(EncodeDs0(0x36, 0));
+  code.push_back(EncodeDs1(14, 0, 2)); // ds_read_b32 v14, v2
+  code.push_back(EncodeDs0(0x76, 256));
+  code.push_back(EncodeDs1(16, 0, 7)); // ds_read_b64 v[16:17], v7 offset:256
+
+  AppendStoreVgprAtLaneDwordOffset(&code, 14, 0, 64);
+  AppendStoreVgprAtLaneDwordOffset(&code, 16, 0, 128);
+  AppendStoreVgprAtLaneDwordOffset(&code, 17, 0, 192);
+  AppendStoreSgprAtLaneDwordOffset(&code, 16, 0, 256);
+  AppendStoreSgprAtLaneDwordOffset(&code, 17, 0, 320);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupLdsLockstepAndInt64Atomics";
+  test.code = std::move(code);
+  test.initial.resize(384, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(1000u + (lane ^ 32u));
+  for (u32 lane = 0; lane < 64u; ++lane) test.expected.push_back(0x5a5a0000u + lane);
+  test.expected.insert(test.expected.end(), 64, 63u);
+  test.expected.insert(test.expected.end(), 64, 1u);
+  test.expected.insert(test.expected.end(), 64, 0x5a5a0029u);
+  test.expected.insert(test.expected.end(), 64, 0x5a5a0032u);
+  test.opcodes = {O::V_MOV_B32,        O::V_ADD_NC_U32,       O::V_LSHLREV_B32,
+                  O::DS_WRITE_B32,     O::V_XOR_B32,          O::DS_READ_B32,
+                  O::S_MOV_B64,        O::V_CMP_EQ_U32,       O::DS_WRITE_B64,
+                  O::S_BARRIER,        O::DS_MAX_RTN_U64,     O::V_CMP_LT_U32,
+                  O::V_READFIRSTLANE_B32, O::V_READLANE_B32,  O::DS_READ_B64,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"LocalSize 64 1 1", "WorkgroupMemoryExplicitLayoutKHR", "Aliased"};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.lds_size_dwords = 128;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+  const auto check_spv = [&](const TestCase &test, const std::vector<const char *> &must_have) {
+    const auto compiled = CompileCase(test, 32u);
+    std::string text;
+    Require(test.name, "wave64 workgroup disassembly",
+            tools.Disassemble(compiled.spirv, &text), "failed to disassemble SPIR-V");
+    for (const char *needle : must_have) {
+      Require(test.name, "wave64 workgroup SPIR-V", text.find(needle) != std::string::npos,
+              std::string("missing expected SPIR-V token: ") + needle);
+    }
+    RunCase(&vulkan, test);
+  };
+  check_spv(Wave64Workgroup64x1x1CrossHalfOps(),
+            {"LocalSize 64 1 1", "wave64_shared", "wave64_readfirstlane_u32", "wave64_shuffle_u32"});
+  check_spv(Wave64Workgroup8x8x1AndIntraHalfOps(), {"LocalSize 8 8 1"});
+  check_spv(Wave64WorkgroupLdsLockstepAndInt64Atomics(),
+            {"LocalSize 64 1 1", "WorkgroupMemoryExplicitLayoutKHR", "Aliased", "wave64_shared"});
+}
+
 void CheckBranchlessRobustBufferLoads(VulkanHarness &vulkan) {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -47279,9 +47538,13 @@ TestCase WaveLdsWithoutBarrier(u32 wave_size, bool storage_lds = false) {
                   O::V_LSHLREV_B32,
                   O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
-  // ScopeSubgroup(3), ScopeSubgroup(3), AcquireRelease(8)|Workgroup(256)/Uniform(64).
-  test.required_spirv = {storage_lds ? "OpControlBarrier %uint_3 %uint_3 %uint_72"
-                                     : "OpControlBarrier %uint_3 %uint_3 %uint_264"};
+  // Wave32 uses ScopeSubgroup(3); Wave64 on Wave32 (2-warp workgroup) uses ScopeWorkgroup(2).
+  if (wave_size == 32u) {
+    test.required_spirv = {storage_lds ? "OpControlBarrier %uint_3 %uint_3 %uint_72"
+                                       : "OpControlBarrier %uint_3 %uint_3 %uint_264"};
+  } else {
+    test.required_spirv = {"OpControlBarrier ", storage_lds ? "%uint_72" : "%uint_264"};
+  }
   test.ir_counts = {{"Barrier", 0}};
   test.compute_info.threads_num[0] = wave_size;
   test.compute_info.threads_num[1] = 1;
@@ -47364,7 +47627,15 @@ void CheckWaveLdsWithoutBarrierBarrierCount() {
       std::string text;
       Require(test.name, "disassembly", tools.Disassemble(compiled.spirv, &text),
               "failed to disassemble barrierless LDS shader");
-      // Exactly 3 subgroup barriers: write->read, read->write, write->read (0 between consecutive reads).
+      // Exactly 3 LDS barriers: write->read, read->write, write->read (0 between consecutive reads).
+      const char *expected_bar =
+          wave_size == 64u
+              ? (storage_lds ? "OpControlBarrier %uint_2 %uint_2 %uint_72"
+                             : "OpControlBarrier %uint_2 %uint_2 %uint_264")
+              : (storage_lds ? "OpControlBarrier %uint_3 %uint_3 %uint_72"
+                             : "OpControlBarrier %uint_3 %uint_3 %uint_264");
+      Require(test.name, "LDS barrier scope", text.find(expected_bar) != std::string::npos,
+              std::string("missing expected barrier: ") + expected_bar);
       Require(test.name, "subgroup LDS barrier count",
               CountText(text, "OpControlBarrier ") == 3u,
               "expected 3 subgroup LDS barriers without extra barriers between consecutive reads");
@@ -47654,7 +47925,11 @@ TestCase BufferWorkgroupPublication(u32 wave_size, bool dlc_only = false,
   if (store_completion) {
     test.opcodes.push_back(O::S_WAITCNT_VSCNT);
     test.opcodes.push_back(O::S_LSHL_B64);
-    test.required_spirv.push_back("OpControlBarrier %uint_3 %uint_1 %uint_2116");
+    if (wave_size == 32u) {
+      test.required_spirv.push_back("OpControlBarrier %uint_3 %uint_1 %uint_2116");
+    } else {
+      test.required_spirv.push_back("%uint_1 %uint_2116");
+    }
   }
   test.compute_info.threads_num[0] = wave_size;
   test.compute_info.threads_num[1] = 1;
@@ -49598,7 +49873,7 @@ void CheckDynamicSampleOffsets(VulkanHarness &vulkan, u32 wave_size) {
   auto compiled = CompileCase(test, vulkan.SubgroupSize());
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
   std::string text;
-  const auto halves = wave_size > vulkan.SubgroupSize() ? 2u : 1u;
+  const auto halves = 1u;
   Require(test.name, "direct dynamic offset", tools.Disassemble(compiled.spirv, &text) &&
               CountText(text, "OpImageSampleExplicitLod") == halves &&
               CountText(text, "OpBitFieldSExtract %int") == 2u * halves,
@@ -50321,7 +50596,7 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
                 "format geometry duplicated, emitted control-flow switches or acquired memory accesses");
         Require(test.name, "one shared indirect store per virtual half",
                 std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
-                    (wave > vulkan.SubgroupSize() ? 2 : 1),
+                    1,
                 "formatted identity lowering duplicated the store per descriptor");
         Require(test.name, "shared formatted payload read", bda_calls <= 12u,
                 "formatted source load duplicated BDA reads per format or component");
@@ -50740,7 +51015,14 @@ void CheckGuardedWaterfallBufferRecords(VulkanHarness &vulkan) {
     test.decoded_counts = {{direct_gt ? "V_CMPX_GT_U32" : "V_CMP_LE_U32", 1u}};
     if (outer_loop) test.decoded_counts.insert(test.decoded_counts.end(),
         {{"V_CMPX_EQ_U32", 2u}, {"S_CBRANCH_SCC1", 2u}});
-    test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "Volatile"};
+    const u32 wg_threads = std::max(test.compute_info.threads_num[0], 1u) *
+                           std::max(test.compute_info.threads_num[1], 1u) *
+                           std::max(test.compute_info.threads_num[2], 1u);
+    const bool wave64_wg =
+        test.compute_info.wave_size == 64u && wg_threads == 64u && vulkan.SubgroupSize() == 32u;
+    test.required_spirv = {"OpLoopMerge",
+                           wave64_wg ? "wave64_shuffle_u32" : "OpGroupNonUniformShuffle",
+                           "Volatile"};
     test.forbidden_spirv = {"load_indirect_buffer_", "indirect_buffer_format_geometry"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     for (const auto &descriptor : compiled.resources.buffers) {
@@ -50890,7 +51172,7 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
         offset += words.size();
       }
       Require(test.name, "one shared store after the null candidate",
-              shared_stores == (wave > vulkan.SubgroupSize() ? 2u : 1u),
+              shared_stores == 1u,
               "homogeneous children duplicated the native store per descriptor");
     }
     u32 bda_loads = 0, native_stores = 0;
@@ -52523,17 +52805,22 @@ void CheckNestedPointerImageTable(VulkanHarness &vulkan) {
       code.insert(code.end(), {EncodeMubuf0(0x1c, wave * 4u), EncodeMubuf1(12, 12, 30)});
     }
     AppendEnd(&code);
+    const bool wave64_wg = wave == 64u && waterfall && vulkan.SubgroupSize() == 32u;
     if (child_table) {
       test.decoded_counts = {{"BUFFER_LOAD_DWORDX2", 2u}, {"V_READFIRSTLANE_B32", 4u},
           {"V_BFE_I32", 1u}, {"V_CMPX_LE_I32", 1u}, {"S_CBRANCH_EXECNZ", 1u}};
-      test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "OpBitFieldSExtract"};
+      test.required_spirv = {"OpLoopMerge",
+                             wave64_wg ? "wave64_readfirstlane_u32" : "OpGroupNonUniformShuffle",
+                             "OpBitFieldSExtract"};
       if (counted) test.decoded_counts.insert(test.decoded_counts.end(),
           {{"S_LOAD_DWORD ", 1u}, {"S_CMP_GT_U32", rows}, {"S_CSELECT_B64", rows}});
     } else {
       test.opcodes = {O::BUFFER_LOAD_DWORD, O::V_LSHRREV_B32,
           large_samplers ? O::V_READFIRSTLANE_B32 : O::V_READLANE_B32,
           O::IMAGE_SAMPLE, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-      if (large_samplers) test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle"};
+      if (large_samplers)
+        test.required_spirv = {"OpLoopMerge",
+                               wave64_wg ? "wave64_readfirstlane_u32" : "OpGroupNonUniformShuffle"};
       else test.opcodes.insert(test.opcodes.end(), {O::S_LSHL_B32, O::V_MOV_B32, O::S_MUL_I32});
     }
     if (compact) {
@@ -52548,7 +52835,7 @@ void CheckNestedPointerImageTable(VulkanHarness &vulkan) {
     if (large_samplers) {
       spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
       std::string text;
-      const auto halves = wave > vulkan.SubgroupSize() ? 2u : 1u;
+      const auto halves = (wave > vulkan.SubgroupSize() && !wave64_wg) ? 2u : 1u;
       Require(test.name, "expanded sampler bindings and emitted size",
               compiled.resources.samplers.size() == rows + 1u &&
                   compiled.program.info.samplers.size() == rows + 1u &&
@@ -53251,7 +53538,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
       compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
       compiled.packed_user_data.resize(compiled.program.bindings.ShaderDataDwords());
       ValidateSpirv(test.name, compiled.spirv);
-      const auto halves = wave_size > compute.host_subgroup_size ? 2u : 1u;
+      const auto halves = 1u;
       const auto image_opcode = fetch ? "OpImageFetch" : gather ? "OpImageGather"
                                                           : "OpImageSampleExplicitLod";
       Require(test.name, "native array image runs", tools.Disassemble(compiled.spirv, &text) &&
@@ -53383,7 +53670,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
     compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
     compiled.packed_user_data.resize(compiled.program.bindings.ShaderDataDwords());
     ValidateSpirv(test.name, compiled.spirv);
-    const auto halves = wave_size > compute.host_subgroup_size ? 2u : 1u;
+    const auto halves = 1u;
     Require(test.name, "typed query body count", tools.Disassemble(compiled.spirv, &text) &&
                 CountText(text, "OpImageQuerySizeLod") == 3u * halves &&
                 CountText(text, "OpImageQueryLevels") == 3u * halves &&
@@ -53468,7 +53755,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
       compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
       compiled.packed_user_data.resize(compiled.program.bindings.ShaderDataDwords());
       ValidateSpirv(test.name, compiled.spirv);
-      const auto halves = wave_size > compute.host_subgroup_size ? 2u : 1u;
+      const auto halves = 1u;
       Require(test.name, "native array writes per dimension and swizzle run",
               tools.Disassemble(compiled.spirv, &text) &&
                   CountText(text, "OpImageWrite") == (mixed ? 4u : 1u) * halves &&
@@ -56005,6 +56292,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(DsBpermuteCapturedExecOffsetAndWrap);
   AddCase(DsBpermuteWave64UsesIndependentHalves);
   AddCase(Wave64CrossHalfLaneAndLds);
+  AddCase(Wave64Workgroup64x1x1CrossHalfOps);
+  AddCase(Wave64Workgroup8x8x1AndIntraHalfOps);
+  AddCase(Wave64WorkgroupLdsLockstepAndInt64Atomics);
   AddCase(Wave64RawMasksAndScalarBranch);
   AddCase(Wave64PartialMultidimensionalWorkgroup);
   AddCase(Wave64AppendConsumeHighHalf);
@@ -65051,6 +65341,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, DsPermuteWave64UsesIndependentHalves());
     RunCase(&vulkan, DsBpermuteWave64UsesIndependentHalves());
     RunCase(&vulkan, Wave64CrossHalfLaneAndLds());
+    CheckWave64WorkgroupMode(vulkan);
     RunCase(&vulkan, Wave64RawMasksAndScalarBranch());
     RunCase(&vulkan, Wave64PartialMultidimensionalWorkgroup());
     RunCase(&vulkan, Wave64AppendConsumeHighHalf());
@@ -65955,6 +66246,7 @@ int main(int argc, char **argv) {
   CheckWave64MaskedLoopEliminatesPhantomSelectsAndPreservesAccumulators(vulkan);
   CheckOptimizeMemoryLoadsCseAndLicm(vulkan);
   CheckWave64UniformDeduplication(vulkan);
+  CheckWave64WorkgroupMode(vulkan);
   CheckBranchlessRobustBufferLoads(vulkan);
   CheckAlignedLoadBdaFastPath(vulkan);
   CheckWaveLdsWithoutBarrierBarrierCount();

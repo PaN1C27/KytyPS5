@@ -40,8 +40,27 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		state.builder.EnableNames();
 	}
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
+	if (program.stage == ShaderType::Compute && workgroup != nullptr &&
+	    program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
+	    !program.info.compute_derivatives && !program.info.uses_gds) {
+		const uint32_t tx = std::max(workgroup->threads_num[0], 1u);
+		const uint32_t ty = std::max(workgroup->threads_num[1], 1u);
+		const uint32_t tz = std::max(workgroup->threads_num[2], 1u);
+		const uint64_t wg_threads =
+		    static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty) * static_cast<uint64_t>(tz);
+		uint32_t lds_bytes = 0u;
+		if (program.info.uses_lds && state.lds_storage_class == spv::StorageClassWorkgroup) {
+			lds_bytes = std::max(workgroup->lds_size_dwords * 4u, 8u);
+			lds_bytes = (lds_bytes + 7u) & ~7u;
+		}
+		if (wg_threads == 64u && lds_bytes <= (32u * 1024u - 264u)) {
+			state.wave64_workgroup     = true;
+			state.wave64_shared_offset = lds_bytes;
+		}
+	}
 	state.lane_count =
-	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
+	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
+	            !state.wave64_workgroup
 	        ? 2u
 	        : 1u;
 	DefineModule(state);

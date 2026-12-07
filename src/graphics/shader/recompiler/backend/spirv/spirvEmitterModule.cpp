@@ -508,8 +508,10 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
-	if (state.lane_count == 2) {
+	if (state.lane_count == 2 || state.wave64_workgroup) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
+	if (state.lane_count == 2) {
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
 			    return input.kind == IR::StageInputKind::GlobalInvocationId;
 		    })) {
@@ -749,6 +751,30 @@ void DefineModule(EmitterState& state) {
 	DefineOutputs(state);
 	DefineTessellationInterfaces(state);
 	DefineDescriptors(state);
+	const auto wave64_needs = AnalyzeWave64HelperNeeds(state);
+	if (wave64_needs.shared) {
+		if (state.program.info.shared_int64_atomics &&
+		    state.lds_storage_class == spv::StorageClassWorkgroup) {
+			state.wave64_shared_is_block = true;
+			const auto array = state.builder.DecoratedType(
+			    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}},
+			    TypeU32(state), ConstantU32(state, 66u));
+			const auto block = state.builder.DecoratedType(
+			    spv::OpTypeStruct,
+			    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, state.wave64_shared_offset}},
+			     {spv::OpDecorate, {spv::DecorationBlock}}},
+			    array);
+			state.wave64_shared_variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassWorkgroup, block), spv::StorageClassWorkgroup);
+			state.builder.AddAnnotation(spv::OpDecorate, state.wave64_shared_variable,
+			                            spv::DecorationAliased);
+		} else {
+			state.wave64_shared_variable = state.builder.DefineGlobalVariable(
+			    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 66u),
+			    spv::StorageClassWorkgroup);
+		}
+		state.builder.AddName(state.wave64_shared_variable, "wave64_shared");
+	}
 	if (state.program.info.function_lds) {
 		state.lds_variable = state.builder.AllocateId();
 	}
@@ -843,16 +869,18 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.image_gather_extended) {
 		state.builder.RequireCapability(spv::CapabilityImageGatherExtended);
 	}
-	if (state.lane_count == 2 || state.program.info.subgroup_barrier ||
+	if (state.lane_count == 2 || wave64_needs.ballot || wave64_needs.readfirstlane ||
+	    wave64_needs.cond_any || wave64_needs.cond_all || state.program.info.subgroup_barrier ||
 	    state.program.info.subgroup_ballot || state.program.info.subgroup_vote ||
 	    state.program.info.subgroup_shuffle ||
 	    state.program.info.subgroup_arithmetic || state.program.info.subgroup_local_invocation_id) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 	}
-	if (state.lane_count == 2 || state.program.info.subgroup_ballot) {
+	if (state.lane_count == 2 || wave64_needs.ballot || wave64_needs.readfirstlane ||
+	    state.program.info.subgroup_ballot) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
 	}
-	if (state.program.info.subgroup_vote) {
+	if (wave64_needs.cond_any || wave64_needs.cond_all || state.program.info.subgroup_vote) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 	}
 	if (state.program.info.subgroup_shuffle) {

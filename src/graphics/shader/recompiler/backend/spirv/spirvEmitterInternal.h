@@ -21,6 +21,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -135,6 +136,15 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	bool                                             wave64_workgroup        = false;
+	bool                                             wave64_shared_is_block  = false;
+	uint32_t                                         wave64_shared_offset    = 0;
+	uint32_t                                         wave64_shared_variable  = 0;
+	uint32_t                                         wave64_ballot_function  = 0;
+	uint32_t                                         wave64_cond_any_function = 0;
+	uint32_t                                         wave64_cond_all_function = 0;
+	uint32_t                                         wave64_shuffle_u32_function = 0;
+	uint32_t                                         wave64_readfirstlane_u32_function = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -307,6 +317,7 @@ struct ValueEmitContext {
 	uint32_t                                                           scratch_u32_variable = 0;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
+	const std::unordered_set<const IR::Inst*>*                         wave_uniform_insts = nullptr;
 };
 
 constexpr uint32_t NoImageComponent = 0xffffffffu;
@@ -424,6 +435,20 @@ uint32_t EmitLocalInvocationIndex(EmitterState& state);
 uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t ballot, uint32_t lane);
 
 uint32_t EmitSubgroupLaneActiveBool(EmitterState& state, uint32_t lane);
+
+struct Wave64HelperNeeds {
+	bool shared        = false;
+	bool ballot        = false;
+	bool cond_any      = false;
+	bool cond_all      = false;
+	bool shuffle       = false;
+	bool readfirstlane = false;
+};
+
+Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state);
+void              EmitWave64Barrier(EmitterState& state);
+uint32_t          Wave64SharedElementPointer(EmitterState& state, uint32_t index);
+void              DefineWave64WorkgroupHelpers(EmitterState& state);
 
 inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32_t, uint32_t>;
 

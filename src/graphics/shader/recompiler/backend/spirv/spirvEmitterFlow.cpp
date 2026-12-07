@@ -121,7 +121,7 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 	auto&      state  = ctx.state;
 	const auto scope  = ConstantU32(state, spv::ScopeSubgroup);
 	const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(state, scope, exec);
-	if (ctx.half != 0) {
+	if (ctx.half != 0 || state.wave64_workgroup) {
 		lane = EmitAndConstant(state, lane, 31);
 	}
 	return EmitNative<spv::OpGroupNonUniformBallotBitExtract, IR::Type::U1>(state, scope, ballot,
@@ -691,8 +691,9 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 void EmitVoid(ValueEmitContext&) {}
 
 void EmitStoreCompletion(EmitterState& state) {
+	const auto exec_scope = state.wave64_workgroup ? spv::ScopeWorkgroup : spv::ScopeSubgroup;
 	state.builder.AddFunction(
-	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	    spv::OpControlBarrier, ConstantU32(state, exec_scope),
 	    ConstantU32(state, spv::ScopeDevice),
 	    ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
 	                          spv::MemorySemanticsImageMemoryMask));
@@ -735,8 +736,9 @@ void EmitSubgroupLdsBarrier(EmitterState& state) {
 	const bool storage_lds = state.lds_storage_class == spv::StorageClassStorageBuffer;
 	const auto memory      = storage_lds ? spv::MemorySemanticsUniformMemoryMask
 	                                     : spv::MemorySemanticsWorkgroupMemoryMask;
-	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
-	                          ConstantU32(state, spv::ScopeSubgroup),
+	const auto scope       = state.wave64_workgroup ? spv::ScopeWorkgroup : spv::ScopeSubgroup;
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, scope),
+	                          ConstantU32(state, scope),
 	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
 }
 
@@ -815,12 +817,23 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
 	const auto target   = EmitDppTargetLane(state, flags);
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
+	uint32_t   shuffled = 0;
+	if (state.wave64_workgroup) {
+		const auto physical_lane = EmitAndConstant(state, target.lane, 31);
+		shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
+		                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0),
+		                          physical_lane);
+	} else {
+		shuffled = ctx.Shuffle(inst, 0, target.lane);
+	}
 	if (flags.fetch_inactive) {
 		return shuffled;
 	}
-	const auto ballot        = ctx.Ballot(inst.Arg(1));
-	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
+	const auto source_active =
+	    state.wave64_workgroup
+	        ? EmitSourceLaneActive(ctx, ctx.Arg(inst, 1), target.lane)
+	        : EmitBallotLaneActiveBool(state, ctx.Ballot(inst.Arg(1)), target.lane);
 	const auto can_fetch     = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), can_fetch, target.valid,
 	                          source_active);
@@ -844,6 +857,20 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                  kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero;
 	// Zero-kind predicates are already inverted by translation.
 	auto predicate = ctx.Arg(inst, 0);
+	if (ctx.state.wave64_workgroup) {
+		const auto  arg = inst.Arg(0).Resolve();
+		const auto* def = arg.TryInstruction();
+		if (def == nullptr ||
+		    (ctx.wave_uniform_insts != nullptr && ctx.wave_uniform_insts->contains(def))) {
+			return predicate;
+		}
+		const auto result = ctx.state.builder.AllocateId();
+		ctx.state.builder.AddFunction(
+		    spv::OpFunctionCall, TypeBool(ctx.state), result,
+		    zero ? ctx.state.wave64_cond_all_function : ctx.state.wave64_cond_any_function,
+		    predicate);
+		return result;
+	}
 	if (ctx.other_half != nullptr) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
@@ -867,6 +894,25 @@ uint32_t EmitLiveMask(EmitterState& state) {
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (ctx.state.wave64_workgroup) {
+		const auto ir_type = inst.Arg(0).GetType();
+		if (ir_type == IR::Type::U32 || ir_type == IR::Type::U8 || ir_type == IR::Type::U16 ||
+		    ir_type == IR::Type::F16) {
+			const auto result = ctx.state.builder.AllocateId();
+			ctx.state.builder.AddFunction(spv::OpFunctionCall, TypeU32(ctx.state), result,
+			                              ctx.state.wave64_readfirstlane_u32_function,
+			                              ctx.Arg(inst, 0), ctx.Arg(inst, 1));
+			return result;
+		}
+		if (ir_type == IR::Type::F32) {
+			const auto bits = Unary(ctx.state, spv::OpBitcast, TypeU32(ctx.state), ctx.Arg(inst, 0));
+			const auto res  = ctx.state.builder.AllocateId();
+			ctx.state.builder.AddFunction(spv::OpFunctionCall, TypeU32(ctx.state), res,
+			                              ctx.state.wave64_readfirstlane_u32_function, bits,
+			                              ctx.Arg(inst, 1));
+			return Unary(ctx.state, spv::OpBitcast, TypeF32(ctx.state), res);
+		}
+	}
 	const auto ballot = ctx.Ballot(inst.Arg(1));
 	const auto lane   = ctx.FirstLane(ballot);
 	return ctx.Shuffle(inst, 0, lane);
@@ -901,7 +947,27 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(reduce, TypeU32(state), result,
 	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
 	                          value);
-	return result;
+	if (!state.wave64_workgroup) {
+		return result;
+	}
+	const auto lid       = EmitLocalInvocationIndex(state);
+	const auto is_leader = Binary(state, spv::OpIEqual, TypeBool(state),
+	                              EmitAndConstant(state, lid, 31), ConstantU32(state, 0u));
+	const auto half      = EmitBinaryU32(state, spv::OpShiftRightLogical, lid,
+	                                     ConstantU32(state, 5u));
+	const auto slot      = EmitAddU32(state, ConstantU32(state, 64u), half);
+	EmitWave64Barrier(state);
+	EmitIfCondition(state, is_leader, [&] {
+		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), result);
+	});
+	EmitWave64Barrier(state);
+	const auto w0 = state.builder.AllocateId();
+	const auto w1 = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), w0,
+	                          Wave64SharedElementPointer(state, ConstantU32(state, 64u)));
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), w1,
+	                          Wave64SharedElementPointer(state, ConstantU32(state, 65u)));
+	return combine(state, w0, w1);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -945,7 +1011,16 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), index, shifted,
 	                          ConstantU32(state, 15));
 	state.builder.AddFunction(spv::OpBitwiseOr, TypeU32(state), target, row_value, index);
-	const auto shuffled = ctx.Shuffle(inst, 0, target);
+	uint32_t shuffled = 0;
+	if (state.wave64_workgroup) {
+		const auto physical_lane = EmitAndConstant(state, target, 31);
+		shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
+		                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0),
+		                          physical_lane);
+	} else {
+		shuffled = ctx.Shuffle(inst, 0, target);
+	}
 	if (flags.fetch_inactive) {
 		return shuffled;
 	}
