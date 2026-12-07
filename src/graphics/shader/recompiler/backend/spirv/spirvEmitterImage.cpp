@@ -792,11 +792,92 @@ uint32_t SamplerArrayIndex(EmitterState& state, uint32_t ordinal,
 }
 
 struct ImageSampler {
-	uint32_t id                  = 0;
-	bool     dynamic             = false;
-	bool     unnormalized_static = false;
-	uint32_t unnormalized_cond   = 0;
+	uint32_t id                                   = 0;
+	bool     dynamic                              = false;
+	bool     unnormalized_static                  = false;
+	uint32_t unnormalized_cond                    = 0;
+	uint8_t  depth_compare_func_static            = 0;
+	uint32_t depth_compare_func_dynamic           = 0;
+	bool     emulated_depth_compare_linear_static = false;
+	uint32_t emulated_depth_compare_linear_cond   = 0;
 };
+
+uint32_t SamplerClassIndex(const IR::ImageResource& image) {
+	if (image.numeric_class != Prospero::TextureNumericClass::Float) {
+		return 1u;
+	}
+	return image.depth_compare ? 2u : 0u;
+}
+
+uint32_t EmitDepthCompare(EmitterState& state, uint32_t dref, uint32_t texel, uint32_t components,
+                          uint8_t static_func, uint32_t dynamic_func) {
+	const auto val_type  = components == 1u ? TypeF32(state) : TypeF32Vector(state, components);
+	const auto bool_type = components == 1u ? TypeBool(state) : TypeBoolVector(state, components);
+	const auto zero_s    = ZeroF32(state);
+	const auto one_s     = ConstantF32Value(state, 1.0f);
+	const auto splat_f32 = [&](uint32_t scalar) {
+		if (components == 1u) return scalar;
+		std::array<uint32_t, 4> elems {scalar, scalar, scalar, scalar};
+		const auto id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, val_type, id,
+		                          std::span(elems).first(components));
+		return id;
+	};
+	const auto splat_bool = [&](uint32_t scalar) {
+		if (components == 1u) return scalar;
+		std::array<uint32_t, 4> elems {scalar, scalar, scalar, scalar};
+		const auto id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, bool_type, id,
+		                          std::span(elems).first(components));
+		return id;
+	};
+	const auto zero     = splat_f32(zero_s);
+	const auto one      = splat_f32(one_s);
+	const auto dref_val = splat_f32(dref);
+	if (dynamic_func == 0u) {
+		spv::Op cmp_op = spv::OpNop;
+		switch (static_func & 0x7u) {
+			case 0u: return zero;
+			case 1u: cmp_op = spv::OpFOrdLessThan; break;
+			case 2u: cmp_op = spv::OpFOrdEqual; break;
+			case 3u: cmp_op = spv::OpFOrdLessThanEqual; break;
+			case 4u: cmp_op = spv::OpFOrdGreaterThan; break;
+			case 5u: cmp_op = spv::OpFUnordNotEqual; break;
+			case 6u: cmp_op = spv::OpFOrdGreaterThanEqual; break;
+			case 7u: return one;
+			default: return zero;
+		}
+		const auto cmp = Binary(state, cmp_op, bool_type, dref_val, texel);
+		return Select(state, val_type, cmp, one, zero);
+	}
+	const auto lt = Binary(state, spv::OpFOrdLessThan, bool_type, dref_val, texel);
+	const auto eq = Binary(state, spv::OpFOrdEqual, bool_type, dref_val, texel);
+	const auto gt = Binary(state, spv::OpFOrdGreaterThan, bool_type, dref_val, texel);
+	const auto ordered =
+	    Binary(state, spv::OpLogicalOr, bool_type,
+	           Binary(state, spv::OpLogicalOr, bool_type, lt, eq), gt);
+	const auto unord = Unary(state, spv::OpLogicalNot, bool_type, ordered);
+	const auto bit_set = [&](uint32_t mask) {
+		const auto masked =
+		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), dynamic_func, ConstantU32(state, mask));
+		return splat_bool(
+		    Binary(state, spv::OpINotEqual, TypeBool(state), masked, ConstantU32(state, 0u)));
+	};
+	const auto is_ne =
+	    Binary(state, spv::OpIEqual, TypeBool(state), dynamic_func, ConstantU32(state, 5u));
+	const auto is_always =
+	    Binary(state, spv::OpIEqual, TypeBool(state), dynamic_func, ConstantU32(state, 7u));
+	const auto unord_true =
+	    splat_bool(Binary(state, spv::OpLogicalOr, TypeBool(state), is_ne, is_always));
+	const auto m0  = Binary(state, spv::OpLogicalAnd, bool_type, bit_set(1u), lt);
+	const auto m1  = Binary(state, spv::OpLogicalAnd, bool_type, bit_set(2u), eq);
+	const auto m2  = Binary(state, spv::OpLogicalAnd, bool_type, bit_set(4u), gt);
+	const auto m3  = Binary(state, spv::OpLogicalAnd, bool_type, unord_true, unord);
+	const auto cmp = Binary(state, spv::OpLogicalOr, bool_type,
+	                        Binary(state, spv::OpLogicalOr, bool_type, m0, m1),
+	                        Binary(state, spv::OpLogicalOr, bool_type, m2, m3));
+	return Select(state, val_type, cmp, one, zero);
+}
 
 uint32_t ImageSpatialExtentF32(EmitterState& state, uint32_t image_id, ImageDimension dimension,
                                uint32_t target_components) {
@@ -851,29 +932,77 @@ uint32_t NormalizeUnnormalizedCoords(EmitterState& state, uint32_t image_id,
 	                              unnormalized_cond);
 }
 
-std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitEmulatedBilinearPcf(EmitterState& state, uint32_t image_id, uint32_t sampled,
+                                 ImageDimension dimension, uint32_t coord, uint32_t dref_value,
+                                 uint32_t offset_mask, uint32_t offset,
+                                 const ImageSampler& sampler) {
+	const auto gathered = state.builder.AllocateId();
+	const std::array operands {offset_mask, offset};
+	state.builder.AddFunction(spv::OpImageGather, TypeF32Vector(state, 4), gathered, sampled, coord,
+	                          ConstantU32(state, 0u),
+	                          std::span(operands).first(offset_mask != 0u ? 2u : 0u));
+	const auto cmp = EmitDepthCompare(state, dref_value, gathered, 4u,
+	                                  sampler.depth_compare_func_static,
+	                                  sampler.depth_compare_func_dynamic);
+	const auto extract = [&](uint32_t vec, uint32_t index) {
+		const auto id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), id, vec, index);
+		return id;
+	};
+	const auto c_x    = extract(cmp, 0u);
+	const auto c_y    = extract(cmp, 1u);
+	const auto c_z    = extract(cmp, 2u);
+	const auto c_w    = extract(cmp, 3u);
+	const auto extent = ImageSpatialExtentF32(state, image_id, dimension, 2u);
+	const auto half   = ConstantF32Value(state, 0.5f);
+	const auto coord_x = extract(coord, 0u);
+	const auto width   = extract(extent, 0u);
+	const auto fx = EmitGlsl<GLSLstd450Fract, IR::Type::F32>(
+	    state, Binary(state, spv::OpFSub, TypeF32(state),
+	                  Binary(state, spv::OpFMul, TypeF32(state), coord_x, width), half));
+	const auto top = EmitGlsl<GLSLstd450FMix, IR::Type::F32>(state, c_w, c_z, fx);
+	if (ImageDimensionInfoFor(dimension).one_dimensional) {
+		return top;
+	}
+	const auto coord_y = extract(coord, 1u);
+	const auto height  = extract(extent, 1u);
+	const auto fy = EmitGlsl<GLSLstd450Fract, IR::Type::F32>(
+	    state, Binary(state, spv::OpFSub, TypeF32(state),
+	                  Binary(state, spv::OpFMul, TypeF32(state), coord_y, height), half));
+	const auto bot = EmitGlsl<GLSLstd450FMix, IR::Type::F32>(state, c_x, c_y, fx);
+	return EmitGlsl<GLSLstd450FMix, IR::Type::F32>(state, top, bot, fy);
+}
+
+std::array<ImageSampler, 3> LoadImageSamplers(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
 	const auto& mem = ctx.Memory(inst);
 	const auto& samplers = state.program.info.samplers;
 	const auto& root = samplers.at(mem.sampler);
-	std::array<ImageSampler, 2> result {};
+	std::array<ImageSampler, 3> result {};
 	const auto load = [&](const IR::ImageResource& image) {
-		const bool integer = image.numeric_class != Prospero::TextureNumericClass::Float;
-		auto& sampler = result[integer];
+		const uint32_t sampler_class = SamplerClassIndex(image);
+		const bool     integer       = sampler_class == 1u;
+		const bool     depth_compare = sampler_class == 2u;
+		auto& sampler = result[sampler_class];
 		if (sampler.id != 0u) return;
 		uint32_t index = mem.sampler;
-		if (root.integer_border != integer) {
+		if (root.integer_border != integer || root.depth_compare != depth_compare) {
 			const auto found = std::ranges::find_if(samplers, [&](const auto& candidate) {
 				return candidate.snapshot_index == root.snapshot_index &&
-				       candidate.integer_border == integer;
+				       candidate.integer_border == integer &&
+				       candidate.depth_compare == depth_compare;
 			});
 			if (found == samplers.end()) ctx.Fail(inst, "has no typed sampler variant");
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
-		uint32_t array_index         = 0;
-		bool     unnormalized_static = samplers[index].unnormalized_coords;
-		uint32_t unnormalized_cond   = 0;
-		const auto& candidates       = samplers[index].indirect_resources;
+		uint32_t array_index                    = 0;
+		bool     unnormalized_static            = samplers[index].unnormalized_coords;
+		uint32_t unnormalized_cond              = 0;
+		uint8_t  compare_func_static            = samplers[index].depth_compare_func;
+		uint32_t compare_func_dynamic           = 0;
+		bool     emulated_linear_static         = samplers[index].emulated_depth_compare_linear;
+		uint32_t emulated_linear_cond           = 0;
+		const auto& candidates                  = samplers[index].indirect_resources;
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
@@ -898,12 +1027,20 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				}
 			}
 			array_index = SamplerArrayIndex(state, selected, candidates);
-			bool any_unnorm = false;
-			bool all_unnorm = true;
+			bool    any_unnorm   = false;
+			bool    all_unnorm   = true;
+			bool    any_linear   = false;
+			bool    all_linear   = true;
+			uint8_t first_func   = samplers[candidates.front()].depth_compare_func;
+			bool    all_same_cmp = true;
 			for (const auto candidate_sampler: candidates) {
 				const bool u = samplers[candidate_sampler].unnormalized_coords;
 				any_unnorm |= u;
 				all_unnorm &= u;
+				const bool l = samplers[candidate_sampler].emulated_depth_compare_linear;
+				any_linear |= l;
+				all_linear &= l;
+				all_same_cmp &= samplers[candidate_sampler].depth_compare_func == first_func;
 			}
 			if (all_unnorm) {
 				unnormalized_static = true;
@@ -917,13 +1054,38 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			} else {
 				unnormalized_static = false;
 			}
+			if (all_same_cmp) {
+				compare_func_static  = first_func;
+				compare_func_dynamic = 0u;
+			} else {
+				compare_func_static  = 0u;
+				compare_func_dynamic = EmitIndexSwitch(
+				    state, selected, static_cast<uint32_t>(candidates.size()), TypeU32(state),
+				    [&](uint32_t item) {
+					    return ConstantU32(state, samplers[candidates[item]].depth_compare_func);
+				    });
+			}
+			if (all_linear) {
+				emulated_linear_static = true;
+			} else if (any_linear) {
+				emulated_linear_static = false;
+				emulated_linear_cond   = EmitIndexSwitch(
+				    state, selected, static_cast<uint32_t>(candidates.size()), TypeBool(state),
+				    [&](uint32_t item) {
+					    return ConstantBool(
+					        state, samplers[candidates[item]].emulated_depth_compare_linear);
+				    });
+			} else {
+				emulated_linear_static = false;
+			}
 		}
 		if (HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) {
 			unnormalized_static = true;
 			unnormalized_cond   = 0;
 		}
 		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u,
-		           unnormalized_static, unnormalized_cond};
+		           unnormalized_static, unnormalized_cond, compare_func_static,
+		           compare_func_dynamic, emulated_linear_static, emulated_linear_cond};
 	};
 	const auto& image = state.program.info.images[mem.resource];
 	load(image);
@@ -1089,7 +1251,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto samplers = LoadImageSamplers(ctx, inst);
 			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
 				const auto& candidate = state.program.info.images[resource];
-				const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
+				const auto sampler = samplers[SamplerClassIndex(candidate)];
 				const auto dimension = candidate.dimension;
 				const auto coord = CoordF32(ctx, mem, *address, layout.coord,
 				                            ImageDimensionInfoFor(dimension).coordinate_components,
@@ -1122,6 +1284,15 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					}
 					const auto sample = state.builder.AllocateId();
 					const std::array operands {operand_mask, offset};
+					if (dref && candidate.emulated_depth_compare) {
+						state.builder.AddFunction(
+						    spv::OpImageGather, result_type, sample, sampled, mip_coord,
+						    ConstantU32(state, 0u),
+						    std::span(operands).first(operand_mask != 0u ? 2u : 0u));
+						return EmitDepthCompare(state, component_or_dref, sample, 4u,
+						                        sampler.depth_compare_func_static,
+						                        sampler.depth_compare_func_dynamic);
+					}
 					state.builder.AddFunction(
 					    dref ? spv::OpImageDrefGather : spv::OpImageGather, result_type,
 					    sample, sampled, mip_coord, component_or_dref,
@@ -1208,13 +1379,17 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto samplers = LoadImageSamplers(ctx, inst);
 		const auto EmitSample = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
 			const auto& candidate = state.program.info.images[resource];
-			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
+			const auto sampler = samplers[SamplerClassIndex(candidate)];
 			auto sample_operands = operands;
 			auto sample_operand_count = operand_count;
+			uint32_t gather_offset_mask = 0;
+			uint32_t gather_offset      = 0;
 			if (layout.offset != NoImageComponent) {
 				sample_operand_count = std::max(size_t{1}, sample_operand_count);
-				sample_operands[sample_operand_count++] = PackedOffset(
-				    ctx, offset_value, candidate.dimension, sample_operands[0]);
+				gather_offset =
+				    PackedOffset(ctx, offset_value, candidate.dimension, gather_offset_mask);
+				sample_operands[0] |= gather_offset_mask;
+				sample_operands[sample_operand_count++] = gather_offset;
 			}
 			// MinLod follows the offset in operand order.
 			if (min_lod != 0) {
@@ -1228,10 +1403,22 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    CoordF32(ctx, mem, *address, layout.coord,
 			             cand_info.coordinate_components,
 			             candidate.cube, RowCenter(state, candidate.dimension));
-			uint32_t sampled = 0;
+			const bool can_bilinear_pcf =
+			    dref && candidate.emulated_depth_compare && !candidate.cube &&
+			    (candidate.dimension == ImageDimension::Dim1D ||
+			     candidate.dimension == ImageDimension::Dim1DArray ||
+			     candidate.dimension == ImageDimension::Dim2D ||
+			     candidate.dimension == ImageDimension::Dim2DArray) &&
+			    !HasFlag(mem, Decoder::ImageSampleFlagLod) &&
+			    !HasFlag(mem, Decoder::ImageSampleFlagDerivative) &&
+			    layout.bias == NoImageComponent && min_lod == 0 &&
+			    (sampler.emulated_depth_compare_linear_static ||
+			     sampler.emulated_depth_compare_linear_cond != 0u);
+			uint32_t image_id = 0;
+			uint32_t sampled  = 0;
 			if (!candidate.cube &&
 			    (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
-				const auto image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				image_id = LoadImageDescriptor(state, resource, 0u, array_index);
 				const auto coord_components =
 				    cand_info.coordinate_components + (cand_info.one_dimensional ? 1u : 0u);
 				coord = NormalizeUnnormalizedCoords(state, image_id, candidate.dimension, coord,
@@ -1251,9 +1438,40 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				}
 				sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
 				                                     array_index != 0u || sampler.dynamic);
+			} else if (can_bilinear_pcf) {
+				image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				sampled  = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
+				                                      array_index != 0u || sampler.dynamic);
 			} else {
 				sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
 				                           sampler.dynamic);
+			}
+			if (dref && candidate.emulated_depth_compare) {
+				if (can_bilinear_pcf && sampler.emulated_depth_compare_linear_static) {
+					return EmitEmulatedBilinearPcf(state, image_id, sampled, candidate.dimension,
+					                               coord, dref_value, gather_offset_mask,
+					                               gather_offset, sampler);
+				}
+				const auto non_dref_opcode = explicit_lod ? spv::OpImageSampleExplicitLod
+				                                          : spv::OpImageSampleImplicitLod;
+				const auto sample_vec      = state.builder.AllocateId();
+				state.builder.AddFunction(
+				    non_dref_opcode, TypeF32Vector(state, 4), sample_vec, sampled, coord,
+				    std::span<const uint32_t>(sample_operands).first(sample_operand_count));
+				const auto sample_r = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), sample_r,
+				                          sample_vec, 0u);
+				const auto point_res = EmitDepthCompare(state, dref_value, sample_r, 1u,
+				                                        sampler.depth_compare_func_static,
+				                                        sampler.depth_compare_func_dynamic);
+				if (can_bilinear_pcf) {
+					const auto pcf_res = EmitEmulatedBilinearPcf(
+					    state, image_id, sampled, candidate.dimension, coord, dref_value,
+					    gather_offset_mask, gather_offset, sampler);
+					return Select(state, TypeF32(state), sampler.emulated_depth_compare_linear_cond,
+					              pcf_res, point_res);
+				}
+				return point_res;
 			}
 			const auto sample = state.builder.AllocateId();
 			state.builder.AddFunction(opcode, result_type, sample, sampled, coord,

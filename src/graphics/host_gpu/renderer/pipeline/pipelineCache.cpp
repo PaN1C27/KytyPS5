@@ -443,6 +443,8 @@ bool IsCompatibleModuleSpecialization(
 			if (cand_smp == spec_smp) continue;
 			if (cand_smp.indirect_root != s || spec_smp.indirect_root != s ||
 			    cand_smp.unnormalized_coords != spec_smp.unnormalized_coords ||
+			    cand_smp.depth_compare_func != spec_smp.depth_compare_func ||
+			    cand_smp.emulated_depth_compare_linear != spec_smp.emulated_depth_compare_linear ||
 			    (cand_smp.indirect_search_iterations > 0u) !=
 			        (spec_smp.indirect_search_iterations > 0u) ||
 			    spec_smp.indirect_search_iterations > 17u) {

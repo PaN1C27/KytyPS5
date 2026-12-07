@@ -3098,6 +3098,92 @@ void TestSpeculativeValidatorDeferredControlScope() {
         "GPU-dirty control predicate must pass deferred_control=true to validator");
 }
 
+void TestEmulatedDepthCompareSpecialization() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+  using Libs::Graphics::Prospero::SamplerFilter;
+
+  // Image 0: R8G8B8A8_UNORM depth_compare -> emulated_depth_compare=true, depth_compare=false.
+  // Image 1: R32_FLOAT depth_compare -> hardware depth_compare=true, emulated_depth_compare=false.
+  // Both share sampler 0 -> SamplerPlan must split sampler 0 into Float (for image 0) and
+  // DepthCompare (for image 1), and capture depth_compare_func + linear filter on sampler 0.
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.user_data_count = 16;
+
+  auto &entry = AddValueBlock(program);
+  entry.terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+  auto make_img_src = [](BufferFormat fmt, uint32_t addr) {
+    DescriptorSource src;
+    src.dword_count = 8u;
+    src.dwords.fill(Value(0u));
+    src.dwords[0] = Value(addr);
+    src.dwords[1] = Value(static_cast<uint32_t>(fmt) << 20u);
+    src.dwords[3] =
+        Value((static_cast<uint32_t>(ImageType::kColor2D) << 28u) | ShaderImageIdentitySwizzle);
+    return src;
+  };
+  program.descriptor_sources.push_back(make_img_src(BufferFormat::k8_8_8_8UNorm, 0x1000u));
+  program.descriptor_sources.push_back(make_img_src(BufferFormat::k32Float, 0x2000u));
+
+  auto &ud0 = entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(8))});
+  auto &ud2 = entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(10))});
+  DescriptorSource smp_src;
+  smp_src.dword_count = 4u;
+  smp_src.dwords = {Value(&ud0), Value(0u), Value(&ud2), Value(0u)};
+  program.descriptor_sources.push_back(smp_src);
+
+  program.info.images.push_back(
+      {.source = 0u,
+       .resource_class = ImageResourceClass::Sampled,
+       .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+       .read = true,
+       .depth_compare = true});
+  program.info.images.push_back(
+      {.source = 1u,
+       .resource_class = ImageResourceClass::Sampled,
+       .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+       .read = true,
+       .depth_compare = true});
+  program.info.samplers.push_back({.source = 2u});
+  program.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+  program.info.sampled_pairs.push_back({.image = 1u, .sampler = 0u});
+
+  const auto plan = Extract(program);
+  std::array<uint32_t, 16> user_data{};
+  user_data[8] = 6u << 12u; // GreaterEqual
+  user_data[10] = (static_cast<uint32_t>(SamplerFilter::kBilinear) << 20u) |
+                  (static_cast<uint32_t>(SamplerFilter::kBilinear) << 22u);
+  SrtRuntime runtime{.user_data = user_data};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization spec;
+  Check(MaterializeResources(plan, runtime, snapshot, spec),
+        "emulated depth-compare materialization failed");
+  Check(spec.images.size() == 2u && spec.images[0].emulated_depth_compare &&
+            !spec.images[1].emulated_depth_compare,
+        "only non-depth float format should set emulated_depth_compare");
+  Check(spec.samplers.size() == 1u && spec.samplers[0].depth_compare_func == 6u &&
+            spec.samplers[0].emulated_depth_compare_linear,
+        "emulated depth-compare sampler did not capture compare_func and linear filter");
+
+  ApplyResourceSpecialization(program, spec);
+  Check(program.info.images[0].emulated_depth_compare && !program.info.images[0].depth_compare &&
+            !program.info.images[1].emulated_depth_compare && program.info.images[1].depth_compare,
+        "ApplyResourceSpecialization did not clear depth_compare on emulated image");
+  Check(program.info.samplers.size() == 2u,
+        "shared sampler between emulated and hardware depth-compare images must split into two variants");
+  const auto &s_emulated = program.info.samplers[program.info.sampled_pairs[0].sampler];
+  const auto &s_hardware = program.info.samplers[program.info.sampled_pairs[1].sampler];
+  Check(!s_emulated.depth_compare && s_emulated.depth_compare_func == 6u &&
+            s_emulated.emulated_depth_compare_linear && s_hardware.depth_compare &&
+            s_emulated.snapshot_index == 0u && s_hardware.snapshot_index == 0u,
+        "split sampler variants do not have expected depth_compare/compare_func flags");
+}
+
 void TestUnnormalizedSamplerSpecialization() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using Libs::Graphics::Prospero::BufferFormat;
@@ -3620,6 +3706,7 @@ int main() {
   TestSpeculativeValidatorDeferredControlScope();
   TestSpeculativeReachabilityDefiniteVsSpeculative();
   TestUnnormalizedSamplerSpecialization();
+  TestEmulatedDepthCompareSpecialization();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

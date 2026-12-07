@@ -300,6 +300,7 @@ IndirectResourcePlan BuildIndirectImagePlan(const EmitterState& state, uint32_t 
 		const auto& first = images[lhs];
 		const auto& second = images[rhs];
 		return first.dimension == second.dimension && first.cube == second.cube &&
+		       first.emulated_depth_compare == second.emulated_depth_compare &&
 		       IR::DescriptorBindingForImage(first) == IR::DescriptorBindingForImage(second) &&
 		       (!is_image_write || first.shader_swizzle == second.shader_swizzle) &&
 		       first.mip_count == 1u && second.mip_count == 1u;

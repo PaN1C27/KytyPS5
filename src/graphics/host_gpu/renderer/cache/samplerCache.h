@@ -24,7 +24,8 @@ public:
 	~SamplerCache();
 	KYTY_CLASS_NO_COPY(SamplerCache);
 
-	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool integer_border);
+	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool integer_border,
+	                       bool force_depth_compare = false);
 
 private:
 	using SamplerKey = std::array<uint32_t, 5>;

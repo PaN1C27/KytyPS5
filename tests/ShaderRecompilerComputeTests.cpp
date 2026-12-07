@@ -18506,6 +18506,197 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckEmulatedColorDepthCompare() {
+    constexpr const char *name = "EmulatedColorDepthCompare";
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+
+    // 2x2 R8G8B8A8_UNORM texture with R values {0.0, 1.0} on row 0 and {0.0, 0.0} on row 1.
+    const std::vector<u32> texels{0x00000000u, 0x000000ffu, 0x00000000u, 0x00000000u};
+    auto color_image = CreateImageMips(
+        name, 2, 2, vk::Format::eR8G8B8A8Unorm, vk::ImageUsageFlagBits::eSampled, {texels}, 1,
+        vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageType::e2D, vk::ImageViewType::e2D, 1, 0,
+        1);
+
+    auto make_color_tsharp = []() {
+      auto ud = MakeSampledTextureData(Prospero::BufferFormat::k8_8_8_8UNorm);
+      ud[1] |= 1u << 30u; // width-1 = 1 (2px)
+      ud[2] = 1u << 14u;  // height-1 = 1 (2px)
+      ud[3] = (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u) | DstSel(4, 5, 6, 7);
+      return ud;
+    };
+
+    // Case 1: Point image_sample_c_lz with CompareOp::Less (func=1) on R8G8B8A8_UNORM.
+    // dref=0.5 < texel(1,0)=1.0 -> 1.0f; dref=0.5 < texel(0,0)=0.0 -> 0.0f.
+    {
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 1u << 12u; // Less, point filter (0)
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = make_color_tsharp();
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = 2u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageSampleExplicitLod", "OpFOrdLessThan"};
+      // Sample (0.75, 0.25) -> texel (1,0) = 1.0f -> 0.5 < 1.0 -> 1.0f
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.75f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.25f));
+      test.code.push_back(EncodeMimg0(0x2f, 0x1, 0, false, 1)); // image_sample_c_lz, 2D
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      // Sample (0.25, 0.25) -> texel (0,0) = 0.0f -> 0.5 < 0.0 -> 0.0f
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.25f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.25f));
+      test.code.push_back(EncodeMimg0(0x2f, 0x1, 0, false, 1));
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 1);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(1.0f), std::bit_cast<u32>(0.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      Require(name, "emulated point spec",
+              compiled.program.info.images.size() == 1u &&
+                  compiled.program.info.images[0].emulated_depth_compare &&
+                  !compiled.program.info.images[0].depth_compare &&
+                  !compiled.program.info.samplers[0].depth_compare,
+              "R8G8B8A8_UNORM depth-compare did not specialize as emulated float image");
+      auto output = CreateStorageBuffer(name, {}, 2);
+      auto clean_sampler = sampler_desc;
+      clean_sampler.fields[0] &= ~(0x7u << 12u);
+      const auto sampler = context.GetSamplerCache().GetSampler(clean_sampler, false, false);
+      Dispatch(test, compiled, output, nullptr, &color_image, nullptr, nullptr, sampler);
+      Require(name, "emulated point sample_c", ReadBuffer(name, output, 2) == test.expected,
+              "emulated point image_sample_c_lz on R8G8B8A8_UNORM returned wrong result");
+      DestroyBuffer(&output);
+    }
+
+    // Case 2: Bilinear PCF image_sample_c_lz at center (0.5, 0.5) -> average of 4 texels:
+    // only texel (1,0)=1.0 passes dref=0.5 < texel -> 0.25f!
+    {
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 1u << 12u; // Less
+      sampler_desc.fields[2] = (1u << 20u) | (1u << 22u); // Bilinear mag+min
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = make_color_tsharp();
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageGather", "OpFOrdLessThan"};
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.5f));
+      test.code.push_back(EncodeMimg0(0x2f, 0x1, 0, false, 1));
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(0.25f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      auto output = CreateStorageBuffer(name, {}, 1);
+      auto clean_sampler = sampler_desc;
+      clean_sampler.fields[0] &= ~(0x7u << 12u);
+      const auto sampler = context.GetSamplerCache().GetSampler(clean_sampler, false, false);
+      Dispatch(test, compiled, output, nullptr, &color_image, nullptr, nullptr, sampler);
+      Require(name, "emulated bilinear PCF sample_c", ReadBuffer(name, output, 1) == test.expected,
+              "emulated bilinear PCF image_sample_c_lz on R8G8B8A8_UNORM returned wrong result");
+      DestroyBuffer(&output);
+    }
+
+    // Case 3: image_gather4_c_lz with CompareOp::GreaterEqual (func=6) at (0.5, 0.5).
+    // Texels: w=(0,0)=0, z=(1,0)=1, x=(0,1)=0, y=(1,1)=0; dref=0.5 >= texel -> {1, 1, 0, 1}.
+    {
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 6u << 12u; // GreaterEqual
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = make_color_tsharp();
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = 4u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_GATHER4,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageGather", "OpFOrdGreaterThanEqual"};
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.5f));
+      test.code.push_back(EncodeMimg0(0x4f, 0x1, 0, false, 1)); // image_gather4_c_lz, dmask=0x1 (R), 2D
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      for (u32 c = 0; c < 4u; ++c) AppendStoreVgpr(&test.code, c, c);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(1.0f), std::bit_cast<u32>(1.0f),
+                       std::bit_cast<u32>(0.0f), std::bit_cast<u32>(1.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      auto output = CreateStorageBuffer(name, {}, 4);
+      auto clean_sampler = sampler_desc;
+      clean_sampler.fields[0] &= ~(0x7u << 12u);
+      const auto sampler = context.GetSamplerCache().GetSampler(clean_sampler, false, false);
+      Dispatch(test, compiled, output, nullptr, &color_image, nullptr, nullptr, sampler);
+      Require(name, "emulated gather4_c", ReadBuffer(name, output, 4) == test.expected,
+              "emulated image_gather4_c_lz on R8G8B8A8_UNORM returned wrong result");
+      DestroyBuffer(&output);
+    }
+
+    // Case 4: Hardware D32_SFLOAT depth-compare with DepthCompareFunc=0 (Never) must set
+    // compareEnable=VK_TRUE via force_depth_compare=true without validation error and return 0.0f.
+    {
+      const std::vector<u32> depth_texels{std::bit_cast<u32>(0.5f), std::bit_cast<u32>(0.5f),
+                                          std::bit_cast<u32>(0.5f), std::bit_cast<u32>(0.5f)};
+      auto depth_image = CreateImageMips(
+          name, 2, 2, vk::Format::eD32Sfloat,
+          vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eDepthStencilAttachment,
+          {depth_texels}, 1, vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::ImageType::e2D,
+          vk::ImageViewType::e2D, 1, 0, 1);
+      ShaderSamplerResource sampler_desc{};
+      sampler_desc.fields[0] = 0u; // DepthCompareFunc == 0 (Never)
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      test.user_data[1] |= 1u << 30u;
+      test.user_data[2] = 1u << 14u;
+      test.user_data[3] = (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u) | DstSel(4, 5, 6, 7);
+      std::copy_n(sampler_desc.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      test.required_spirv = {"OpImageSampleDrefExplicitLod"};
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.25f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(0.5f));
+      test.code.push_back(EncodeMimg0(0x2f, 0x1, 0, false, 1));
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      test.expected = {std::bit_cast<u32>(0.0f)};
+      const auto compiled = CompileCase(test, SubgroupSize());
+      Require(name, "hardware D32 spec",
+              compiled.program.info.images[0].depth_compare &&
+                  !compiled.program.info.images[0].emulated_depth_compare &&
+                  compiled.program.info.samplers[0].depth_compare,
+              "k32Float depth-compare did not preserve hardware comparison sampler");
+      auto output = CreateStorageBuffer(name, {}, 1);
+      const auto sampler = context.GetSamplerCache().GetSampler(
+          sampler_desc, false, compiled.program.info.samplers[0].depth_compare);
+      Dispatch(test, compiled, output, nullptr, &depth_image, nullptr, nullptr, sampler);
+      Require(name, "hardware Never sample_c", ReadBuffer(name, output, 1) == test.expected,
+              "hardware depth-compare with DepthCompareFunc=0 (Never) returned wrong result");
+      DestroyBuffer(&output);
+      DestroyImage(&depth_image);
+    }
+
+    DestroyImage(&color_image);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckStencilPlaneStorageRoundTrip() {
     constexpr const char *name = "StencilPlaneStorageRoundTrip";
     constexpr uintptr_t base = 0x0000000204400000ull;
@@ -23222,7 +23413,10 @@ public:
     view_info.image = ret.image;
     view_info.viewType = view_type;
     view_info.format = view_format == vk::Format::eUndefined ? format : view_format;
-    view_info.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+    const auto aspect = (format == vk::Format::eD32Sfloat || format == vk::Format::eD16Unorm)
+                            ? vk::ImageAspectFlagBits::eDepth
+                            : vk::ImageAspectFlagBits::eColor;
+    view_info.subresourceRange.aspectMask = aspect;
     Require(shader_name, "dispatch", view_base_mip < ret.mip_levels,
             "image view base mip is out of bounds");
     view_info.subresourceRange.baseMipLevel = view_base_mip;
@@ -28354,7 +28548,8 @@ private:
                        vk::PipelineStageFlags src_stage,
                        vk::PipelineStageFlags dst_stage,
                        vk::AccessFlags src_access, vk::AccessFlags dst_access,
-                       u32 mip_levels = 1, u32 layers = 1) {
+                       u32 mip_levels = 1, u32 layers = 1,
+                       vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
     vk::ImageMemoryBarrier barrier{};
     barrier.sType = vk::StructureType::eImageMemoryBarrier;
     barrier.srcAccessMask = src_access;
@@ -28364,7 +28559,7 @@ private:
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
-    barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+    barrier.subresourceRange.aspectMask = aspect;
     barrier.subresourceRange.baseMipLevel = 0;
     barrier.subresourceRange.levelCount = mip_levels;
     barrier.subresourceRange.baseArrayLayer = 0;
@@ -28378,10 +28573,14 @@ private:
                        vk::PipelineStageFlags src_stage,
                        vk::PipelineStageFlags dst_stage,
                        vk::AccessFlags src_access, vk::AccessFlags dst_access) {
+    const auto aspect =
+        (image->format == vk::Format::eD32Sfloat || image->format == vk::Format::eD16Unorm)
+            ? vk::ImageAspectFlagBits::eDepth
+            : vk::ImageAspectFlagBits::eColor;
     vk::CommandBuffer cmd = BeginCommands(shader_name, "dispatch");
     AddImageBarrier(cmd, image->image, image->layout, new_layout, src_stage,
                     dst_stage, src_access, dst_access, image->mip_levels,
-                    image->layers);
+                    image->layers, aspect);
     EndSubmitAndFree(shader_name, "dispatch", cmd);
     image->layout = new_layout;
   }
@@ -28393,20 +28592,24 @@ private:
 
   void UploadImageMips(const char *shader_name, Image *image,
                        vk::Buffer staging, vk::ImageLayout final_layout) {
+    const auto aspect =
+        (image->format == vk::Format::eD32Sfloat || image->format == vk::Format::eD16Unorm)
+            ? vk::ImageAspectFlagBits::eDepth
+            : vk::ImageAspectFlagBits::eColor;
     vk::CommandBuffer cmd = BeginCommands(shader_name, "dispatch");
     AddImageBarrier(cmd, image->image, vk::ImageLayout::eUndefined,
                     vk::ImageLayout::eTransferDstOptimal,
                     vk::PipelineStageFlagBits::eTopOfPipe,
                     vk::PipelineStageFlagBits::eTransfer, {},
                     vk::AccessFlagBits::eTransferWrite, image->mip_levels,
-                    image->layers);
+                    image->layers, aspect);
     std::vector<vk::BufferImageCopy> copies;
     copies.reserve(image->mip_levels);
     vk::DeviceSize offset = 0;
     for (u32 level = 0; level < image->mip_levels; level++) {
       vk::BufferImageCopy copy{};
       copy.bufferOffset = offset;
-      copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+      copy.imageSubresource.aspectMask = aspect;
       copy.imageSubresource.mipLevel = level;
       copy.imageSubresource.baseArrayLayer = 0;
       copy.imageSubresource.layerCount = image->layers;
@@ -28427,7 +28630,7 @@ private:
                     vk::PipelineStageFlagBits::eComputeShader,
                     vk::AccessFlagBits::eTransferWrite,
                     AccessForLayout(final_layout), image->mip_levels,
-                    image->layers);
+                    image->layers, aspect);
     EndSubmitAndFree(shader_name, "dispatch", cmd);
     image->layout = final_layout;
   }
@@ -64530,6 +64733,7 @@ int main(int argc, char **argv) {
   vulkan.CheckSamplerBorderColors();
   vulkan.CheckSamplerFilterMode();
   vulkan.CheckUnnormalizedSamplerOffsetAndWrap();
+  vulkan.CheckEmulatedColorDepthCompare();
   vulkan.CheckStencilPlaneStorageRoundTrip();
   if (rasterization) {
     vulkan.CheckComparisonDepthTexture();

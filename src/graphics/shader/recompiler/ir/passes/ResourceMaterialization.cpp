@@ -174,12 +174,14 @@ bool ValidatePackedUnormSampling(const ResourcePlan& program, const ResourceSnap
 	return true;
 }
 
-enum class SamplerClass : uint8_t { Float, Integer };
+enum class SamplerClass : uint8_t { Float, Integer, DepthCompare };
 
 SamplerClass ClassifySampler(const ImageResource& image) {
-	return image.numeric_class == Prospero::TextureNumericClass::Uint ||
-	               image.numeric_class == Prospero::TextureNumericClass::Sint
-	           ? SamplerClass::Integer : SamplerClass::Float;
+	if (image.numeric_class == Prospero::TextureNumericClass::Uint ||
+	    image.numeric_class == Prospero::TextureNumericClass::Sint) {
+		return SamplerClass::Integer;
+	}
+	return image.depth_compare ? SamplerClass::DepthCompare : SamplerClass::Float;
 }
 
 bool DescriptorIsCube(const DescriptorValue& descriptor) {
@@ -1126,7 +1128,7 @@ struct SamplerPlan {
 		uint32_t     source;
 		SamplerClass type;
 	};
-	std::vector<std::array<uint32_t, 2>> mapping;
+	std::vector<std::array<uint32_t, 3>> mapping;
 	std::vector<Binding>                bindings;
 };
 
@@ -1310,6 +1312,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 			return SpecializationFail(message);
 		}
+		image.emulated_depth_compare =
+		    !storage && base.depth_compare && !HasHardwareDepthCompareFormat(format);
 	}
 	if (has_indirect_image_root) {
 		for (uint32_t root_index = 0; root_index < specialization.images.size(); root_index++) {
@@ -1395,6 +1399,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 					image.conversion_format = image_class.conversion_format;
 					image.shader_swizzle    = image_class.shader_swizzle;
 					image.cube              = image_class.cube;
+					image.emulated_depth_compare = image_class.emulated_depth_compare;
 				}
 				const bool same_coordinates = image.dimension == image_class.dimension &&
 				                              image.cube == image_class.cube;
@@ -1412,6 +1417,40 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 					return SpecializationFail(fmt::format(
 					    "indirect image table at pc 0x{:08x} has incompatible candidates",
 					    program.info.images[root_index].first_use_pc));
+				}
+			}
+		}
+	}
+	const auto populate_emulated_compare_sampler = [&](uint32_t s) {
+		if (s >= snapshot.samplers.size()) return;
+		const auto& sd = snapshot.samplers[s];
+		specialization.samplers[s].depth_compare_func =
+		    static_cast<uint8_t>((sd.dwords[0] >> 12u) & 0x7u);
+		const auto mag = (sd.dwords[2] >> 20u) & 0x3u;
+		const auto min = (sd.dwords[2] >> 22u) & 0x3u;
+		specialization.samplers[s].emulated_depth_compare_linear = ((mag | min) & 1u) != 0u;
+	};
+	for (const auto& pair: program.info.sampled_pairs) {
+		if (pair.image >= specialization.images.size() ||
+		    pair.sampler >= specialization.samplers.size()) {
+			continue;
+		}
+		bool uses_emulated = specialization.images[pair.image].emulated_depth_compare;
+		if (!uses_emulated && specialization.images[pair.image].indirect_root == pair.image) {
+			for (size_t k = program.info.images.size(); k < specialization.images.size(); ++k) {
+				if (specialization.images[k].indirect_root == pair.image &&
+				    specialization.images[k].emulated_depth_compare) {
+					uses_emulated = true;
+					break;
+				}
+			}
+		}
+		if (!uses_emulated) continue;
+		populate_emulated_compare_sampler(pair.sampler);
+		if (specialization.samplers[pair.sampler].indirect_root == pair.sampler) {
+			for (size_t s = program.info.samplers.size(); s < specialization.samplers.size(); ++s) {
+				if (specialization.samplers[s].indirect_root == pair.sampler) {
+					populate_emulated_compare_sampler(static_cast<uint32_t>(s));
 				}
 			}
 		}
@@ -2455,7 +2494,9 @@ uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 		value.dwords.fill(0u);
 		return 0u;
 	}
-	return 1u + static_cast<uint32_t>(numeric_class) * 2u + (DescriptorIsCube(value) ? 1u : 0u);
+	const bool emulated_cmp = root.depth_compare && !HasHardwareDepthCompareFormat(format);
+	return 1u + static_cast<uint32_t>(numeric_class) * 4u + (emulated_cmp ? 2u : 0u) +
+	       (DescriptorIsCube(value) ? 1u : 0u);
 }
 
 ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind) {
@@ -2468,8 +2509,13 @@ ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind) {
 	resource.depth_compare          = root.depth_compare;
 	resource.r128                   = root.r128;
 	if (kind != 0u) {
-		resource.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
-		resource.cube          = ((kind - 1u) & 1u) != 0u;
+		const auto bits        = kind - 1u;
+		resource.numeric_class = static_cast<Prospero::TextureNumericClass>(bits / 4u);
+		resource.cube          = (bits & 1u) != 0u;
+		if ((bits & 2u) != 0u) {
+			resource.depth_compare          = false;
+			resource.emulated_depth_compare = true;
+		}
 	}
 	return resource;
 }
@@ -2528,6 +2574,10 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
+		image.emulated_depth_compare     = source.emulated_depth_compare;
+		if (source.emulated_depth_compare) {
+			image.depth_compare = false;
+		}
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {
@@ -2553,6 +2603,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].indirect_mapping_offset = source.indirect_mapping_offset;
 		samplers[index].indirect_search_iterations = source.indirect_search_iterations;
 		samplers[index].unnormalized_coords = source.unnormalized_coords;
+		samplers[index].depth_compare_func = source.depth_compare_func;
+		samplers[index].emulated_depth_compare_linear = source.emulated_depth_compare_linear;
 	}
 	for (uint32_t index = 0; index < samplers.size(); ++index) {
 		const auto root = samplers[index].indirect_root;
@@ -2572,7 +2624,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		}
 		samplers[index].snapshot_index = binding.source;
 		samplers[index].force_point_filtering = binding.type == SamplerClass::Integer;
-		samplers[index].integer_border        = binding.type != SamplerClass::Float;
+		samplers[index].integer_border        = binding.type == SamplerClass::Integer;
+		samplers[index].depth_compare         = binding.type == SamplerClass::DepthCompare;
 	}
 	for (uint32_t index = 0; index < sampler_plan.bindings.size(); index++) {
 		const auto& binding = sampler_plan.bindings[index];
@@ -2585,9 +2638,6 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		const auto type = static_cast<uint32_t>(ClassifySampler(images[pair.image]));
 		pair.sampler = sampler_plan.mapping[pair.sampler][type];
 		EXIT_IF(pair.sampler == UINT32_MAX);
-		samplers[pair.sampler].depth_compare |= images[pair.image].depth_compare;
-		for (const auto candidate: samplers[pair.sampler].indirect_resources)
-			samplers[candidate].depth_compare |= images[pair.image].depth_compare;
 	}
 
 	auto& memory_info = program.memory_info;

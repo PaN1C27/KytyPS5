@@ -162,6 +162,7 @@ struct ImageResource {
 	bool                          unfiltered_access_only = true;
 	bool                          sample_access_only     = true; // Every use is a sample.
 	bool                          depth_compare     = false;
+	bool                          emulated_depth_compare = false;
 	bool                          skip_degamma      = false; // A sampler reads sRGB as stored.
 	bool                          cube              = false;
 	bool                          r128              = false;
@@ -205,6 +206,12 @@ RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format
 	return image.conversion_format == Prospero::BufferFormat::k16UInt;
 }
 
+// Vulkan only supports hardware depth comparison on depth-format views (D16_UNORM / D32_SFLOAT).
+[[nodiscard]] constexpr bool HasHardwareDepthCompareFormat(Prospero::BufferFormat format) {
+	return format == Prospero::BufferFormat::k16UNorm ||
+	       format == Prospero::BufferFormat::k32Float;
+}
+
 struct SamplerResource {
 	static constexpr uint32_t NoIndirectSampler = UINT32_MAX;
 
@@ -221,6 +228,8 @@ struct SamplerResource {
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
 	bool     unnormalized_coords   = false;
+	uint8_t  depth_compare_func    = 0;
+	bool     emulated_depth_compare_linear = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };

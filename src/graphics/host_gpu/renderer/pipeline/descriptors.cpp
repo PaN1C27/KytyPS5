@@ -670,7 +670,8 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	if (sampler.force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
+	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border,
+	                                            sampler.depth_compare);
 }
 
 bool RenderContext::CanBindSpeculativeSnapshot(
@@ -797,6 +798,10 @@ bool RenderContext::CanBindSpeculativeSnapshot(
 		resource.cube              = spec_image.cube;
 		resource.skip_degamma      = spec_image.skip_degamma;
 		resource.heap              = spec_image.heap;
+		resource.emulated_depth_compare = spec_image.emulated_depth_compare;
+		if (spec_image.emulated_depth_compare) {
+			resource.depth_compare = false;
+		}
 		if (resource.heap) {
 			continue;
 		}
