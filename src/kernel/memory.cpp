@@ -923,10 +923,14 @@ bool TryReadCleanGpuBufferMemory(uint64_t vaddr, void* data, uint64_t size) noex
 }
 
 bool IsCleanSubpageWriteCandidate(uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(fault_vaddr, 1u) &&
-	       !Graphics::GuestGpu::IsGpuThread() &&
-	       !Graphics::CommandScheduler::InDeferredOperation() &&
-	       g_gpu_resources->GetBufferCache().IsRegionGpuModified(fault_vaddr, 1u);
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(fault_vaddr, 1u) ||
+	    Graphics::GuestGpu::IsGpuThread() ||
+	    Graphics::CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	auto& buffers = g_gpu_resources->GetBufferCache();
+	return buffers.IsRegionGpuModified(fault_vaddr, 1u) ||
+	       buffers.WriteBackTick(fault_vaddr, 1u) != 0;
 }
 
 bool TryWriteCleanGpuBufferMemory(uint64_t vaddr, const void* data, uint64_t size) noexcept {

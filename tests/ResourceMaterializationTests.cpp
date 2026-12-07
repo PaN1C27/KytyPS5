@@ -3703,6 +3703,125 @@ void TestSpeculativeReachabilityDefiniteVsSpeculative() {
   }
 }
 
+void TestUniformCopyAnalysisAndSerialization() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  const auto make_copy_program = [](uint32_t words, bool formatted, uint32_t group_stride,
+                                    uint32_t src_res, uint32_t dst_res, bool mismatch_index,
+                                    bool extra_written_buffer) {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.user_data_count = 8;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    auto &block = AddValueBlock(program);
+    block.terminator.kind =
+        Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+    auto make_desc = [&](uint32_t base_reg) {
+      DescriptorSource source;
+      source.dword_count = 4;
+      for (uint32_t i = 0; i < 4; ++i) {
+        auto &ud = block.AppendNewInst(
+            ValueOpcode::GetUserData,
+            {Value(static_cast<ScalarReg>(base_reg + i))});
+        source.dwords[i] = Value(&ud);
+      }
+      const auto index = static_cast<uint32_t>(program.descriptor_sources.size());
+      program.descriptor_sources.push_back(source);
+      return index;
+    };
+    const auto src_source = make_desc(0);
+    const auto dst_source = make_desc(4);
+    program.info.buffers.push_back(
+        {.source = src_source, .read = true, .written = (src_res == dst_res)});
+    if (dst_res != src_res) {
+      program.info.buffers.push_back(
+          {.source = dst_source, .read = false, .written = true});
+    }
+    if (extra_written_buffer) {
+      program.info.buffers.push_back(
+          {.source = dst_source, .read = false, .written = true});
+    }
+
+    auto &local_x = block.AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+    auto &group_x = block.AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
+    auto &scaled = block.AppendNewInst(
+        ValueOpcode::IMul32, {Value(&group_x), Value(group_stride)});
+    auto &index = block.AppendNewInst(
+        ValueOpcode::IAdd32, {Value(&scaled), Value(&local_x)});
+    Value load_index(&index);
+    if (mismatch_index) {
+      auto &shifted = block.AppendNewInst(ValueOpcode::IAdd32, {Value(&index), Value(1u)});
+      load_index = Value(&shifted);
+    }
+
+    program.memory_info.push_back({.kind = ResourceKind::Buffer,
+                                   .resource = src_res,
+                                   .data_dwords = words,
+                                   .data_bits = 32,
+                                   .formatted = formatted,
+                                   .idxen = true});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer,
+                                   .resource = dst_res,
+                                   .data_dwords = words,
+                                   .data_bits = 32,
+                                   .formatted = formatted,
+                                   .idxen = true});
+    constexpr std::array loads{ValueOpcode::LoadBufferU32, ValueOpcode::LoadBufferU32x2,
+                               ValueOpcode::LoadBufferU32x3, ValueOpcode::LoadBufferU32x4};
+    constexpr std::array stores{ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x2,
+                                ValueOpcode::StoreBufferU32x3, ValueOpcode::StoreBufferU32x4};
+    auto &load = block.AppendNewInst(
+        loads[words - 1], {Value(src_res), load_index, Value(0u), Value(0u), Value(true)});
+    load.SetFlags(MemoryFlags{.index = 0});
+    auto &store = block.AppendNewInst(
+        stores[words - 1],
+        {Value(dst_res), Value(&index), Value(0u), Value(0u), Value(&load), Value(true)});
+    store.SetFlags(MemoryFlags{.index = 1});
+    return program;
+  };
+
+  // Raw 1-dword copy (group_stride = 640): extracted, round-tripped, and materialized into snapshot.
+  {
+    const auto plan = Extract(make_copy_program(1, false, 640, 0, 1, false, false));
+    Check(plan.uniform_copy.words == 1u && !plan.uniform_copy.formatted &&
+              plan.uniform_copy.src_resource == 0u && plan.uniform_copy.dst_resource == 1u &&
+              plan.uniform_copy.group_stride == 640u,
+          "raw 1-dword UniformCopy was not extracted or preserved across serialization");
+    const std::array<uint32_t, 8> user_data{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    SrtRuntime runtime{.user_data = user_data};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.uniform_copy == plan.uniform_copy,
+          "UniformCopy was not copied into ResourceSnapshot");
+  }
+  // Formatted 4-dword copy.
+  {
+    const auto plan = Extract(make_copy_program(4, true, 64, 0, 1, false, false));
+    Check(plan.uniform_copy.words == 4u && plan.uniform_copy.formatted &&
+              plan.uniform_copy.src_resource == 0u && plan.uniform_copy.dst_resource == 1u &&
+              plan.uniform_copy.group_stride == 64u,
+          "formatted 4-dword UniformCopy was not extracted");
+  }
+  // Negative cases: mismatched index, same resource, extra written buffer.
+  {
+    const auto mismatch = Extract(make_copy_program(1, false, 64, 0, 1, true, false));
+    Check(mismatch.uniform_copy.words == 0u,
+          "UniformCopy accepted mismatched src/dst element index");
+    const auto same_res = Extract(make_copy_program(1, false, 64, 0, 0, false, false));
+    Check(same_res.uniform_copy.words == 0u,
+          "UniformCopy accepted identical src and dst buffer resources");
+    const auto extra_wr = Extract(make_copy_program(1, false, 64, 0, 1, false, true));
+    Check(extra_wr.uniform_copy.words == 0u,
+          "UniformCopy accepted an extra written buffer resource");
+  }
+}
+
 namespace Common {
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }
@@ -3757,6 +3876,7 @@ int main() {
   TestSpeculativeReachabilityDefiniteVsSpeculative();
   TestUnnormalizedSamplerSpecialization();
   TestEmulatedDepthCompareSpecialization();
+  TestUniformCopyAnalysisAndSerialization();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

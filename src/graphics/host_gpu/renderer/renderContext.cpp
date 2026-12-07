@@ -97,11 +97,12 @@ bool RenderContext::TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_
 	    ((vaddr + size - 1u) >> BufferCache::CACHING_PAGEBITS)) {
 		return false;
 	}
-	if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size)) {
+	const bool buffer_watched = m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	                            m_buffer_cache.WriteBackTick(vaddr, size) != 0;
+	if (!IsMapped(vaddr, size) || !buffer_watched) {
 		return false;
 	}
 	if (m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
-	    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 	    m_texture_cache.HasReadTrackedImage(vaddr, size)) {
 		return false;
 	}
@@ -119,10 +120,11 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	if (!HasGpu() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
 		return false;
 	}
-	if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	const bool buffer_watched = m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	                            m_buffer_cache.WriteBackTick(vaddr, size) != 0;
+	if (!IsMapped(vaddr, size) || !buffer_watched ||
 	    m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ||
 	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
-	    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 	    m_texture_cache.IsRegionRegistered(vaddr, size)) {
 		return false;
 	}
@@ -131,9 +133,10 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	// GPU-dirty bytes on the same page.
 	bool ok = false;
 	GetGpu().SendCommandSync([this, vaddr, data, size, &ok] {
-		if (!IsMapped(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+		const bool watched_on_gpu = m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+		                            m_buffer_cache.WriteBackTick(vaddr, size) != 0;
+		if (!IsMapped(vaddr, size) || !watched_on_gpu ||
 		    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
-		    m_buffer_cache.WriteBackTick(vaddr, size) != 0 ||
 		    m_texture_cache.IsRegionRegistered(vaddr, size)) {
 			return;
 		}

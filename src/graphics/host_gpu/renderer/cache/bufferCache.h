@@ -189,7 +189,7 @@ private:
 	                                     bool is_written, bool is_texel_buffer,
 	                                     bool known_cpu_clean = false);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
-	                  uint64_t total_size);
+	                  uint64_t total_size, bool from_backing = false);
 	void UploadSubpageWrites(const RangeSet& pending);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.

@@ -541,19 +541,18 @@ bool BufferCache::WriteBackHotBuffers() {
 		m_write_backs.push_back({wb_id, tick, min_address, max_end, watched_ranges});
 		m_pending_write_backs.fetch_add(1, std::memory_order_release);
 	}
-	for (const auto& range: watched_ranges) {
-		m_memory_tracker.BeginAsyncDownload(range.address, range.size);
-		{
-			std::unique_lock lock(m_gpu_modified_mutex);
-			m_gpu_modified_ranges.Subtract(range.address, range.size);
-		}
-		ForgetColorMetadataChecks(range.address, range.size);
-	}
 	{
 		std::unique_lock lock(m_gpu_modified_mutex);
 		for (const auto& [start, range_size]: downloaded_ranges) {
 			m_gpu_downloading_ranges.Add(start, range_size);
 		}
+		for (const auto& range: watched_ranges) {
+			m_gpu_modified_ranges.Subtract(range.address, range.size);
+		}
+	}
+	for (const auto& range: watched_ranges) {
+		m_memory_tracker.BeginAsyncDownload(range.address, range.size);
+		ForgetColorMetadataChecks(range.address, range.size);
 	}
 
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
@@ -861,7 +860,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 }
 
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
-                               std::span<vk::BufferCopy> copies, uint64_t total_size) {
+                               std::span<vk::BufferCopy> copies, uint64_t total_size,
+                               bool from_backing) {
 	if (copies.empty()) {
 		return;
 	}
@@ -874,8 +874,13 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		    for (const auto& upload: uploads) {
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {
 				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
-				    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-					                                         copy.size)) {
+				    const bool copied =
+				        from_backing
+				            ? LibKernel::Memory::TryReadSparseBacking(
+				                  address, mapped + copy.srcOffset, copy.size)
+				            : LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
+				                                                  copy.size);
+				    if (!copied) {
 					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				    }
 				    copy.srcOffset += base_offset;
@@ -1284,7 +1289,7 @@ void BufferCache::UploadSubpageWrites(const RangeSet& pending) {
 			}
 		}
 	});
-	UploadCopies(uploads, copies, total_size);
+	UploadCopies(uploads, copies, total_size, true);
 }
 
 void BufferCache::FlushPendingSubpageWrites() {

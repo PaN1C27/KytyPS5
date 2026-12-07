@@ -31,6 +31,16 @@ struct UniformFill {
 	bool operator==(const UniformFill&) const = default;
 };
 
+struct UniformCopy {
+	uint32_t src_resource = 0;
+	uint32_t dst_resource = 0;
+	uint32_t group_stride = 0;
+	uint32_t words        = 0;
+	bool     formatted    = false;
+
+	bool operator==(const UniformCopy&) const = default;
+};
+
 struct ResourceSnapshot {
 	std::vector<DescriptorValue> buffers;
 	std::vector<DescriptorValue> images;
@@ -39,6 +49,7 @@ struct ResourceSnapshot {
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
+	UniformCopy                 uniform_copy;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

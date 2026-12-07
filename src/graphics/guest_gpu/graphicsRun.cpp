@@ -1027,12 +1027,15 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
 	const auto write_label = [this, address](const void* value, uint64_t size) {
-		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
-		if (GuestRange {vaddr, size}.Valid() && buffers.IsRegionGpuModified(vaddr, size) &&
+		const auto vaddr    = reinterpret_cast<uint64_t>(address);
+		auto&      buffers  = m_renderer.GetBufferCache();
+		auto&      textures = m_renderer.GetTextureCache();
+		const bool buffer_watched =
+		    buffers.IsRegionGpuModified(vaddr, size) || buffers.WriteBackTick(vaddr, size) != 0;
+		if (GuestRange {vaddr, size}.Valid() && buffer_watched &&
 		    !buffers.HasGpuDirtyBytes(vaddr, size) &&
-		    buffers.WriteBackTick(vaddr, size) == 0 &&
-		    !m_renderer.GetTextureCache().HasReadTrackedImage(vaddr, size) &&
+		    textures.WriteBackTick(vaddr, size) == 0 &&
+		    !textures.IsRegionRegistered(vaddr, size) &&
 		    LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			buffers.WriteRegisteredBuffers(vaddr, value, size);
 		} else {
@@ -1176,6 +1179,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
+	m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
 	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(
@@ -1187,6 +1191,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
 	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(

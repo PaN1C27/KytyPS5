@@ -292,6 +292,76 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	return true;
 }
 
+bool RenderExecutor::TryConsumeComputeCopy(const ShaderComputeInputInfo& input,
+                                           CommandBuffer& command, uint32_t group_x,
+                                           uint32_t group_y, uint32_t group_z, uint32_t mode) {
+	const auto& resources = *input.stage.resources;
+	const auto& copy      = resources.uniform_copy;
+	if (copy.words == 0 || copy.words > 4 || copy.src_resource >= resources.buffers.size() ||
+	    copy.dst_resource >= resources.buffers.size() || copy.src_resource == copy.dst_resource) {
+		return false;
+	}
+	if (input.threads_num[0] == 0 || input.threads_num[0] != copy.group_stride ||
+	    input.threads_num[1] != 1 || input.threads_num[2] != 1 || group_x == 0 || group_y != 1 ||
+	    group_z != 1 || mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
+		return false;
+	}
+	if (input.dispatch_thread_dimensions &&
+	    (group_x % input.threads_num[0] != 0 || input.dispatch_threads_num[0] != group_x ||
+	     input.dispatch_threads_num[1] != 1 || input.dispatch_threads_num[2] != 1)) {
+		return false;
+	}
+	const uint64_t invocations = input.dispatch_thread_dimensions
+	                                 ? uint64_t {group_x}
+	                                 : static_cast<uint64_t>(group_x) * input.threads_num[0];
+	if (invocations == 0 || invocations > uint64_t {UINT32_MAX} + 1) {
+		return false;
+	}
+	const auto element_size = copy.words * sizeof(uint32_t);
+	const auto src_desc =
+	    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[copy.src_resource]);
+	const auto dst_desc =
+	    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[copy.dst_resource]);
+	constexpr std::array formats {
+	    Prospero::BufferFormat::k32UInt, Prospero::BufferFormat::k32_32UInt,
+	    Prospero::BufferFormat::k32_32_32UInt, Prospero::BufferFormat::k32_32_32_32UInt};
+	const auto valid_desc = [&](const ShaderBufferResource& d) {
+		if (d.Base48() == 0 || d.Stride() != element_size || d.SwizzleEnabled() ||
+		    d.IndexStride() != 0 || d.AddTid() || d.OutOfBounds() == 3 ||
+		    d.NumRecords() != invocations) {
+			return false;
+		}
+		if (copy.formatted && d.Format() != formats[copy.words - 1]) {
+			return false;
+		}
+		return true;
+	};
+	if (!valid_desc(src_desc) || !valid_desc(dst_desc)) {
+		return false;
+	}
+	const uint64_t src_addr = src_desc.Base48();
+	const uint64_t dst_addr = dst_desc.Base48();
+	const uint64_t size     = src_desc.GetSize();
+	if (size == 0 || size != dst_desc.GetSize() || size != invocations * element_size ||
+	    !GuestRange {src_addr, size}.Valid() || !GuestRange {dst_addr, size}.Valid() ||
+	    (src_addr < dst_addr + size && dst_addr < src_addr + size)) {
+		return false;
+	}
+	FlushPendingCompute(command.Handle(), true);
+	if (!command.GetContext().GetTextureCache().CopyImageFromBuffer(command, dst_addr, src_addr,
+	                                                                size)) {
+		return false;
+	}
+	NoteNonComputeWork();
+	static std::atomic<uint32_t> logged_copies {0};
+	if (logged_copies.fetch_add(1, std::memory_order_relaxed) < 32) {
+		LOGF("GraphicsRenderDispatchDirect: compute image copy shader=0x%016" PRIx64
+		     " src=0x%016" PRIx64 " dst=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     input.stage.module->info.shader_hash, src_addr, dst_addr, size);
+	}
+	return true;
+}
+
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
 // scalar data.
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -506,6 +576,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer, thread_group_x, thread_group_y,
 	                                thread_group_z, mode) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+	                           thread_group_z, mode) ||
+	     TryConsumeComputeCopy(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
 		return;
@@ -696,7 +768,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			}
 			if (resources.specialization_reads.empty() &&
 			    (TryConsumeComputeMetaClear(input_info, buffer, args.x, args.y, args.z, mode) ||
-			     TryConsumeComputeFill(input_info, buffer, args.x, args.y, args.z, mode))) {
+			     TryConsumeComputeFill(input_info, buffer, args.x, args.y, args.z, mode) ||
+			     TryConsumeComputeCopy(input_info, buffer, args.x, args.y, args.z, mode))) {
 				ResetBindings();
 				return;
 			}

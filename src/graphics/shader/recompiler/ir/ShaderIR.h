@@ -842,6 +842,7 @@ struct ResourcePlan {
 	bool                                keep_payload_scalar_reads_on_gpu = false;
 	ShaderInfo                          info;
 	UniformFillPlan                     uniform_fill;
+	UniformCopy                         uniform_copy;
 	// Derived non-serialized metadata populated by DerivePlanState().
 	std::vector<DirectBufferUsage>      direct_buffer_usage;
 	bool                                has_indirect_workgroup_source = false;

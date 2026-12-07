@@ -1782,6 +1782,117 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	return result;
 }
 
+static UniformCopy AnalyzeUniformCopy(const Program& program) {
+	if (program.stage != ShaderType::Compute || program.blocks.empty() ||
+	    !program.info.samplers.empty() || !program.info.images.empty()) {
+		return {};
+	}
+	std::unordered_set<const Block*> visited;
+	const auto*                      block = program.blocks.front();
+	const Inst*                      store = nullptr;
+	for (;;) {
+		if (block == nullptr || !visited.insert(block).second) return {};
+		for (const auto& inst: *block) {
+			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
+			if (!inst.MayHaveSideEffects()) continue;
+			if (store != nullptr || BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write)
+				return {};
+			store = &inst;
+		}
+		const auto& term = block->terminator;
+		if (term.kind == CFG::TerminatorKind::Return) break;
+		if (term.kind != CFG::TerminatorKind::Branch) return {};
+		block = term.true_block;
+	}
+	if (store == nullptr || visited.size() != program.blocks.size()) return {};
+	constexpr std::array stores {ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x2,
+	                             ValueOpcode::StoreBufferU32x3, ValueOpcode::StoreBufferU32x4};
+	const auto           store_op = std::ranges::find(stores, store->GetOpcode());
+	if (store_op == stores.end() || store->Arg(2).Resolve() != Value(0u) ||
+	    store->Arg(3).Resolve() != Value(0u)) {
+		return {};
+	}
+	const uint32_t words = static_cast<uint32_t>(store_op - stores.begin() + 1);
+	const auto     guard = store->Arg(5).Resolve();
+	if (!IsFullDispatchPredicate(guard)) return {};
+	const auto& dst_mem = program.memory_info.at(store->Flags<MemoryFlags>().index);
+	if (dst_mem.typed || !dst_mem.idxen || dst_mem.offen || dst_mem.offset != 0 ||
+	    dst_mem.data_bits != 32 || dst_mem.data_dwords != words) {
+		return {};
+	}
+	const auto dst_addr = FillIndex(store->Arg(1), 0, guard);
+	if (!dst_addr || (*dst_addr)[0] != 0 || (*dst_addr)[1] != 1 || (*dst_addr)[2] == 0) {
+		return {};
+	}
+	const auto  data = ResolveActiveU32(store->Arg(4), guard);
+	const Inst* load = data.TryInstruction();
+	if (words > 1 && load != nullptr) {
+		constexpr std::array composites {ValueOpcode::CompositeConstructU32x2,
+		                                 ValueOpcode::CompositeConstructU32x3,
+		                                 ValueOpcode::CompositeConstructU32x4};
+		constexpr std::array extracts {ValueOpcode::CompositeExtractU32x2,
+		                               ValueOpcode::CompositeExtractU32x3,
+		                               ValueOpcode::CompositeExtractU32x4};
+		if (load->GetOpcode() == composites[words - 2]) {
+			const Inst* unwrapped = nullptr;
+			for (uint32_t i = 0; i < words; ++i) {
+				const auto  comp = ResolveActiveU32(load->Arg(i), guard);
+				const auto* ext  = comp.TryInstruction();
+				if (ext == nullptr || ext->GetOpcode() != extracts[words - 2] ||
+				    ext->Arg(1).Resolve() != Value(i)) {
+					return {};
+				}
+				const auto* candidate = ResolveActiveU32(ext->Arg(0), guard).TryInstruction();
+				if (candidate == nullptr || (unwrapped != nullptr && candidate != unwrapped)) {
+					return {};
+				}
+				unwrapped = candidate;
+			}
+			load = unwrapped;
+		}
+	}
+	constexpr std::array loads {ValueOpcode::LoadBufferU32, ValueOpcode::LoadBufferU32x2,
+	                            ValueOpcode::LoadBufferU32x3, ValueOpcode::LoadBufferU32x4};
+	if (load == nullptr || load->GetOpcode() != loads[words - 1]) return {};
+	const auto& src_mem = program.memory_info.at(load->Flags<MemoryFlags>().index);
+	if (src_mem.resource == dst_mem.resource || src_mem.formatted != dst_mem.formatted ||
+	    src_mem.typed || !src_mem.idxen || src_mem.offen || src_mem.offset != 0 ||
+	    src_mem.data_bits != 32 || src_mem.data_dwords != words) {
+		return {};
+	}
+	if (load->Arg(2).Resolve() != Value(0u) || load->Arg(3).Resolve() != Value(0u)) return {};
+	const auto load_guard = load->Arg(4).Resolve();
+	if (load_guard != guard && !IsFullDispatchPredicate(load_guard)) return {};
+	auto src_addr = FillIndex(load->Arg(1), 0, guard);
+	if (src_addr != dst_addr && load_guard != guard) {
+		src_addr = FillIndex(load->Arg(1), 0, load_guard);
+	}
+	if (src_addr != dst_addr) return {};
+	if (dst_mem.resource >= program.info.buffers.size() ||
+	    src_mem.resource >= program.info.buffers.size()) {
+		return {};
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& buffer = program.info.buffers[i];
+		if (i == dst_mem.resource) {
+			if (buffer.scalar || buffer.read || !buffer.written) return {};
+			continue;
+		}
+		if (i == src_mem.resource) {
+			if (buffer.scalar || buffer.written) return {};
+			continue;
+		}
+		if (buffer.written || (buffer.read && !buffer.scalar)) return {};
+	}
+	return UniformCopy {
+	    .src_resource = src_mem.resource,
+	    .dst_resource = dst_mem.resource,
+	    .group_stride = static_cast<uint32_t>((*dst_addr)[2]),
+	    .words        = words,
+	    .formatted    = dst_mem.formatted,
+	};
+}
+
 // State an extracted or loaded plan derives from its fields: one key set per selector group, which
 // extraction numbers densely in order of first use (false when they are not), and the walker.
 static bool DerivePlanState(ResourcePlan& plan) {
@@ -2155,6 +2266,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	}
 	plan.uniform_fill = program.uniform_fill.fill.kind != UniformFillKind::None
 	    ? program.uniform_fill : AnalyzeUniformFill(program);
+	plan.uniform_copy = AnalyzeUniformCopy(program);
 	for (auto& value: plan.uniform_fill.values) value = Clone(value);
 	for (auto& mask: plan.uniform_fill.keep_masks) mask = Clone(mask);
 	plan.uniform_fill.pattern_size = Clone(plan.uniform_fill.pattern_size);
@@ -2264,6 +2376,7 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 		snapshot.uniform_fill.keep_mask        = kept[0] & ~stored[0];
 		snapshot.uniform_fill.bounded_elements = elements;
 	}
+	snapshot.uniform_copy = program.uniform_copy;
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
 		if (source >= program.descriptor_sources.size()) {
 			return false;
@@ -2831,7 +2944,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
-	       keep_payload_scalar_reads_on_gpu, info, uniform_fill,
+	       keep_payload_scalar_reads_on_gpu, info, uniform_fill, uniform_copy,
 	       // Derived on load.
 	       direct_buffer_usage, has_indirect_workgroup_source,
 	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_cond_deferred, srt_any_deferred,
@@ -2840,7 +2953,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
 	      srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
-	      keep_payload_scalar_reads_on_gpu, info, uniform_fill);
+	      keep_payload_scalar_reads_on_gpu, info, uniform_fill, uniform_copy);
 }
 
 } // namespace

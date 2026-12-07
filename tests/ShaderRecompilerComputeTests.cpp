@@ -7014,6 +7014,70 @@ public:
               read_back == val5 && !cache.IsRegionGpuModified(hot_addr, sizeof(val5)),
               "newer GPU write was clobbered by older async readback");
 
+      // Case 3b: Clean subpage reads & writes on an active BufWB page never stall or clobber.
+      {
+        const uint64_t clean_addr = hot_addr + 0x100u;
+        constexpr uint32_t clean_init = 0x2468ace0u;
+        constexpr uint32_t clean_new = 0x76543210u;
+        constexpr uint32_t dirty_val = 0xdeadbeefu;
+        Require(name, "case3b write fault for init",
+                context.HandleFault(PageFaultAccess::Write, clean_addr),
+                "case3b write fault failed");
+        std::memcpy(memory + hot_offset + 0x100u, &clean_init, sizeof(clean_init));
+        context.GetGpu().SendCommandSync([&] {
+          (void)cache.ObtainBuffer(hot_addr, 0x200u, false, false);
+          gpu_write(hot_addr, dirty_val);
+        });
+        std::binary_semaphore block3b_entered{0};
+        std::binary_semaphore block3b_release{0};
+        uint64_t wb_tick3b = 0;
+        bool queued3b = false;
+        context.GetGpu().SendCommandSync([&] {
+          scheduler.DeferPriorityOperation([&] {
+            block3b_entered.release();
+            block3b_release.acquire();
+          });
+          queued3b = cache.WriteBackHotBuffers();
+          wb_tick3b = cache.WriteBackTick(hot_addr, sizeof(dirty_val));
+          scheduler.Flush();
+        });
+        block3b_entered.acquire();
+        uint32_t clean_read = 0;
+        uint32_t dirty_read = 0;
+        const bool clean_read_ok =
+            context.TryReadCleanBufferMemory(clean_addr, &clean_read, sizeof(clean_read));
+        const bool dirty_read_ok =
+            context.TryReadCleanBufferMemory(hot_addr, &dirty_read, sizeof(dirty_read));
+        const bool clean_write_ok =
+            context.TryWriteCleanBufferMemory(clean_addr, &clean_new, sizeof(clean_new));
+        uint32_t clean_read_after = 0;
+        const bool clean_read_after_ok =
+            context.TryReadCleanBufferMemory(clean_addr, &clean_read_after, sizeof(clean_read_after));
+        context.GetGpu().SendCommandSync([&] { cache.FlushPendingSubpageWrites(); });
+        Require(name, "case3b clean subpage access during active BufWB",
+                queued3b && wb_tick3b != 0 && !cache.IsRegionGpuModified(clean_addr, 4u) &&
+                    clean_read_ok && clean_read == clean_init && !dirty_read_ok &&
+                    clean_write_ok && clean_read_after_ok && clean_read_after == clean_new,
+                "clean subpage read/write failed or stalled on active BufWB page");
+        block3b_release.release();
+        scheduler.WaitPriorityOperations(wb_tick3b);
+        uint32_t final_dirty = 0;
+        uint32_t final_clean = 0;
+        std::memcpy(&final_dirty, memory + hot_offset, sizeof(final_dirty));
+        std::memcpy(&final_clean, memory + hot_offset + 0x100u, sizeof(final_clean));
+        // Verify GPU buffer also received the clean subpage write via from_backing upload.
+        context.GetGpu().SendCommandSync([&] {
+          cache.CopyBuffer(other_addr, clean_addr, sizeof(clean_new), false, false);
+        });
+        cache.ReadMemory(other_addr, sizeof(clean_new));
+        uint32_t gpu_observed_clean = 0;
+        std::memcpy(&gpu_observed_clean, memory + other_offset, sizeof(gpu_observed_clean));
+        Require(name, "case3b post-BufWB values intact on CPU and GPU",
+                final_dirty == dirty_val && final_clean == clean_new &&
+                    gpu_observed_clean == clean_new,
+                "BufWB publish clobbered clean subpage or GPU missed backing subpage upload");
+      }
+
       // Case 4: Unmap purges hot blocks and shuts down with zero leaked watchers.
       context.UnmapMemory(base, allocation_size);
       context.GetGpu().SendCommandSync([&] { scheduler.Finish(); });
@@ -7027,6 +7091,162 @@ public:
                 direct_offset, allocation_size) == 0,
             "async-readback direct-memory allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  void CheckResolveDepthStencilAndCopyImageFromBuffer() {
+    constexpr const char *name = "ResolveDepthStencilAndCopyImageFromBuffer";
+    constexpr uintptr_t base = 0x0000000206400000ull;
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t width = 64;
+    constexpr uint32_t height = 64;
+    constexpr uint64_t depth_size = width * height * 4ull;
+    constexpr uint64_t stencil_size = width * height * 1ull;
+    constexpr uint64_t depth_addr = base + 0x10000;
+    constexpr uint64_t stencil_addr = base + 0x20000;
+    constexpr uint64_t color_dst_addr = base + 0x30000;
+
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed direct-memory mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    {
+      using BindingType = TextureCache::BindingType;
+      auto &cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+
+      // Part 1: Separate stencil plane survives ResolveDepthOverlap (D32S8 -> R32F Storage)
+      // and re-associates cleanly into a subsequent D32S8 DepthTarget.
+      auto depth_desc = MakeLinearDesc(
+          depth_addr, depth_size, vk::Format::eD32SfloatS8Uint,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+          {width, height, 1}, 1, 4, 1);
+      depth_desc.type = BindingType::DepthTarget;
+      depth_desc.info.stencil = {stencil_addr, stencil_size};
+      depth_desc.view_info.aspect =
+          vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+      depth_desc.view_info.usage =
+          vk::ImageUsageFlagBits::eDepthStencilAttachment;
+
+      const auto depth_id = cache.FindImage(depth_desc);
+      (void)cache.FindDepthTarget(depth_id, depth_desc);
+      vk::ClearValue ds_clear{};
+      ds_clear.depthStencil = vk::ClearDepthStencilValue{0.25f, 0x5au};
+      TextureCacheTestAccess::ClearImage(
+          cache, scheduler.Current(), depth_id,
+          {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+           0, 1, 0, 1},
+          ds_clear);
+
+      // Alias depth address as R32_SFLOAT storage image -> triggers ResolveDepthOverlap.
+      auto storage_desc = MakeLinearDesc(
+          depth_addr, depth_size, vk::Format::eR32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+          {width, height, 1}, 1, 4, 1);
+      storage_desc.type = BindingType::Storage;
+      const auto storage_id = cache.FindImage(storage_desc);
+      Require(name, "depth->storage overlap replaced image",
+              storage_id && storage_id != depth_id &&
+                  !cache.GetImage(storage_id).info.IsDepth(),
+              "ResolveDepthOverlap did not replace D32S8 with R32F storage");
+
+      // Stencil plane must now exist as a standalone GPU-modified R8_UINT image with 0x5a.
+      auto stencil_sample_desc = MakeLinearDesc(
+          stencil_addr, stencil_size, vk::Format::eR8Uint,
+          Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+          {width, height, 1}, 1, 1, 1);
+      stencil_sample_desc.type = BindingType::Texture;
+      const auto preserved_stencil_id = cache.FindImage(stencil_sample_desc);
+      const auto &preserved_stencil = cache.GetImage(preserved_stencil_id);
+      Require(name, "stencil preserved as standalone GPU R8_UINT",
+              preserved_stencil_id && !preserved_stencil.depth_id &&
+                  preserved_stencil.backing.format == vk::Format::eR8Uint &&
+                  preserved_stencil.IsGpuModified() &&
+                  !preserved_stencil.IsCpuDirty() &&
+                  !preserved_stencil.IsBufferModified(),
+              "ResolveDepthOverlap lost live separate stencil plane");
+      Require(name, "preserved stencil GPU download",
+              TextureCacheTestAccess::TryDownload(cache, preserved_stencil_id),
+              "failed to download preserved standalone stencil");
+      scheduler.Finish();
+      uint8_t downloaded_stencil = 0;
+      Libs::LibKernel::Memory::TryReadBacking(stencil_addr, &downloaded_stencil, 1u);
+      Require(name, "preserved stencil value matches GPU 0x5a",
+              downloaded_stencil == 0x5au,
+              "preserved standalone stencil did not contain GPU value 0x5a");
+
+      // Clear guest stencil RAM back to 0x00 and re-bind depth target: AssociateStencil must
+      // re-adopt the GPU standalone stencil (0x5a) without re-uploading 0x00 from RAM.
+      const uint8_t zero_byte = 0u;
+      Libs::LibKernel::Memory::TryWriteBacking(stencil_addr, &zero_byte, 1u);
+      const auto depth_id2 = cache.FindImage(depth_desc);
+      (void)cache.FindDepthTarget(depth_id2, depth_desc);
+      const auto reassociated_stencil =
+          cache.FindImageFromRange(stencil_addr, stencil_size, false);
+      Require(name, "stencil re-associated without CPU dirty upload",
+              reassociated_stencil &&
+                  cache.GetImage(reassociated_stencil).depth_id == depth_id2 &&
+                  !cache.GetImage(reassociated_stencil).IsCpuDirty(),
+              "FindDepthTarget failed to re-adopt preserved standalone stencil");
+
+      // Part 2: CopyImageFromBuffer copies GPU D32S8 depth (0.25f) directly to R32_SFLOAT.
+      auto color_dst_desc = MakeLinearDesc(
+          color_dst_addr, depth_size, vk::Format::eR32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+          {width, height, 1}, 1, 4, 1);
+      color_dst_desc.type = BindingType::Texture;
+      const auto color_dst_id = cache.FindImage(color_dst_desc);
+      (void)cache.FindTexture(color_dst_id, color_dst_desc);
+      Require(name, "CopyImageFromBuffer depth->color succeeds",
+              cache.CopyImageFromBuffer(scheduler.Current(), color_dst_addr,
+                                        depth_addr, depth_size),
+              "CopyImageFromBuffer rejected exact-size depth->color image copy");
+      const auto &color_dst = cache.GetImage(color_dst_id);
+      Require(name, "CopyImageFromBuffer marks dst GPU-modified",
+              color_dst.IsGpuModified() && !color_dst.IsBufferModified() &&
+                  !color_dst.IsCpuDirty(),
+              "CopyImageFromBuffer did not mark destination GPU-modified");
+      Require(name, "CopyImageFromBuffer download dst",
+              TextureCacheTestAccess::TryDownload(cache, color_dst_id),
+              "failed to download CopyImageFromBuffer destination");
+      scheduler.Finish();
+      float copied_depth = 0.0f;
+      Libs::LibKernel::Memory::TryReadBacking(color_dst_addr, &copied_depth,
+                                              sizeof(copied_depth));
+      Require(name, "CopyImageFromBuffer depth value matches 0.25f",
+              copied_depth == 0.25f,
+              "CopyImageFromBuffer destination did not contain copied GPU depth 0.25f");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "direct-memory mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckResidentImageHeap() {
@@ -65351,6 +65571,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     vulkan.CheckBufferCacheProactiveAsyncReadback();
+    vulkan.CheckResolveDepthStencilAndCopyImageFromBuffer();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
@@ -65687,6 +65908,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     vulkan.CheckBufferCacheProactiveAsyncReadback();
+    vulkan.CheckResolveDepthStencilAndCopyImageFromBuffer();
   } else {
     skipped_device_checks = true;
   }

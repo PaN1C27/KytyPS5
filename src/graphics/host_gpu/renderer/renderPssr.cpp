@@ -175,14 +175,27 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			}
 		}
 	}
-	const auto acquire = [&](TextureBinding& binding, const uint32_t* words, bool storage) {
+	const auto acquire = [&](TextureBinding& binding, const uint32_t* words, bool storage,
+	                         bool allow_discard = false) {
 		auto& previous = cache.GetImage(binding.image_id);
 		if (!previous.registered || previous.binding.needs_rebind) {
 			previous.binding = {};
 			binding = resolve(words, storage);
 			BindImage(binding.image_id, storage);
 		}
-		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
+		const auto& target_image = cache.GetImage(binding.image_id);
+		const auto& target_view  = binding.desc.view_info;
+		const bool  discard =
+		    storage && allow_discard && !target_image.info.IsDepth() &&
+		    target_image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+		    target_view.base_level == 0 &&
+		    target_view.level_count == target_image.backing.mip_levels &&
+		    target_view.base_layer == 0 &&
+		    target_view.layer_count == target_image.backing.layers &&
+		    target_image.backing.extent.width == parameters.output_size[0] &&
+		    target_image.backing.extent.height == parameters.output_size[1] &&
+		    target_image.backing.extent.depth == 1;
+		binding.image_view = cache.FindTexture(binding.image_id, binding.desc, discard);
 	};
 	for (size_t i = 0; i < dlss_words.size(); ++i) {
 		if (dlss_bindings[i]) {
@@ -190,7 +203,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		}
 	}
 	acquire(input, request.input, false);
-	acquire(output, request.output, true);
+	acquire(output, request.output, true, true);
 	auto& source = cache.GetImage(input.image_id);
 	auto& destination = cache.GetImage(output.image_id);
 	const auto& source_view = input.desc.view_info;
