@@ -108,7 +108,7 @@ public:
 	                                   vk::ImageAspectFlagBits::eStencil);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
-	void ProcessDownloadImages();
+	bool ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.
 	[[nodiscard]] bool WriteBackImages();

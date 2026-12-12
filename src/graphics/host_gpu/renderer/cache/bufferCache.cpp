@@ -330,7 +330,11 @@ bool BufferCache::WaitWriteBack(uint64_t address, uint64_t size) {
 	if (GuestGpu::IsGpuThread() || !m_scheduler.Context().HasGpu()) {
 		m_scheduler.Wait(tick);
 	} else if (tick == m_scheduler.CurrentTick()) {
-		m_scheduler.Context().GetGpu().SendCommandSync([this, tick] { m_scheduler.Wait(tick); });
+		m_scheduler.Context().GetGpu().SendCommandSync([this, tick] {
+			if (tick == m_scheduler.CurrentTick()) {
+				m_scheduler.Flush();
+			}
+		});
 	}
 	m_scheduler.WaitPriorityOperations(tick);
 	return true;

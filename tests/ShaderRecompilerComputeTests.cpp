@@ -5329,8 +5329,10 @@ public:
             TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
             texture_cache.HasReadTrackedImage(auto_linear_address,
                                               sizeof(written2));
-        texture_cache.ProcessDownloadImages();
+        const bool downloaded_second = texture_cache.ProcessDownloadImages();
+        const bool downloaded_second_again = texture_cache.ProcessDownloadImages();
         handoff_state_ok =
+            downloaded_second && !downloaded_second_again &&
             !TextureCacheTestAccess::PendingDownload(texture_cache, auto_img) &&
             texture_cache.WriteBackTick(auto_linear_address,
                                         sizeof(written2)) != 0 &&
@@ -5434,6 +5436,47 @@ public:
       std::memcpy(partial_tail.data(),
                   reinterpret_cast<const void *>(auto_write_address + 16),
                   sizeof(partial_tail));
+
+      // Off-GpuThread TextureCache::ReadMemory flushes on GpuThread without
+      // stalling GpuThread while the calling thread waits on priority writeback.
+      constexpr uint64_t async_fault_address = fault_base + 0x37000;
+      constexpr std::array<float, 4> texel6{20.0f, 21.0f, 22.0f, 23.0f};
+      constexpr auto written6 = std::bit_cast<std::array<uint32_t, 4>>(texel6);
+      std::memset(reinterpret_cast<void *>(async_fault_address), 0x22, 0x1000);
+      std::binary_semaphore park_prio{0};
+      std::binary_semaphore prio_entered{0};
+      gpu.SendCommandSync([&] {
+        scheduler.DeferPriorityOperation([&] {
+          prio_entered.release();
+          park_prio.acquire();
+        });
+        scheduler.Flush();
+        (void)write_linear(async_fault_address, texel6);
+      });
+      prio_entered.acquire();
+      std::array<uint32_t, 4> read_sixth{};
+      std::atomic<bool> sixth_done{false};
+      std::thread sixth_reader([&] {
+        std::memcpy(read_sixth.data(),
+                    reinterpret_cast<const void *>(async_fault_address),
+                    sizeof(read_sixth));
+        sixth_done = true;
+      });
+      // Wait briefly until sixth_reader has flushed its download on GpuThread,
+      // then verify GpuThread responds immediately while priority ops are parked.
+      bool gpu_responsive_while_waiting = false;
+      for (int attempt = 0; attempt < 200; ++attempt) {
+        if (texture_cache.WriteBackTick(async_fault_address, sizeof(written6)) != 0) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      gpu.SendCommandSync([&] {
+        gpu_responsive_while_waiting = !sixth_done.load();
+      });
+      park_prio.release();
+      sixth_reader.join();
+
       LibKernel::Memory::InstallGpuResources(nullptr);
 
       Require("GpuCommandLane", "auto linear first read fault",
@@ -5462,6 +5505,10 @@ public:
                   partial_head == written1 && partial_tail == written2,
               "an adjacent or partial CPU write lost GPU linear image bytes or "
               "falsely promoted async readback");
+      Require("GpuCommandLane", "off-GpuThread ReadMemory does not stall GpuThread",
+              gpu_responsive_while_waiting && read_sixth == written6,
+              "off-GpuThread TextureCache::ReadMemory blocked GpuThread or "
+              "failed to publish image bytes");
     }
 
     resources.UnmapMemory(fault_base, fault_size);

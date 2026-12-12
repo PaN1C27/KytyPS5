@@ -160,7 +160,11 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (GuestGpu::IsGpuThread() || !HasGpu()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
-		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		GetGpu().SendCommandSync([this, tick] {
+			if (tick == m_command_scheduler.CurrentTick()) {
+				m_command_scheduler.Flush();
+			}
+		});
 	}
 	m_command_scheduler.WaitPriorityOperations(tick);
 	return true;

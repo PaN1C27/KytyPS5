@@ -526,8 +526,9 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto& info   = image.info;
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
-	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
-	                   : (m_readback_linear_images || image.cpu_read)) {
+	if (info.IsTiled()
+	        ? ((m_readback_tiled_images && texels <= SmallTiledReadbackTexels) || image.cpu_read)
+	        : (m_readback_linear_images || image.cpu_read)) {
 		m_download_images.insert(id);
 	}
 }
@@ -2460,8 +2461,10 @@ bool TextureCache::ReadMemory(uint64_t address, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     address, size);
 	}
-	auto download_on_gpu = [this, page_begin, page_end, address, size, is_write] {
-		uint64_t wait_tick = 0;
+	const bool from_other_thread = m_scheduler.Context().HasGpu() && !GuestGpu::IsGpuThread();
+	uint64_t   wait_tick         = 0;
+	auto       download_on_gpu   = [this, page_begin, page_end, address, size, is_write,
+	                                from_other_thread, &wait_tick] {
 		{
 			std::scoped_lock lock {m_lock};
 			Common::SmallVector<ImageId, 8> image_ids;
@@ -2480,19 +2483,28 @@ bool TextureCache::ReadMemory(uint64_t address, uint64_t size, bool is_write) {
 				}
 				m_download_images.erase(id);
 				if (DownloadImageMemory(id, true)) {
-					wait_tick = m_scheduler.CurrentTick();
+					wait_tick = std::max(wait_tick, m_scheduler.CurrentTick());
 				} else {
 					UntrackImageRead(id);
 				}
 			}
 		}
 		if (wait_tick != 0) {
-			m_scheduler.Wait(wait_tick);
-			m_scheduler.WaitPriorityOperations(wait_tick);
+			if (from_other_thread) {
+				if (wait_tick == m_scheduler.CurrentTick()) {
+					m_scheduler.Flush();
+				}
+			} else {
+				m_scheduler.Wait(wait_tick);
+				m_scheduler.WaitPriorityOperations(wait_tick);
+			}
 		}
 	};
-	if (m_scheduler.Context().HasGpu() && !GuestGpu::IsGpuThread()) {
+	if (from_other_thread) {
 		m_scheduler.Context().GetGpu().SendCommandSync(std::move(download_on_gpu));
+		if (wait_tick != 0) {
+			m_scheduler.WaitPriorityOperations(wait_tick);
+		}
 	} else {
 		download_on_gpu();
 	}
@@ -2877,12 +2889,11 @@ void TextureCache::RunGarbageCollector() {
 	}
 }
 
-void TextureCache::ProcessDownloadImages() {
+bool TextureCache::ProcessDownloadImages() {
 	if (m_readback_linear_images || m_readback_tiled_images) {
-		(void)DownloadQueuedImages();
-		return;
+		return DownloadQueuedImages();
 	}
-	(void)DownloadCpuReadImages();
+	return DownloadCpuReadImages();
 }
 
 bool TextureCache::WriteBackImages() {

@@ -1065,7 +1065,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
 	if (interrupt) {
 		(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
-		m_renderer.GetTextureCache().ProcessDownloadImages();
+		(void)m_renderer.GetTextureCache().ProcessDownloadImages();
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
@@ -1180,7 +1180,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
-	m_renderer.GetTextureCache().ProcessDownloadImages();
+	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
 	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(
@@ -1192,7 +1192,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
-	m_renderer.GetTextureCache().ProcessDownloadImages();
+	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
 	(void)m_renderer.GetBufferCache().WriteBackHotBuffers();
 	GetScheduler().DeferPriorityOperation(
