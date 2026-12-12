@@ -157,12 +157,12 @@ struct ShaderModule {
 	vk::ShaderModule                             module = nullptr;
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
-	ModuleCompatCache                            compat;
 	std::vector<uint32_t>                        function_code;
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	ModuleCompatCache                            compat;
 };
 
 void PrepareModuleCompatCache(const ShaderRecompiler::IR::ResourcePlan& resource_plan,

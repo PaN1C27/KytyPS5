@@ -577,7 +577,7 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
 	uint32_t condition = 0;
-	LibKernel::Memory::ReadGuestMemory(addr, &condition, sizeof(condition));
+	cp.ReadSyncMemory(addr, &condition, sizeof(condition));
 	if (condition == 0) {
 		return payload_dw + exec_count;
 	}
@@ -609,7 +609,7 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
 	uint64_t compare_value = 0;
-	LibKernel::Memory::ReadGuestMemory(compare_vaddr, &compare_value, sizeof(compare_value));
+	cp.ReadSyncMemory(compare_vaddr, &compare_value, sizeof(compare_value));
 	if (TestWaitRegMemValue(compare_value, reference, mask, function)) {
 		cp.ProcessIndirectBuffer({then_buffer, then_num_dw}, true);
 	} else if (mode == 2 && else_num_dw != 0) {

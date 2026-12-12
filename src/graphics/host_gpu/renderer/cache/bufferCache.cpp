@@ -116,7 +116,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 			m_page_table[page] = {};
 		}
 	}
-	const auto size_pages = pages.last_exclusive - pages.first;
+	const auto size_pages   = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
@@ -128,8 +128,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 		for (uint64_t i = 0; i < size_pages; ++i) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
 		}
-		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
+		WriteDataBuffer(m_bda_pagetable_buffer, table_offset, addresses.data(),
+		                addresses.size() * sizeof(vk::DeviceAddress));
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
 		m_scheduler.Context().NotifyRayTracingMemoryWrite(buffer.CpuAddress(), buffer.Size());
 	} else {
@@ -389,7 +389,16 @@ void BufferCache::TouchHotReadbackRange(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ForgetHotReadbackRange(uint64_t vaddr, uint64_t size) {
-	if (m_hot_readback_blocks.empty() || size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+	if (size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	if (!m_hot_sync_ranges.empty()) {
+		const auto end = vaddr + size;
+		std::erase_if(m_hot_sync_ranges, [&](const HotSyncRange& entry) {
+			return entry.addr < end && vaddr < entry.addr + entry.size;
+		});
+	}
+	if (m_hot_readback_blocks.empty()) {
 		return;
 	}
 	const auto begin = Common::AlignDown(vaddr, HotBlockSize);
@@ -398,6 +407,153 @@ void BufferCache::ForgetHotReadbackRange(uint64_t vaddr, uint64_t size) {
 	     it != m_hot_readback_blocks.end() && it->first < end;) {
 		it = m_hot_readback_blocks.erase(it);
 	}
+}
+
+void BufferCache::RecordHotSyncRange(uint64_t vaddr, uint64_t size, uint32_t min_hits) {
+	if (!GuestGpu::IsGpuThread() || size == 0 || !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, HotSyncAlign);
+	const auto end   = Common::AlignUp(vaddr + size, HotSyncAlign);
+	if (end <= begin || (end - begin) > TRACKER_PAGE_SIZE) {
+		return;
+	}
+	const uint64_t aligned_size = end - begin;
+	for (auto& entry: m_hot_sync_ranges) {
+		if (entry.addr == begin && entry.size == aligned_size) {
+			if (entry.last_hit_epoch != m_writeback_epoch) {
+				++entry.hits;
+				entry.last_hit_epoch = m_writeback_epoch;
+			}
+			if (entry.hits >= min_hits) {
+				entry.armed = true;
+			}
+			return;
+		}
+	}
+	if (m_hot_sync_ranges.size() >= MaxHotSyncRanges) {
+		std::erase_if(m_hot_sync_ranges, [this](const HotSyncRange& entry) {
+			return m_writeback_epoch - entry.last_hit_epoch > HotSyncTtlEpochs;
+		});
+	}
+	if (m_hot_sync_ranges.size() >= MaxHotSyncRanges) {
+		auto victim = m_hot_sync_ranges.end();
+		for (auto it = m_hot_sync_ranges.begin(); it != m_hot_sync_ranges.end(); ++it) {
+			if (!it->armed &&
+			    (victim == m_hot_sync_ranges.end() || it->last_hit_epoch < victim->last_hit_epoch)) {
+				victim = it;
+			}
+		}
+		if (victim == m_hot_sync_ranges.end()) {
+			victim = std::ranges::min_element(m_hot_sync_ranges, {}, &HotSyncRange::last_hit_epoch);
+		}
+		m_hot_sync_ranges.erase(victim);
+	}
+	m_hot_sync_ranges.push_back(
+	    {begin, aligned_size, UINT64_MAX, m_writeback_epoch, 1u, min_hits <= 1u});
+}
+
+void BufferCache::TouchHotSyncRange(uint64_t vaddr, uint64_t size) {
+	if (m_hot_sync_ranges.empty() || !GuestGpu::IsGpuThread() || size == 0 ||
+	    !(GuestRange {vaddr, size}.Valid())) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, HotSyncAlign);
+	const auto end   = Common::AlignUp(vaddr + size, HotSyncAlign);
+	if (end <= begin || (end - begin) > TRACKER_PAGE_SIZE) {
+		return;
+	}
+	const uint64_t aligned_size = end - begin;
+	for (auto& entry: m_hot_sync_ranges) {
+		if (entry.addr == begin && entry.size == aligned_size) {
+			entry.last_hit_epoch = m_writeback_epoch;
+			return;
+		}
+	}
+}
+
+bool BufferCache::MaybeWriteBackHotSyncRanges(
+    std::span<const std::pair<uint64_t, uint64_t>> written_ranges) {
+	if (m_hot_sync_ranges.empty() || written_ranges.empty() || !m_scheduler.Active()) {
+		return false;
+	}
+	bool any_match = false;
+	for (size_t i = 0; i < m_hot_sync_ranges.size();) {
+		const auto& entry = m_hot_sync_ranges[i];
+		if (m_writeback_epoch - entry.last_hit_epoch > HotSyncTtlEpochs) {
+			m_hot_sync_ranges.erase(m_hot_sync_ranges.begin() + static_cast<ptrdiff_t>(i));
+			continue;
+		}
+		if (entry.armed && entry.last_flush_epoch != m_writeback_epoch) {
+			for (const auto& [written_addr, written_size]: written_ranges) {
+				if (written_size == 0 || !(GuestRange {written_addr, written_size}.Valid())) {
+					continue;
+				}
+				if (entry.addr < written_addr + written_size &&
+				    written_addr < entry.addr + entry.size) {
+					any_match = true;
+					break;
+				}
+			}
+		}
+		++i;
+		if (any_match) {
+			break;
+		}
+	}
+	if (!any_match) {
+		return false;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	std::vector<size_t>                        matched_indices;
+	for (size_t i = 0; i < m_hot_sync_ranges.size();) {
+		auto& entry = m_hot_sync_ranges[i];
+		if (m_writeback_epoch - entry.last_hit_epoch > HotSyncTtlEpochs) {
+			m_hot_sync_ranges.erase(m_hot_sync_ranges.begin() + static_cast<ptrdiff_t>(i));
+			continue;
+		}
+		if (entry.armed && entry.last_flush_epoch != m_writeback_epoch) {
+			bool matched = false;
+			for (const auto& [written_addr, written_size]: written_ranges) {
+				if (written_size == 0 || !(GuestRange {written_addr, written_size}.Valid())) {
+					continue;
+				}
+				const uint64_t written_end = written_addr + written_size;
+				if (entry.addr < written_end && written_addr < entry.addr + entry.size) {
+					matched = true;
+					break;
+				}
+			}
+			if (matched) {
+				const auto page_begin = Common::AlignDown(entry.addr, TRACKER_PAGE_SIZE);
+				const auto page_end   = Common::AlignUp(entry.addr + entry.size, TRACKER_PAGE_SIZE);
+				runs.emplace_back(page_begin, page_end);
+				matched_indices.push_back(i);
+			}
+		}
+		++i;
+	}
+	if (runs.empty()) {
+		return false;
+	}
+	std::ranges::sort(runs);
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	merged.reserve(runs.size());
+	for (const auto& [b, e]: runs) {
+		if (!merged.empty() && b <= merged.back().second) {
+			merged.back().second = std::max(merged.back().second, e);
+		} else {
+			merged.emplace_back(b, e);
+		}
+	}
+	if (!WriteBackRunsAsync(merged)) {
+		return false;
+	}
+	for (const size_t idx: matched_indices) {
+		m_hot_sync_ranges[idx].last_flush_epoch = m_writeback_epoch;
+	}
+	m_scheduler.Flush();
+	return true;
 }
 
 bool BufferCache::WriteBackHotBuffers() {
@@ -429,6 +585,19 @@ bool BufferCache::WriteBackHotBuffers() {
 	}
 	if (hot_runs.empty()) {
 		return false;
+	}
+	return WriteBackRunsAsync(hot_runs);
+}
+
+bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_t>> hot_runs) {
+	if (hot_runs.empty() || !m_scheduler.Active()) {
+		return false;
+	}
+	{
+		std::shared_lock lock(m_gpu_modified_mutex);
+		if (m_gpu_modified_ranges.Empty()) {
+			return false;
+		}
 	}
 
 	struct BufferBatch {

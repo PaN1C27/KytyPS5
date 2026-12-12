@@ -602,8 +602,7 @@ void ImageHeap::WriteDescriptors() {
 	m_writes.clear();
 }
 
-void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
-                       vk::PipelineLayout layout) {
+void ImageHeap::FlushUploads(CommandBuffer& buffer) {
 	KYTY_PROFILER_FUNCTION();
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
@@ -616,6 +615,12 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		view->dirty_begin = view->dirty_end = 0;
 	}
 	m_active.clear();
+}
+
+void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
+                       vk::PipelineLayout layout) {
+	KYTY_PROFILER_FUNCTION();
+	FlushUploads(buffer);
 	Retire();
 	// Images that left the read layout since discovery, such as by its own uploads, return to it
 	// now, freed ones too; the next discovery still takes their changes.

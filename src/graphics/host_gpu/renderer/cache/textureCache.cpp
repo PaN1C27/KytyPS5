@@ -1499,6 +1499,46 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 			}
 		});
 	}
+	bool    copied_to_depth          = false;
+	bool    preserve_buffer_modified = false;
+	bool    preserve_cpu_read        = false;
+	bool    preserve_tracked         = false;
+	ImageId retired_standalone {};
+	if (association) {
+		auto& existing = m_slot_images[association];
+		if (!existing.depth_id && existing.backing.image != nullptr) {
+			// A standalone stencil target or single-sample R8Uint storage image can become the
+			// stencil plane of this combined target. Preserve its last GPU writes, then retire
+			// the standalone image via FreeImage so any resident ImageHeap or active binding
+			// keeps a valid VkImage until the tick finishes and rediscovers the association on
+			// the next draw instead of transitioning a null backing image.
+			if (existing.IsGpuModified() &&
+			    (existing.backing.format == vk::Format::eS8Uint ||
+			     (existing.backing.format == vk::Format::eR8Uint && existing.backing.samples == 1 &&
+			      depth.backing.samples == 1))) {
+				RefreshImage(association);
+				EXIT_NOT_IMPLEMENTED(existing.backing.samples != 1 || depth.backing.samples != 1);
+				const auto linear = m_tiler.GetScratchBuffer(existing.info.LinearSize());
+				auto       copies = existing.info.BufferCopies(linear.offset);
+				existing.Download(copies, linear.buffer, linear.offset, linear.size);
+				for (auto& copy: copies) {
+					copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+					copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
+				}
+				depth.Upload(copies, linear.buffer, linear.offset, linear.size);
+				copied_to_depth = true;
+			} else if (existing.IsBufferModified()) {
+				preserve_buffer_modified = true;
+			}
+			preserve_cpu_read = existing.cpu_read;
+			preserve_tracked  = existing.IsTracked();
+			if (existing.binding.is_bound || existing.binding.is_target) {
+				existing.binding.needs_rebind = true;
+			}
+			retired_standalone = association;
+			association        = {};
+		}
+	}
 	if (!association) {
 		ImageInfo info {};
 		info.data   = stencil;
@@ -1509,51 +1549,6 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
 		m_resolve_cache.Invalidate();
-		// A standalone stencil target or single-sample R8Uint storage image can become the stencil
-		// plane of this combined target. Preserve its last GPU writes before the record begins
-		// referring to its new owner.
-		if (!record.depth_id && record.IsGpuModified() &&
-		    (record.backing.format == vk::Format::eS8Uint ||
-		     (record.backing.format == vk::Format::eR8Uint && record.backing.samples == 1 &&
-		      depth.backing.samples == 1))) {
-			RefreshImage(association);
-			EXIT_NOT_IMPLEMENTED(record.backing.samples != 1 || depth.backing.samples != 1);
-			const auto linear = m_tiler.GetScratchBuffer(record.info.LinearSize());
-			auto       copies = record.info.BufferCopies(linear.offset);
-			record.Download(copies, linear.buffer, linear.offset, linear.size);
-			for (auto& copy: copies) {
-				copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
-				copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
-			}
-			depth.Upload(copies, linear.buffer, linear.offset, linear.size);
-		}
-		if (!record.depth_id && record.backing.image != nullptr) {
-			// Release the standalone GPU image once this record becomes a metadata-only stencil
-			// association, while preserving the ImageId and page tracking in place.
-			m_total_used_memory -= record.AccountedSize();
-			const auto old_image = std::exchange(record.backing.image, nullptr);
-			const auto old_alloc = std::exchange(record.backing.allocation, nullptr);
-			record.backing.format = vk::Format::eUndefined;
-			record.backing.usage  = {};
-			record.backing.state  = {};
-			record.backing.subresource_states.clear();
-			auto old_views = std::exchange(record.views, {});
-			auto release   = [&graphics = m_graphics, old_image, old_alloc,
-			                old_views = std::move(old_views)]() mutable {
-				for (const auto& cached: old_views) {
-					graphics.device.destroyImageView(cached.view, nullptr);
-				}
-				VulkanImage tmp {};
-				tmp.image      = old_image;
-				tmp.allocation = old_alloc;
-				graphics.DeleteImage(tmp);
-			};
-			if (m_scheduler.Active()) {
-				m_scheduler.DeferOperation(std::move(release));
-			} else {
-				release();
-			}
-		}
 		ImageInfo plane {};
 		plane.data         = stencil;
 		plane.pixel_format = vk::Format::eS8Uint;
@@ -1576,6 +1571,22 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.info                 = plane;
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
+		if (copied_to_depth) {
+			record.RefreshComplete();
+			record.ClearBufferModified();
+			record.MarkGpuModified();
+		} else if (preserve_buffer_modified) {
+			record.MarkBufferModified();
+		}
+		record.cpu_read |= preserve_cpu_read;
+	}
+	if (preserve_tracked) {
+		// Arm write tracking on the replacement record before releasing the retired standalone
+		// image so guest stencil pages stay write-protected without an unguarded window.
+		TrackImage(association);
+	}
+	if (retired_standalone) {
+		FreeImage(retired_standalone);
 	}
 
 	return association;

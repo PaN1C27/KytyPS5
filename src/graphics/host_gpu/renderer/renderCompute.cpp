@@ -467,6 +467,9 @@ void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffe
 	    layout.dynamic_indirect_buffers ? input_info.stage.resources->buffers.size()
 	                                    : program.info.buffers.size();
 	uint32_t next_child_slot = layout.live_base_buffer_count;
+	const bool check_hot_sync = m_context.GetBufferCache().HasHotSyncRanges();
+	std::array<std::pair<uint64_t, uint64_t>, 64> hot_sync_writes {};
+	size_t                                        hot_sync_write_count = 0;
 	for (uint32_t resource = 0; resource < total_resources; ++resource) {
 		const uint32_t meta_index =
 		    (!layout.dynamic_indirect_buffers || resource < layout.base_buffer_count)
@@ -485,8 +488,15 @@ void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffe
 		if (source.address != 0 && source.size != 0) {
 			m_compute_sync.RecordWriteRange(source.address, source.size);
 			m_compute_sync.has_buffer_writes = true;
+			if (check_hot_sync && hot_sync_write_count < hot_sync_writes.size()) {
+				hot_sync_writes[hot_sync_write_count++] = {source.address, source.size};
+			}
 		}
 	}
+	const bool flushed_hot_sync =
+	    hot_sync_write_count != 0 &&
+	    m_context.GetBufferCache().MaybeWriteBackHotSyncRanges(
+	        std::span {hot_sync_writes.data(), hot_sync_write_count});
 	if (bindings.shared_memory.buffer != nullptr) {
 		m_compute_sync.used_shared_memory = true;
 		m_compute_sync.has_buffer_writes  = true;
@@ -495,9 +505,14 @@ void RenderExecutor::RecordComputeDispatch(vk::CommandBuffer            vk_buffe
 		m_compute_sync.untracked_write   = true;
 		m_compute_sync.has_buffer_writes = true;
 		m_context.NotifyRayTracingUntrackedWrite();
-		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
-		++m_compute_sync.compute_sync_barriers;
-		m_compute_sync.ClearBatch();
+		if (!flushed_hot_sync) {
+			ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
+			++m_compute_sync.compute_sync_barriers;
+			m_compute_sync.ClearBatch();
+		}
+	}
+	if (flushed_hot_sync) {
+		m_compute_sync.ResetAll();
 	}
 }
 
@@ -612,6 +627,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
+	if (pipeline.uses_image_heap) {
+		m_context.GetImageHeap().FlushUploads(buffer);
+	}
+
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -722,7 +741,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetCommandScheduler().PopPendingOperations(false);
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
-	const bool cpu_known = !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
+	const bool cpu_known = !m_compute_sync.untracked_write &&
+	                       !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	                       LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
 	if (cpu_known && (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
@@ -834,6 +854,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// Reserve before capturing vk_buffer in case wrapping submits and starts a new buffer.
 		dispatch_offset =
 		    m_indirect_dispatch_buffer->Reserve(sizeof(vk::DispatchIndirectCommand), 4);
+	}
+	if (pipeline.uses_image_heap) {
+		m_context.GetImageHeap().FlushUploads(buffer);
 	}
 	const auto vk_buffer       = buffer.Handle();
 	Buffer*    indirect_buffer = args_buffer;

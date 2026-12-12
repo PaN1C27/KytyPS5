@@ -771,9 +771,13 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			                       pair.tri_nodes != nullptr && pair.triangles != nullptr;
 			const bool has_tracked_range =
 			    pair.blas_range_size != 0 || (empty && pair.box_count == 0);
+			const bool pending_clean =
+			    has_tracked_range && !pair.dirty && ready && pair.built && !pair.dynamic &&
+			    !pair.geometry_known && m_applied < pair.update_serial;
 			const bool clean =
-			    has_tracked_range && !pair.dirty &&
-			    ((ready && pair.built && pair.geometry_known) || empty);
+			    (has_tracked_range && !pair.dirty &&
+			     ((ready && pair.built && pair.geometry_known) || empty)) ||
+			    pending_clean;
 			const bool rebuild = ready && !pair.built;
 			const bool update =
 			    ready && !rebuild && !clean &&

@@ -127,6 +127,7 @@ struct BufferResource {
 	bool                   formatted          = false;
 	bool                   raw_or_typed       = false;
 	bool                   scalar             = false;
+	bool                   has_record_byte_offset = false;
 	bool                   live               = false;
 	uint32_t               indirect_root              = NoIndirectBuffer;
 	uint32_t               indirect_mapping_offset    = 0;

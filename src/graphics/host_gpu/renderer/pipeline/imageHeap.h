@@ -41,6 +41,8 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
+	// Uploads dirty view slot words before draw/dispatch command recording captures the command buffer.
+	void FlushUploads(CommandBuffer& buffer);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	// CPU write fault, on any thread.

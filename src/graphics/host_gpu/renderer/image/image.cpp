@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cinttypes>
 #include <cstdint>
 #include <fmt/format.h>
 #include <xxhash.h>
@@ -124,6 +125,13 @@ vk::PipelineStageFlags2 Image::TransitStage(vk::AccessFlags2 destination_access)
 void Image::AppendBarriers(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                            vk::PipelineStageFlags2              destination_stage,
                            std::optional<ImageSubresourceRange> range, Barriers& out_barriers) {
+	if (backing.image == nullptr) {
+		EXIT("Image::AppendBarriers: null backing image (addr=0x%016" PRIx64
+		     " size=0x%" PRIx64 " fmt=%d depth_id=%u registered=%d heap_refs=%u)\n",
+		     info.data.address, info.data.size, static_cast<int>(info.pixel_format),
+		     depth_id.index, static_cast<int>(registered),
+		     heap_refs.load(std::memory_order_relaxed));
+	}
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
 	if (range && info.IsVolume()) {

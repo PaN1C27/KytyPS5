@@ -32,11 +32,10 @@ inline constexpr BufferId NULL_BUFFER_ID {0};
 
 class BufferCache {
 public:
-	static constexpr uint32_t CACHING_PAGEBITS  = 14;
-	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
-	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
-	static constexpr uint64_t BDA_PAGETABLE_SIZE =
-	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
+	static constexpr uint32_t CACHING_PAGEBITS   = 14;
+	static constexpr uint64_t CACHING_PAGESIZE   = uint64_t {1} << CACHING_PAGEBITS;
+	static constexpr uint64_t CACHING_NUMPAGES   = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
+	static constexpr uint64_t BDA_PAGETABLE_SIZE = CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
 
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE
@@ -117,6 +116,11 @@ public:
 	bool                   WaitWriteBack(uint64_t address, uint64_t size);
 	// Proactively records async downloads for GPU-dirty bytes in hot CPU-accessed blocks.
 	[[nodiscard]] bool     WriteBackHotBuffers();
+	void                   RecordHotSyncRange(uint64_t vaddr, uint64_t size, uint32_t min_hits = 1);
+	void                   TouchHotSyncRange(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     HasHotSyncRanges() const noexcept { return !m_hot_sync_ranges.empty(); }
+	[[nodiscard]] bool     MaybeWriteBackHotSyncRanges(
+	    std::span<const std::pair<uint64_t, uint64_t>> written_ranges);
 	void                   AdvanceWriteBackEpoch() noexcept { ++m_writeback_epoch; }
 	void                   ForgetHotReadbackRange(uint64_t vaddr, uint64_t size);
 	// Color metadata the GPU found free of the clear keys in `keys` (bits of code >> 5) stays so
@@ -163,7 +167,19 @@ private:
 	static constexpr uint64_t HotBlockSize = 256 * 1024;
 	static constexpr size_t   MaxHotReadbackBlocks = 512;
 	static constexpr uint64_t HotBlockTtlEpochs = 600;
+	static constexpr uint64_t HotSyncTtlEpochs  = 300;
 	static constexpr uint64_t MaxProactiveDownloadPerFlush = 16 * 1024 * 1024;
+	static constexpr size_t   MaxHotSyncRanges = 64;
+	static constexpr uint64_t HotSyncAlign     = 64;
+
+	struct HotSyncRange {
+		uint64_t addr             = 0;
+		uint64_t size             = 0;
+		uint64_t last_flush_epoch = UINT64_MAX;
+		uint64_t last_hit_epoch   = 0;
+		uint32_t hits             = 0;
+		bool     armed            = false;
+	};
 
 	struct WriteBack {
 		uint64_t                id          = 0;
@@ -199,6 +215,7 @@ private:
 	void               RefreshPendingSubpageBounds() noexcept;
 	void               RecordHotReadbackRange(uint64_t vaddr, uint64_t size);
 	void               TouchHotReadbackRange(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_t>> runs);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -218,6 +235,7 @@ private:
 	uint64_t                                          m_next_write_back_id = 0;
 	// GPU-thread-only map of 256 KiB blocks recently faulted by the CPU -> last confirmed epoch.
 	std::map<uint64_t, uint64_t>                      m_hot_readback_blocks;
+	std::vector<HotSyncRange>                         m_hot_sync_ranges;
 	uint64_t                                          m_writeback_epoch = 0;
 	// GPU-thread-only clean sub-page guest writes pending batched upload to registered buffers.
 	RangeSet                                          m_pending_subpage_writes;

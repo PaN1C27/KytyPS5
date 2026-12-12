@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
+#include <type_traits>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -84,6 +85,12 @@ template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// compat is derived in memory on load via PrepareModuleCompatCache.
 	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, compat] =
 	    stage;
+	static_assert(std::is_same_v<std::remove_cvref_t<decltype(rect_parameters)>,
+	                             std::vector<RectListParameter>>);
+	static_assert(std::is_same_v<std::remove_cvref_t<decltype(mesh_task)>, bool>);
+	static_assert(std::is_same_v<std::remove_cvref_t<decltype(compat)>, ModuleCompatCache>);
+	(void)handle;
+	(void)function_code;
 	(void)compat;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }

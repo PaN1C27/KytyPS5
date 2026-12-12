@@ -275,6 +275,24 @@ template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, 
 template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, uint64_t, uint64_t,
                                                      uint32_t);
 
+void CommandProcessor::ReadSyncMemory(uint64_t addr, void* dst, uint64_t size) {
+	if (GuestRange {addr, size}.Valid() && m_renderer.IsMapped(addr, size)) {
+		auto& buffers = m_renderer.GetBufferCache();
+		if (buffers.HasHotSyncRanges()) {
+			buffers.TouchHotSyncRange(addr, size);
+		}
+		if (buffers.WriteBackTick(addr, size) != 0) {
+			buffers.RecordHotSyncRange(addr, size, 2u);
+			(void)buffers.WaitWriteBack(addr, size);
+		}
+		if (buffers.HasGpuDirtyBytes(addr, size)) {
+			buffers.RecordHotSyncRange(addr, size, 2u);
+			buffers.ReadMemoryExactPages(addr, size);
+		}
+	}
+	LibKernel::Memory::ReadGuestMemory(addr, dst, size);
+}
+
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
 	if (signal) {
 		SyncCompute();

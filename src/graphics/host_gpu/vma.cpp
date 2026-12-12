@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <mutex>
 
 namespace Libs::Graphics {
 
@@ -94,6 +95,8 @@ void GraphicContext::RecordDeviceCheckpoint(vk::CommandBuffer       cmd,
 }
 
 void GraphicContext::LogDeviceFaultInfo() {
+	static std::mutex fault_log_mutex;
+	std::lock_guard   fault_log_guard(fault_log_mutex);
 	if (m_fault_logged.exchange(true, std::memory_order_acq_rel)) {
 		return;
 	}
@@ -233,8 +236,8 @@ void GraphicContext::LogDeviceFaultInfo() {
 	}
 
 	if (has_valid) {
-		const uint64_t win_begin = std::max(tail, min_seq > 2 ? min_seq - 2 : uint64_t {0});
-		const uint64_t win_end   = std::min(head, std::min(max_seq + 3, win_begin + 32));
+		const uint64_t win_begin = std::max(tail, min_seq > 48 ? min_seq - 48 : uint64_t {0});
+		const uint64_t win_end   = std::min(head, std::min(max_seq + 4, win_begin + 64));
 		Log::WriteToConsoleAndLog(fmt::format("  checkpoint window [{}, {}):\n", win_begin, win_end));
 		for (uint64_t seq = win_begin; seq < win_end; ++seq) {
 			Log::WriteToConsoleAndLog(fmt::format("    {}\n", format_checkpoint(seq)));

@@ -24,6 +24,18 @@ uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferRes
 	// OOB_SELECT=2 tests only NumRecords != 0. A zero-stride vector access still spans its payload.
 	if (!resource.scalar && size != 0u && descriptor.Stride() == 0u && descriptor.OutOfBounds() == 2u)
 		return std::max(size, uint64_t {resource.max_byte_extent});
+	// Zero-offset structured formatted accesses only touch [0, fmt_bytes) of each record; rounding
+	// up to 4 bytes preserves 32-bit SSBO subword bounds while trimming trailing AoS padding.
+	if (!resource.scalar && !resource.has_record_byte_offset && resource.formatted &&
+	    !resource.raw_or_typed && descriptor.OutOfBounds() == 0u && descriptor.Stride() > 0u &&
+	    descriptor.NumRecords() > 0u && !descriptor.SwizzleEnabled() && !descriptor.AddTid()) {
+		const auto     info = Format::GetFormatInfo(descriptor.Format());
+		const uint32_t tail = (info.byte_size + 3u) & ~3u;
+		if (info.type != Format::ComponentType::Unknown && info.byte_size != 0u &&
+		    tail < descriptor.Stride()) {
+			return static_cast<uint64_t>(descriptor.NumRecords() - 1u) * descriptor.Stride() + tail;
+		}
+	}
 	return size;
 }
 

@@ -4781,6 +4781,9 @@ public:
     constexpr uint32_t label_gpu_value = 0x7e57ab1eu;
     constexpr uint64_t label_value = 0x0123456789abcdefull;
     gpu.SendCommandSync([&] {
+      // Clear hot-readback tracking warmed by the preceding fault_base+0xe000 sub-test
+      // (same 256 KiB HotBlockSize) so this sub-test exercises cold GPU-written bytes beside a label.
+      buffer_cache.ForgetHotReadbackRange(label_gpu_address, sizeof(label_gpu_value));
       auto dirty = buffer_cache.ObtainBuffer(
           label_gpu_address, sizeof(label_gpu_value), true, false);
       Require("GpuCommandLane", "label page setup",
@@ -10444,7 +10447,10 @@ public:
                   texture_cache.GetImage(first_stencil_association).depth_id ==
                       ms_depth_image &&
                   second_stencil_association &&
-                  second_stencil_association == stencil_storage_image &&
+                  second_stencil_association != stencil_storage_image &&
+                  !texture_cache.GetImage(stencil_storage_image).registered &&
+                  texture_cache.GetImage(stencil_storage_image).backing.image != nullptr &&
+                  texture_cache.GetImage(second_stencil_association).backing.image == nullptr &&
                   texture_cache.GetImage(second_stencil_association).IsTracked() &&
                   texture_cache.GetImage(second_stencil_association).depth_id ==
                       ms_depth_image,
@@ -19392,9 +19398,17 @@ public:
           storage_img.backing.image, vk::ImageLayout::eTransferDstOptimal,
           &clear_storage, 1, &color_range);
       cache.MarkGpuWritten(storage_id);
+      storage_img.binding.is_bound = true;
       Require(name, "re-associate depth target",
               cache.FindDepthTarget(depth_id, depth_desc) != nullptr,
               "failed to re-bind depth target after stencil storage write");
+      Require(name, "retired stencil storage keeps valid backing until tick end",
+              !storage_img.registered && storage_img.backing.image != nullptr &&
+                  storage_img.binding.needs_rebind,
+              "AssociateStencil nulled or left registered a retired standalone stencil image");
+      storage_img.binding = {};
+      storage_img.Transit(storage_img.ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
+                          scheduler.Current().Handle());
 
       auto &depth_img = cache.GetImage(depth_id);
       vk::BufferImageCopy stencil_copy{};
@@ -23446,12 +23460,20 @@ public:
           executor, std::span<PreparedBindings *const>{}, std::span{&ordered_color, 1u});
       auto ordered_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
           executor, scheduler.Current(), &ordered_color, 1, ordered_depth);
+      const auto associated_ordered_stencil = texture_cache.FindImageFromRange(
+          ordered_color_address, target_mip_size, false);
       Require(name, "color-before-depth acquisition order",
               ordered_color.image_id != stale_ordered_color &&
                   ordered_rendering.color_attachments[0].image_view != nullptr &&
                   ordered_rendering.depth_stencil_attachment.image_view != nullptr &&
-                  texture_cache.GetImage(ordered_color.image_id).depth_id ==
-                      ordered_depth.image_id,
+                  !texture_cache.GetImage(ordered_color.image_id).registered &&
+                  texture_cache.GetImage(ordered_color.image_id).backing.image != nullptr &&
+                  texture_cache.GetImage(ordered_color.image_id).binding.needs_rebind &&
+                  associated_ordered_stencil &&
+                  associated_ordered_stencil != ordered_color.image_id &&
+                  texture_cache.GetImage(associated_ordered_stencil).depth_id ==
+                      ordered_depth.image_id &&
+                  texture_cache.GetImage(associated_ordered_stencil).backing.image == nullptr,
               "depth acquisition ran before the stale color target was "
               "recreated and associated");
       RenderExecutorTestAccess::ResetBindings(executor);
@@ -23657,8 +23679,15 @@ public:
         const auto sampled_plane_id = texture_cache.FindImage(sampled_plane);
         (void)texture_cache.FindTexture(sampled_plane_id, sampled_plane);
         (void)texture_cache.FindDepthTarget(plane_depth_id, plane_depth);
+        const auto associated_sampled_plane = texture_cache.FindImageFromRange(
+            plane_address, plane_size, false);
         Require(name, "sampled stencil association",
-                texture_cache.GetImage(sampled_plane_id).depth_id == plane_depth_id,
+                !texture_cache.GetImage(sampled_plane_id).registered &&
+                    texture_cache.GetImage(sampled_plane_id).backing.image != nullptr &&
+                    associated_sampled_plane &&
+                    associated_sampled_plane != sampled_plane_id &&
+                    texture_cache.GetImage(associated_sampled_plane).depth_id == plane_depth_id &&
+                    texture_cache.GetImage(associated_sampled_plane).backing.image == nullptr,
                 "depth acquisition did not associate the sampled stencil plane");
         TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), plane_depth_id,
             {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1},

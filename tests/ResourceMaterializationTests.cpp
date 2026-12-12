@@ -3822,6 +3822,41 @@ void TestUniformCopyAnalysisAndSerialization() {
   }
 }
 
+void TestStructuredFormattedBufferBindingSize() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Libs::Graphics::ShaderBufferResource desc{};
+  // Match 0x8b91c681006e0586 buf[11]: stride=52, recs=147456, oob=0, fmt=k32_32Float (8 bytes).
+  desc.fields[0] = 0x335c002cu;
+  desc.fields[1] = 0x00340050u; // stride=52, base_hi=0x50
+  desc.fields[2] = 147456u;
+  desc.fields[3] = Libs::Graphics::DstSel(4, 5, 6, 7) |
+                   (static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k32_32Float) << 12u);
+
+  BufferResource res{};
+  res.written = true;
+  res.formatted = true;
+  res.raw_or_typed = false;
+  res.scalar = false;
+  res.has_record_byte_offset = false;
+  Check(BufferBindingSize(res, desc) == (147456ull - 1ull) * 52ull + 8ull,
+        "zero-offset structured formatted buffer size was not tightened");
+
+  BufferResource with_offset = res;
+  with_offset.has_record_byte_offset = true;
+  Check(BufferBindingSize(with_offset, desc) == 147456ull * 52ull,
+        "nonzero-offset structured formatted buffer size was erroneously tightened");
+
+  BufferResource raw_res = res;
+  raw_res.raw_or_typed = true;
+  Check(BufferBindingSize(raw_res, desc) == 147456ull * 52ull,
+        "raw/typed buffer size was erroneously tightened");
+
+  Libs::Graphics::ShaderBufferResource oob_desc = desc;
+  oob_desc.fields[3] |= (1u << 28u); // OOB_SELECT=1
+  Check(BufferBindingSize(res, oob_desc) == 147456ull * 52ull,
+        "non-OOB0 buffer size was erroneously tightened");
+}
+
 namespace Common {
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }
@@ -3877,6 +3912,7 @@ int main() {
   TestUnnormalizedSamplerSpecialization();
   TestEmulatedDepthCompareSpecialization();
   TestUniformCopyAnalysisAndSerialization();
+  TestStructuredFormattedBufferBindingSize();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

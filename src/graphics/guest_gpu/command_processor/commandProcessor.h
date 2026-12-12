@@ -103,6 +103,7 @@ public:
 
 	template <typename T>
 	void WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op);
+	void ReadSyncMemory(uint64_t addr, void* dst, uint64_t size);
 	void MemSemaphore(uint64_t* counter, bool signal, bool write);
 	void WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num, uint32_t write_control);
 	void WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes);
