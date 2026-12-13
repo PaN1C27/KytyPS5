@@ -487,8 +487,12 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
 	} else if (options.stage == ShaderType::Local) {
 		source.decoded = Decoder::DecodeLocalProgram(code);
+		AnalyzeMergedHsHandoff(code, options, source.decoded.merged_handoff_vgprs,
+		                       source.decoded.merged_handoff_sgprs);
 	} else if (options.stage == ShaderType::TessellationControl) {
 		source.decoded = Decoder::DecodeControlProgram(code);
+		AnalyzeMergedHsHandoff(code, options, source.decoded.merged_handoff_vgprs,
+		                       source.decoded.merged_handoff_sgprs);
 	} else {
 		Decoder::DecodeProgram(code, source.decoded);
 	}

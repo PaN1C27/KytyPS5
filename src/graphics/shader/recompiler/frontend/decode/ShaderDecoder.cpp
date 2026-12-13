@@ -221,7 +221,8 @@ bool OperandReadsS3LowByte(const Operand& op, const std::array<bool, 108>& track
 	return op.reg < tracked_s3_low_byte.size() && tracked_s3_low_byte[op.reg] && op.sdwa_sel == 6u;
 }
 
-bool TrySplitMergedHsProgram(const Program& full, size_t& ls_cmp_index, size_t& handoff_index) {
+bool TrySplitMergedHsProgram(const Program& full, size_t& ls_cmp_index, size_t& ls_branch_index_out,
+                             size_t& handoff_index) {
 	std::array<bool, 108> tracked_s3_low_byte {};
 	size_t                ls_branch_index = full.instructions.size();
 	size_t                last_non_nop    = full.instructions.size();
@@ -309,6 +310,7 @@ bool TrySplitMergedHsProgram(const Program& full, size_t& ls_cmp_index, size_t& 
 			return false;
 		}
 	}
+	ls_branch_index_out = ls_branch_index;
 	return true;
 }
 
@@ -545,55 +547,49 @@ Program DecodeFrontProgram(std::span<const uint32_t> front) {
 	return result;
 }
 
-Program DecodeLocalProgram(std::span<const uint32_t> local) {
-	if (HasFrontSetPcTerminator(local)) {
-		auto  result      = DecodeFrontProgram(local);
-		auto& handoff     = result.instructions.back();
-		handoff.opcode    = Opcode::S_ENDPGM;
-		handoff.src_count = 0;
-		handoff.dst       = {};
-		return result;
+bool TryDecodeMergedHsPrograms(std::span<const uint32_t> code, Program& local, Program& control,
+                               uint32_t& ls_body_pc) {
+	if (HasFrontSetPcTerminator(code)) {
+		return false;
 	}
 	Program full;
-	DecodeProgram(local, full);
-	size_t ls_cmp_index  = 0;
-	size_t handoff_index = 0;
-	EXIT_NOT_IMPLEMENTED(!TrySplitMergedHsProgram(full, ls_cmp_index, handoff_index));
+	DecodeProgram(code, full);
+	size_t ls_cmp_index    = 0;
+	size_t ls_branch_index = 0;
+	size_t handoff_index   = 0;
+	if (!TrySplitMergedHsProgram(full, ls_cmp_index, ls_branch_index, handoff_index)) {
+		return false;
+	}
+	ls_body_pc            = full.instructions[ls_branch_index + 1u].pc;
 	const auto handoff_pc = full.instructions[handoff_index].pc;
-	full.instructions.resize(handoff_index);
+
+	local = full;
+	local.instructions.resize(handoff_index);
 	Instruction end;
 	end.pc         = handoff_pc;
 	end.word_count = 1;
 	end.family     = Family::SOPP;
 	end.opcode     = Opcode::S_ENDPGM;
-	full.instructions.push_back(end);
-	full.has_swap_pc = HasSwapPc(full.instructions);
-	return full;
-}
+	local.instructions.push_back(end);
+	local.has_swap_pc = HasSwapPc(local.instructions);
 
-Program DecodeControlProgram(std::span<const uint32_t> control) {
-	Program full;
-	DecodeProgram(control, full);
-	size_t ls_cmp_index  = 0;
-	size_t handoff_index = 0;
-	if (!TrySplitMergedHsProgram(full, ls_cmp_index, handoff_index)) {
-		return full;
-	}
-	const auto handoff_pc = full.instructions[handoff_index].pc;
-	auto&      jump       = full.instructions[ls_cmp_index];
-	const auto jump_pc    = jump.pc;
-	jump                  = {};
-	jump.pc               = jump_pc;
-	jump.word_count       = 1;
-	jump.family           = Family::SOPP;
-	jump.opcode           = Opcode::S_BRANCH;
-	jump.branch_target    = handoff_pc;
+	control                        = std::move(full);
+	auto&      jump                = control.instructions[ls_cmp_index];
+	const auto jump_pc             = jump.pc;
+	jump                           = {};
+	jump.pc                        = jump_pc;
+	jump.word_count                = 1;
+	jump.family                    = Family::SOPP;
+	jump.opcode                    = Opcode::S_BRANCH;
+	jump.branch_target             = handoff_pc;
+	control.merged_handoff_jump_pc = jump_pc;
 
-	full.instructions.erase(full.instructions.begin() + static_cast<ptrdiff_t>(ls_cmp_index + 1u),
-	                        full.instructions.begin() + static_cast<ptrdiff_t>(handoff_index));
+	control.instructions.erase(
+	    control.instructions.begin() + static_cast<ptrdiff_t>(ls_cmp_index + 1u),
+	    control.instructions.begin() + static_cast<ptrdiff_t>(handoff_index));
 
-	for (size_t idx = ls_cmp_index + 1u; idx < full.instructions.size(); idx++) {
-		auto& inst = full.instructions[idx];
+	for (size_t idx = ls_cmp_index + 1u; idx < control.instructions.size(); idx++) {
+		auto& inst = control.instructions[idx];
 		if (!IsHandoffPrefixOpcode(inst.opcode)) {
 			break;
 		}
@@ -604,8 +600,35 @@ Program DecodeControlProgram(std::span<const uint32_t> control) {
 			break;
 		}
 	}
-	full.has_swap_pc = HasSwapPc(full.instructions);
-	return full;
+	control.has_swap_pc = HasSwapPc(control.instructions);
+	return true;
+}
+
+Program DecodeLocalProgram(std::span<const uint32_t> local) {
+	if (HasFrontSetPcTerminator(local)) {
+		auto  result      = DecodeFrontProgram(local);
+		auto& handoff     = result.instructions.back();
+		handoff.opcode    = Opcode::S_ENDPGM;
+		handoff.src_count = 0;
+		handoff.dst       = {};
+		return result;
+	}
+	Program  local_prog;
+	Program  control_prog;
+	uint32_t ls_body_pc = 0;
+	EXIT_NOT_IMPLEMENTED(!TryDecodeMergedHsPrograms(local, local_prog, control_prog, ls_body_pc));
+	return local_prog;
+}
+
+Program DecodeControlProgram(std::span<const uint32_t> control) {
+	Program  local_prog;
+	Program  control_prog;
+	uint32_t ls_body_pc = 0;
+	if (TryDecodeMergedHsPrograms(control, local_prog, control_prog, ls_body_pc)) {
+		return control_prog;
+	}
+	DecodeProgram(control, control_prog);
+	return control_prog;
 }
 
 void DecodeProgram(std::span<const uint32_t> code, Program& program) {

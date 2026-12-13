@@ -250,10 +250,13 @@ enum class TessellationAttribute {
 	EvaluationInput,
 	PatchOutput,
 	PatchInput,
-	Factor
+	Factor,
+	LocalHandoffOutput,
+	ControlHandoffInput,
+	ControlHandoffScalarInput
 };
 constexpr uint32_t NumTessellationAttributes =
-    static_cast<uint32_t>(TessellationAttribute::Factor) + 1u;
+    static_cast<uint32_t>(TessellationAttribute::ControlHandoffScalarInput) + 1u;
 
 enum class StageInputKind {
 	VertexIndex,
@@ -873,8 +876,9 @@ struct Program: ResourcePlan {
 
 	std::vector<std::unique_ptr<Block>> block_storage;
 	BlockList                           blocks;
-	uint32_t                      wave_size      = 64;
-	uint32_t                      scratch_dwords = 0;
+	uint32_t                      wave_size           = 64;
+	uint32_t                      scratch_dwords      = 0;
+	uint32_t                      tess_handoff_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	// The first identity removal keeps only the folded U32 constant of the SetScalarRegister.
 	struct ScalarWrite {

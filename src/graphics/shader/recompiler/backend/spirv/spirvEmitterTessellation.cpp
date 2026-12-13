@@ -8,7 +8,8 @@ namespace {
 bool IsTessellationInput(IR::TessellationAttribute kind) {
 	using Attribute = IR::TessellationAttribute;
 	return kind == Attribute::ControlInput || kind == Attribute::EvaluationInput ||
-	       kind == Attribute::PatchInput;
+	       kind == Attribute::PatchInput || kind == Attribute::ControlHandoffInput ||
+	       kind == Attribute::ControlHandoffScalarInput;
 }
 
 bool IsTessellationPatch(IR::TessellationAttribute kind) {
@@ -16,12 +17,21 @@ bool IsTessellationPatch(IR::TessellationAttribute kind) {
 	return kind == Attribute::PatchOutput || kind == Attribute::PatchInput;
 }
 
+bool IsTessellationHandoff(IR::TessellationAttribute kind) {
+	using Attribute = IR::TessellationAttribute;
+	return kind == Attribute::LocalHandoffOutput || kind == Attribute::ControlHandoffInput ||
+	       kind == Attribute::ControlHandoffScalarInput;
+}
+
 uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state          = ctx.state;
 	using Attribute      = IR::TessellationAttribute;
 	const auto  kind     = static_cast<Attribute>(inst.Arg(0).U32());
 	const auto& tess     = state.input_info.vertex->tess;
-	const auto  variable = state.tess_variables.at(static_cast<uint32_t>(kind));
+	const auto  var_kind = kind == Attribute::ControlHandoffScalarInput
+	                           ? Attribute::ControlHandoffInput
+	                           : kind;
+	const auto  variable = state.tess_variables.at(static_cast<uint32_t>(var_kind));
 	EXIT_IF(variable == 0);
 	const bool patch = IsTessellationPatch(kind);
 	const auto storage =
@@ -37,6 +47,27 @@ uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, storage, TypeF32(state)),
 		                          pointer, outer ? variable : state.tess_inner_variable,
 		                          ConstantU32(state, outer ? index : index - outer_count));
+		return pointer;
+	}
+	if (IsTessellationHandoff(kind)) {
+		const auto address = ctx.Arg(inst, 1);
+		const auto attribute =
+		    EmitBinaryU32(state, spv::OpShiftRightLogical, address, ConstantU32(state, 4));
+		const auto component = EmitBinaryU32(
+		    state, spv::OpBitwiseAnd,
+		    EmitBinaryU32(state, spv::OpShiftRightLogical, address, ConstantU32(state, 2)),
+		    ConstantU32(state, 3));
+		const auto type = TypePointer(state, storage, TypeU32(state));
+		if (kind == Attribute::LocalHandoffOutput) {
+			state.builder.AddFunction(spv::OpAccessChain, type, pointer, variable, attribute,
+			                          component);
+		} else {
+			const auto vertex = kind == Attribute::ControlHandoffScalarInput
+			                        ? ConstantU32(state, 0u)
+			                        : EmitLaneId(state);
+			state.builder.AddFunction(spv::OpAccessChain, type, pointer, variable, vertex,
+			                          attribute, component);
+		}
 		return pointer;
 	}
 	auto address = ctx.Arg(inst, 1);
@@ -89,14 +120,20 @@ void DefineTessellationInterfaces(EmitterState& state) {
 		}
 	}
 	if (std::ranges::none_of(used, [](bool value) { return value; })) return;
+	const bool uses_control_handoff =
+	    used[static_cast<uint32_t>(Attribute::ControlHandoffInput)] ||
+	    used[static_cast<uint32_t>(Attribute::ControlHandoffScalarInput)];
+	used[static_cast<uint32_t>(Attribute::ControlHandoffInput)]       = uses_control_handoff;
+	used[static_cast<uint32_t>(Attribute::ControlHandoffScalarInput)] = false;
 	const auto& tess  = state.input_info.vertex->tess;
 	const auto  array = [&](uint32_t type, uint32_t count) {
 		return state.builder.Type(spv::OpTypeArray, type, ConstantU32(state, count));
 	};
 	for (uint32_t index = 0; index < used.size(); index++) {
 		if (!used[index]) continue;
-		const auto kind  = static_cast<Attribute>(index);
-		const bool patch = IsTessellationPatch(kind);
+		const auto kind    = static_cast<Attribute>(index);
+		const bool patch   = IsTessellationPatch(kind);
+		const bool handoff = IsTessellationHandoff(kind);
 		const auto storage =
 		    IsTessellationInput(kind) ? spv::StorageClassInput : spv::StorageClassOutput;
 		uint32_t type;
@@ -105,6 +142,12 @@ void DefineTessellationInterfaces(EmitterState& state) {
 		} else if (patch) {
 			// HS and TES share the reflected patch layout so their interfaces match.
 			type = array(TypeU32Vector(state, 4), (tess.patch_size + 15u) / 16u);
+		} else if (handoff) {
+			EXIT_IF(state.program.tess_handoff_dwords == 0u);
+			type = array(TypeU32Vector(state, 4), (state.program.tess_handoff_dwords + 3u) / 4u);
+			if (kind == Attribute::ControlHandoffInput) {
+				type = array(type, tess.input_control_points);
+			}
 		} else {
 			const bool local  = kind == Attribute::LocalOutput || kind == Attribute::ControlInput;
 			const auto stride = local ? tess.ls_stride : tess.hs_stride;
@@ -114,7 +157,8 @@ void DefineTessellationInterfaces(EmitterState& state) {
 			}
 		}
 		auto& variable = state.tess_variables[index];
-		variable       = DefineInterfaceVariable(state, type, storage, "tess_attributes");
+		variable       = DefineInterfaceVariable(state, type, storage,
+		                                         handoff ? "tess_handoff" : "tess_attributes");
 		if (kind == Attribute::Factor) {
 			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
 			                            spv::BuiltInTessLevelOuter);
@@ -125,8 +169,11 @@ void DefineTessellationInterfaces(EmitterState& state) {
 			state.builder.AddAnnotation(spv::OpDecorate, state.tess_inner_variable,
 			                            spv::DecorationPatch);
 		} else {
+			const uint32_t location = patch   ? (tess.hs_stride + 15u) / 16u
+			                        : handoff ? (tess.ls_stride + 15u) / 16u
+			                                  : 0u;
 			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationLocation,
-			                            patch ? (tess.hs_stride + 15u) / 16u : 0u);
+			                            location);
 		}
 		if (kind == Attribute::Factor || patch) {
 			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationPatch);

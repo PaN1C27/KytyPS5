@@ -26412,6 +26412,113 @@ public:
           }
           scheduler.Begin(registers, user_config, shaders);
 
+          // Case 4: Native merged kHs live VGPR + SGPR handoff across LS->HS without LDS reload.
+          {
+            static const auto merged_handoff_khs = [] {
+              std::vector<u32> code;
+              code.push_back(EncodeSopp(0x20u, 3u));                   // s_clause 3
+              code.push_back(EncodeSop1(0x04u, 126u, 193u));           // s_mov_b64 exec, -1
+              AppendVop3(&code, 0x365u, 0u, 193u, InlineU32(0u));      // v_mbcnt_lo v0, -1, 0
+              AppendVop3(&code, 0x366u, 0u, 193u, Vgpr(0u));           // v_mbcnt_hi v0, -1, v0
+              code.push_back(EncodeVopc(0xd4u, 249u, 0u));             // v_cmpx_gt_u32_sdwa s3.b0, v0
+              code.push_back(EncodeVopcSdwa(3u, 0u, 0u, 0u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u));
+              const size_t ls_branch = code.size();
+              code.push_back(0u);
+              // LS body: dummy LDS write at stride 16; compute live v6, v7 and s20 without LDS store.
+              code.push_back(EncodeVop2(0x0bu, 4u, 255u, 3u));         // v4 = v3 * 16
+              code.push_back(16u);
+              code.push_back(EncodeDs0(0x0du, 0u));                    // ds_write_b32 v4, v2
+              code.push_back(EncodeDs1(0u, 2u, 4u));
+              code.push_back(EncodeVop2(0x25u, 6u, InlineU32(10u), 2u)); // v6 = v2 + 10
+              code.push_back(EncodeVop2(0x25u, 7u, InlineU32(20u), 2u)); // v7 = v2 + 20
+              code.push_back(EncodeSopk(0x00u, 20u, 7u));                // s20 = 7
+              const size_t handoff = code.size();
+              code[ls_branch] = EncodeSopp(0x08u, static_cast<u32>(handoff - ls_branch - 1u));
+              code.push_back(EncodeSop1(0x04u, 126u, 193u));           // s_mov_b64 exec, -1
+              code.push_back(EncodeSopp(0x0au, 0u));                   // s_barrier
+              code.push_back(EncodeVopc(0xd1u, 249u, 3u));             // v_cmpx_lt_u32_sdwa v0, s3.b1
+              code.push_back(EncodeVopcSdwa(0u, 0u, 0u, 6u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u));
+              const size_t hs_branch = code.size();
+              code.push_back(0u);
+              // HS body: directly read live v6, v7, s20 -> 2*cp + 37 = {37, 39, 41}.
+              AppendVop3(&code, 0x148u, 4u, Vgpr(1u), InlineU32(8u), InlineU32(5u)); // cp
+              AppendVop3(&code, 0x148u, 5u, Vgpr(1u), InlineU32(0u), InlineU32(8u)); // patch
+              code.push_back(EncodeVop2(0x25u, 8u, Vgpr(6u), 7u));                   // v8 = v6 + v7
+              code.push_back(EncodeVop2(0x25u, 8u, 20u, 8u));                        // v8 = s20 + v8
+              code.push_back(EncodeVop2(0x0bu, 6u, 255u, 4u));                       // v6 = cp * 16
+              code.push_back(16u);
+              AppendVop3(&code, 0x143u, 9u, 255u, Vgpr(5u), Vgpr(6u));               // v9 = patch*48 + cp*16
+              code.push_back(48u);
+              code.push_back(EncodeMubuf0(0x1cu, 0u));                               // store v8 -> HS ring
+              code.push_back(EncodeMubuf1(8u, 0u, 9u, 2u));
+              code.push_back(EncodeVopc(0xd4u, InlineU32(1u), 4u));                  // CP0 factors
+              for (u32 r = 12u; r < 16u; r++) {
+                AppendVMovLiteral(&code, r, 0x3f800000u);
+              }
+              code.push_back(EncodeVop2(0x0bu, 16u, 255u, 5u));
+              code.push_back(16u);
+              code.push_back(EncodeMubuf0(0x1eu, 0u));
+              code.push_back(EncodeMubuf1(12u, 0u, 16u, 4u));
+              const size_t end_word = code.size();
+              code[hs_branch] = EncodeSopp(0x08u, static_cast<u32>(end_word - hs_branch - 1u));
+              AppendEnd(&code);
+              return code;
+            }();
+            static const auto handoff_tes = [] {
+              std::vector<u32> code;
+              AppendVop3(&code, 0x169u, 24u, 255u, Vgpr(7u));
+              code.push_back(48u);
+              code.push_back(EncodeMubuf0(0x0cu, 0u));
+              code.push_back(EncodeMubuf1(10u, 0u, 24u, 4u));
+              code.push_back(EncodeMubuf0(0x0cu, 16u));
+              code.push_back(EncodeMubuf1(12u, 0u, 24u, 4u));
+              code.push_back(EncodeMubuf0(0x0cu, 32u));
+              code.push_back(EncodeMubuf1(14u, 0u, 24u, 4u));
+              AppendVMovLiteral(&code, 20u, 0x3f800000u);
+              code.push_back(EncodeVop1(0x01u, 21u, InlineU32(0u)));
+              for (const auto [reg, expected] :
+                   {std::pair{10u, 37u}, std::pair{12u, 39u}, std::pair{14u, 41u}}) {
+                code.push_back(EncodeVopc(0xc2u, InlineU32(expected), reg));
+                code.push_back(EncodeVop2(0x01u, 20u, Vgpr(21u), 20u));
+              }
+              AppendVMovLiteral(&code, 1u, 0x40800000u);
+              AppendVMovLiteral(&code, 2u, 0xbf800000u);
+              code.push_back(EncodeVop2(0x08u, 3u, Vgpr(1u), 5u));
+              code.push_back(EncodeVop2(0x03u, 3u, Vgpr(3u), 2u));
+              code.push_back(EncodeVop2(0x08u, 4u, Vgpr(1u), 6u));
+              code.push_back(EncodeVop2(0x03u, 4u, Vgpr(4u), 2u));
+              code.push_back(EncodeVop1(0x01u, 0u, InlineU32(0u)));
+              code.push_back(EncodeVopc(0xc2u, InlineU32(0u), 20u));
+              code.push_back(EncodeVop2(0x01u, 3u, Vgpr(3u), 0u));
+              code.push_back(EncodeVop2(0x01u, 4u, Vgpr(4u), 0u));
+              code.push_back(EncodeExp0(0x0cu, 0xfu));
+              code.push_back(EncodeExp1(3u, 4u, 0u, 20u));
+              AppendEnd(&code);
+              return code;
+            }();
+            const auto merged_handoff_addr =
+                map_tess(merged_handoff_khs, Prospero::ShaderBinaryType::kHs);
+            const auto handoff_tes_addr =
+                map_tess(handoff_tes, Prospero::ShaderBinaryType::kGs);
+            processor.SetDrawIndirectArgsBaseAddress(tess_args_addr);
+            shaders.SetLsShaderBase(merged_handoff_addr);
+            shaders.SetHsShaderBase(0);
+            shaders.SetHsUserDataAddress(0, 0);
+            shaders.SetEsShaderBase(handoff_tes_addr);
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+            processor.DrawIndirectMulti(
+                0, 1, nullptr, sizeof(vk::DrawIndirectCommand),
+                {Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP}, 2u, false);
+            const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                                {}, {extent, extent, 1});
+            for (size_t c = 0; c < pixels.size(); c++) {
+              Require("GpuTessellationIndirectDraw", "Merged kHs live handoff pixels",
+                      pixels[c] == (c % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                      "merged kHs did not propagate live VGPRs/SGPRs across LS->HS handoff on GPU");
+            }
+          }
+
           Config::Load({.printf_direction = Config::LogDirection::Silent});
           registers.SetShaderStages(saved_stages);
           user_config.SetPrimitiveType(saved_prim);
@@ -56975,6 +57082,95 @@ void CheckMergedHsTessellationPrepare(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckMergedHsLiveRegisterHandoffPrepare(VulkanHarness &vulkan) {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "MergedHsLiveRegisterHandoff";
+  std::vector<u32> merged;
+  merged.push_back(EncodeSopp(0x20u, 3u));                   // s_clause 3
+  merged.push_back(EncodeSop1(0x04u, 126u, 193u));           // s_mov_b64 exec, -1
+  AppendVop3(&merged, 0x365u, 0u, 193u, InlineU32(0u));      // v_mbcnt_lo v0, -1, 0
+  AppendVop3(&merged, 0x366u, 0u, 193u, Vgpr(0u));           // v_mbcnt_hi v0, -1, v0
+  merged.push_back(EncodeVopc(0xd4u, 249u, 0u));             // v_cmpx_gt_u32_sdwa s3.b0, v0
+  merged.push_back(EncodeVopcSdwa(3u, 0u, 0u, 0u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u));
+  const size_t ls_branch = merged.size();
+  merged.push_back(0u);
+  merged.push_back(EncodeVop2(0x0bu, 4u, 255u, 3u));         // v4 = v3 * 16
+  merged.push_back(16u);
+  merged.push_back(EncodeDs0(0x0du, 0u));                    // ds_write_b32 v4, v2
+  merged.push_back(EncodeDs1(0u, 2u, 4u));
+  merged.push_back(EncodeVop2(0x25u, 6u, InlineU32(10u), 2u)); // v6 = v2 + 10
+  merged.push_back(EncodeSopk(0x00u, 20u, 7u));                // s20 = 7
+  const size_t handoff = merged.size();
+  merged[ls_branch] = EncodeSopp(0x08u, static_cast<u32>(handoff - ls_branch - 1u));
+  merged.push_back(EncodeSop1(0x04u, 126u, 193u));
+  merged.push_back(EncodeSopp(0x0au, 0u));
+  merged.push_back(EncodeVopc(0xd1u, 249u, 3u));
+  merged.push_back(EncodeVopcSdwa(0u, 0u, 0u, 6u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u));
+  const size_t hs_branch = merged.size();
+  merged.push_back(0u);
+  AppendVop3(&merged, 0x148u, 4u, Vgpr(1u), InlineU32(8u), InlineU32(5u));
+  AppendVop3(&merged, 0x148u, 5u, Vgpr(1u), InlineU32(0u), InlineU32(8u));
+  merged.push_back(EncodeVop2(0x25u, 8u, 20u, 6u));
+  merged.push_back(EncodeVop2(0x0bu, 6u, 255u, 4u));
+  merged.push_back(16u);
+  AppendVop3(&merged, 0x143u, 9u, 255u, Vgpr(5u), Vgpr(6u));
+  merged.push_back(48u);
+  merged.push_back(EncodeMubuf0(0x1cu, 0u, false, true));
+  merged.push_back(EncodeMubuf1(8u, 0u, 9u, 2u));
+  merged.push_back(EncodeVopc(0xd4u, InlineU32(1u), 4u));
+  for (u32 r = 11u; r < 15u; r++) {
+    AppendVMovLiteral(&merged, r, 0x3f800000u);
+  }
+  merged.push_back(EncodeVop1(0x01u, 15u, InlineU32(0u)));
+  merged.push_back(EncodeMubuf0(0x1eu, 0u, false, true));
+  merged.push_back(EncodeMubuf1(11u, 0u, 15u, 4u));
+  const size_t end_word = merged.size();
+  merged[hs_branch] = EncodeSopp(0x08u, static_cast<u32>(end_word - hs_branch - 1u));
+  AppendEnd(&merged);
+
+  std::vector<u32> evaluation;
+  AppendVop3(&evaluation, 0x169u, 24u, 255u, Vgpr(7u));
+  evaluation.push_back(48u);
+  evaluation.push_back(EncodeMubuf0(0x0cu, 0u, false, true));
+  evaluation.push_back(EncodeMubuf1(10u, 0u, 24u, 4u));
+  evaluation.push_back(EncodeExp0(0x0cu, 0xfu));
+  evaluation.push_back(EncodeExp1(10u, 10u, 10u, 10u));
+  AppendEnd(&evaluation);
+
+  static ShaderUserData user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type, .user_data = &user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  };
+  map(merged, Prospero::ShaderBinaryType::kHs);
+  map(evaluation, Prospero::ShaderBinaryType::kGs);
+
+  HW::VertexShaderInfo regs{};
+  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(merged.data());
+  regs.hs_regs.rsrc2.user_sgpr = 2;
+  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
+
+  HW::Context context;
+  context.SetShaderStages(0x0260210du);
+  context.SetLsHsConfig(0x00010303u);
+  context.SetTfParam(0x00000049u);
+
+  std::array<ShaderVertexInputInfo, 3> info{};
+  const auto params = PrepareTessellationPrograms(regs, context, info);
+  AnalyzeTessellationPrograms(params[0].code, params[1].code, info[0].tess);
+  for (auto &stage : info) stage.tess = info[0].tess;
+
+  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+  const auto *ls_mod = PipelineCacheTestAccess::GetProgram(cache, params[0], info[0]);
+  const auto *hs_mod = PipelineCacheTestAccess::GetProgram(cache, params[1], info[1]);
+  const auto *tes_mod = PipelineCacheTestAccess::GetProgram(cache, params[2], info[2]);
+  Require(name, "compiled Vulkan modules with handoff",
+          ls_mod != nullptr && hs_mod != nullptr && tes_mod != nullptr,
+          "merged kHs with live register handoff did not compile valid Vulkan modules");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 void CheckTessellationIndirectProlog(VulkanHarness &vulkan) {
   using namespace ShaderRecompiler;
   constexpr const char *name = "TessellationIndirectProlog";
@@ -65340,6 +65536,7 @@ int main(int argc, char **argv) {
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
     CheckMergedHsTessellationPrepare(vulkan);
+    CheckMergedHsLiveRegisterHandoffPrepare(vulkan);
     CheckTessellationIndirectProlog(vulkan);
     return 0;
   }
@@ -66577,6 +66774,7 @@ int main(int argc, char **argv) {
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckMergedHsTessellationPrepare(vulkan);
+  CheckMergedHsLiveRegisterHandoffPrepare(vulkan);
   CheckTessellationIndirectProlog(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);

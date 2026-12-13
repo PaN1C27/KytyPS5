@@ -901,7 +901,10 @@ struct Instruction {
 struct Program {
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
-	bool                     has_swap_pc = false;
+	bool                      has_swap_pc            = false;
+	uint32_t                  merged_handoff_jump_pc = UINT32_MAX;
+	std::vector<uint8_t>      merged_handoff_vgprs;
+	std::vector<uint8_t>      merged_handoff_sgprs;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.
@@ -911,6 +914,8 @@ void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Inst
 Program DecodeFrontProgram(std::span<const uint32_t> front);
 Program DecodeLocalProgram(std::span<const uint32_t> local);
 Program DecodeControlProgram(std::span<const uint32_t> control);
+bool TryDecodeMergedHsPrograms(std::span<const uint32_t> code, Program& local, Program& control,
+                               uint32_t& ls_body_pc);
 void DecodeProgram(std::span<const uint32_t> code, Program& program);
 bool IsConditionalBranch(Opcode opcode);
 bool IsDirectBranch(Opcode opcode);

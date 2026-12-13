@@ -1003,6 +1003,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;
 	result.user_data_count     = options.user_data_count;
+	result.tess_handoff_dwords = static_cast<uint32_t>(decoded.merged_handoff_vgprs.size() +
+	                                                   decoded.merged_handoff_sgprs.size());
 	uint8_t float_mode;
 	switch (options.stage) {
 		case ShaderType::Vertex:
@@ -1496,7 +1498,66 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  options.input_info.vertex->resources[resource]);
 				continue;
 			}
+			if (options.stage == ShaderType::TessellationControl &&
+			    decoded.merged_handoff_jump_pc != UINT32_MAX &&
+			    instruction.pc == decoded.merged_handoff_jump_pc &&
+			    result.tess_handoff_dwords != 0u) {
+				IR::IREmitter handoff_ir(block);
+				const auto&   tess = options.input_info.vertex->tess;
+				const auto    valid_cp =
+				    tess.output_control_points <= tess.input_control_points
+				        ? IR::U1(IR::Value(true))
+				        : handoff_ir.ULessThan(
+				              IR::U32(handoff_ir.Emit(
+				                  IR::ValueOpcode::GetBuiltin,
+				                  {IR::Value(static_cast<uint32_t>(IR::StageInputKind::InvocationId)),
+				                   IR::Value(0u)})),
+				              IR::U32(IR::Value(tess.input_control_points)));
+				uint32_t slot = 0u;
+				for (const uint8_t reg: decoded.merged_handoff_vgprs) {
+					const auto value = IR::U32(handoff_ir.Emit(
+					    IR::ValueOpcode::GetTessellationAttribute,
+					    {IR::Value(static_cast<uint32_t>(
+					         IR::TessellationAttribute::ControlHandoffInput)),
+					     IR::Value(slot * 4u), valid_cp}));
+					handoff_ir.SetVectorReg(static_cast<IR::VectorReg>(reg), value);
+					slot++;
+				}
+				for (const uint8_t reg: decoded.merged_handoff_sgprs) {
+					const auto value = IR::U32(handoff_ir.Emit(
+					    IR::ValueOpcode::GetTessellationAttribute,
+					    {IR::Value(static_cast<uint32_t>(
+					         IR::TessellationAttribute::ControlHandoffScalarInput)),
+					     IR::Value(slot * 4u), IR::Value(true)}));
+					const auto sreg = static_cast<IR::ScalarReg>(reg);
+					handoff_ir.SetScalarReg(sreg, value);
+					handoff_ir.SetScalarMaskTag(sreg, IR::U1(IR::Value(false)));
+					slot++;
+				}
+			}
 			translator.TranslateInstruction(instruction);
+		}
+		if (options.stage == ShaderType::Local &&
+		    cfg_block.terminator.kind == CFG::TerminatorKind::Return &&
+		    result.tess_handoff_dwords != 0u) {
+			IR::IREmitter handoff_ir(block);
+			uint32_t      slot = 0u;
+			for (const uint8_t reg: decoded.merged_handoff_vgprs) {
+				handoff_ir.Emit(
+				    IR::ValueOpcode::SetTessellationAttribute,
+				    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::LocalHandoffOutput)),
+				     IR::Value(slot * 4u),
+				     handoff_ir.GetVectorReg(static_cast<IR::VectorReg>(reg)), IR::Value(true)});
+				slot++;
+			}
+			for (const uint8_t reg: decoded.merged_handoff_sgprs) {
+				handoff_ir.Emit(
+				    IR::ValueOpcode::SetTessellationAttribute,
+				    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::LocalHandoffOutput)),
+				     IR::Value(slot * 4u),
+				     handoff_ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)), IR::Value(true)});
+				slot++;
+			}
 		}
 		translator.AddBranchCondition(cfg, cfg_block, *block);
 	}

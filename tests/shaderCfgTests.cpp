@@ -14736,10 +14736,145 @@ void TestMergedHsProgramSplittingAndReflection() {
       const std::string asm_text = DisassembleSpirvBinary(compiled.spirv);
       Check(!SpirvContainsOpcode(compiled.spirv, 224u),
             "merged kHs LS/HS stages must not emit an OpControlBarrier for the handoff barrier");
+      Check(asm_text.find("tess_handoff") == std::string::npos,
+            "merged kHs shader without live cross-stage registers must not emit tess_handoff");
       if (stage == ShaderType::TessellationControl) {
         Check(asm_text.find("BuiltIn InvocationId") != std::string::npos &&
                   asm_text.find("BuiltIn SubgroupLocalInvocationId") == std::string::npos,
               "merged kHs HS stage must lower lane IDs via InvocationId");
+      }
+    }
+  }
+}
+
+void TestMergedHsLiveRegisterHandoff() {
+  using namespace ShaderRecompiler;
+
+  std::vector<uint32_t> code;
+  const auto push_vop3 = [&](uint32_t op, uint32_t dst, uint32_t src0, uint32_t src1,
+                             uint32_t src2 = 0) {
+    code.push_back(EncodeVop3Word0(op, dst));
+    code.push_back(EncodeVop3Word1(src0, src1, src2));
+  };
+
+  // Shared merged LS-HS prolog.
+  code.push_back(EncodeSopp(0x20u, 3u));                   // s_clause 3
+  code.push_back(EncodeSop1(0x04u, 126u, 193u));           // s_mov_b64 exec, -1
+  push_vop3(0x365u, 0u, 193u, 128u);                       // v_mbcnt_lo_u32_b32 v0, -1, 0
+  push_vop3(0x366u, 0u, 193u, 256u);                       // v_mbcnt_hi_u32_b32 v0, -1, v0
+  code.push_back(EncodeVopc(0xd4u, 249u, 0u));             // v_cmpx_gt_u32_sdwa s3.b0, v0
+  code.push_back(EncodeVopcSdwa(3u, 0u, 0u, 0u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u));
+  const size_t ls_branch_word = code.size();
+  code.push_back(0u); // s_cbranch_execz <handoff>
+
+  // LS body: write LDS at stride 32, compute v6..v9 and s20.
+  code.push_back(EncodeVop2(0x0bu, 4u, 255u, 3u)); // v4 = v3 * 32
+  code.push_back(32u);
+  code.push_back(EncodeDs0(0x0du, 0u));            // ds_write_b32 v4, v2
+  code.push_back(EncodeDs1(0u, 2u, 4u));
+  code.push_back(EncodeVop2(0x25u, 6u, 128u + 10u, 2u)); // v6 = v2 + 10 (live into HS)
+  code.push_back(EncodeVop2(0x25u, 7u, 128u + 20u, 2u)); // v7 = v2 + 20 (live into HS)
+  code.push_back(EncodeVop2(0x25u, 8u, 128u + 30u, 2u)); // v8 = v2 + 30 (overwritten in HS)
+  code.push_back(EncodeVop2(0x25u, 9u, 128u + 40u, 2u)); // v9 = v2 + 40 (overwritten in CP0-only)
+  code.push_back(EncodeSopk(0x00u, 20u, 0x1234));        // s20 = 0x1234 (live into HS)
+
+  const size_t handoff_word = code.size();
+  code[ls_branch_word] =
+      EncodeSopp(0x08u, static_cast<uint32_t>(handoff_word - ls_branch_word - 1u));
+
+  // HS handoff + body.
+  code.push_back(EncodeSop1(0x04u, 126u, 193u)); // s_mov_b64 exec, -1
+  code.push_back(EncodeSopp(0x0au, 0u));         // s_barrier
+  code.push_back(EncodeVopc(0xd1u, 249u, 3u));   // v_cmpx_lt_u32_sdwa v0, s3.b1
+  code.push_back(EncodeVopcSdwa(0u, 0u, 0u, 6u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u));
+  const size_t hs_branch_word = code.size();
+  code.push_back(0u); // s_cbranch_execz <end>
+
+  push_vop3(0x148u, 4u, 256u + 1u, 128u + 8u, 128u + 5u); // v4 = cp = v1[12:8]
+  push_vop3(0x148u, 5u, 256u + 1u, 128u + 0u, 128u + 8u); // v5 = patch = v1[7:0]
+  code.push_back(EncodeVop2(0x25u, 8u, 256u + 6u, 7u));   // v8 = v6 + v7 (kills LS v8; uses v6, v7)
+  code.push_back(EncodeVop2(0x25u, 8u, 20u, 8u));         // v8 = s20 + v8 (uses LS s20)
+  code.push_back(EncodeVop2(0x0bu, 10u, 255u, 4u));       // v10 = cp * 16
+  code.push_back(16u);
+  push_vop3(0x143u, 10u, 255u, 256u + 5u, 256u + 10u);    // v10 = patch * 64 + cp * 16
+  code.push_back(64u);
+  code.push_back(EncodeMubuf0(0x1cu, 0u, false) | (1u << 12u)); // buffer_store_dword v8, v10, s2
+  code.push_back(EncodeMubuf1(8u, 0u, 10u, 2u));
+
+  // CP0-only region overwrites v9 and consumes it only under CP0 predicate -> v9 must NOT be handed off.
+  code.push_back(EncodeVopc(0xd4u, 128u + 1u, 4u)); // v_cmpx_gt_u32 1, v4
+  code.push_back(EncodeVop1(0x01u, 9u, 242u));      // v9 = 1.0f
+  code.push_back(EncodeVop1(0x01u, 10u, 242u));
+  code.push_back(EncodeVop1(0x01u, 11u, 242u));
+  code.push_back(EncodeVop1(0x01u, 12u, 242u));
+  code.push_back(EncodeVop1(0x01u, 15u, 128u));     // v15 = 0
+  code.push_back(EncodeMubuf0(0x1eu, 0u, false) | (1u << 12u)); // factors x4 via s4
+  code.push_back(EncodeMubuf1(9u, 0u, 15u, 4u));
+
+  const size_t end_word = code.size();
+  code[hs_branch_word] = EncodeSopp(0x08u, static_cast<uint32_t>(end_word - hs_branch_word - 1u));
+  code.push_back(EncodeSopp(0x01u, 0u)); // s_endpgm
+
+  for (const auto [in_cp, out_cp] : {std::pair{4u, 4u}, std::pair{3u, 4u}}) {
+    ShaderTessellationInputInfo tess{
+        .input_control_points = in_cp,
+        .output_control_points = out_cp,
+        .domain = 1u,
+        .partitioning = 2u,
+        .output_topology = 2u,
+    };
+    AnalyzeTessellationPrograms(code, code, tess);
+    Check(tess.ls_stride == 32u && tess.hs_stride == 16u,
+          "merged kHs live handoff test did not reflect expected LS/HS strides");
+
+    ShaderVertexInputInfo vertex_info{};
+    vertex_info.float_mode = 0xc0u;
+    vertex_info.wave_size = 64u;
+    vertex_info.tess = tess;
+    const std::array<uint32_t, 4> ls_users{};
+    const std::array<uint32_t, 12> hs_users{};
+
+    for (const ShaderType stage : {ShaderType::Local, ShaderType::TessellationControl}) {
+      vertex_info.logical_stage = stage;
+      CompileOptions options{
+          .stage = stage,
+          .wave_size = 64u,
+          .user_data_base = stage == ShaderType::Local ? 8u : 0u,
+          .emit_debug_info = true,
+          .user_data = stage == ShaderType::Local ? std::span<const uint32_t>(ls_users)
+                                                  : std::span<const uint32_t>(hs_users),
+      };
+      options.input_info.vertex = &vertex_info;
+
+      const auto source = PrepareShaderSource(code, options);
+      Check(source.decoded.merged_handoff_vgprs == std::vector<uint8_t>({6u, 7u}),
+            "merged kHs handoff did not isolate exact live VGPR set {6, 7}");
+      Check(source.decoded.merged_handoff_sgprs == std::vector<uint8_t>({20u}),
+            "merged kHs handoff did not isolate exact live SGPR set {20}");
+
+      auto compiled = CompileProgram(TranslateProgram(source.decoded, options), options, {});
+      CheckSpirvBinaryValidates(compiled.spirv);
+      const std::string asm_text = DisassembleSpirvBinary(compiled.spirv);
+      Check(asm_text.find("OpName %tess_handoff \"tess_handoff\"") != std::string::npos ||
+                asm_text.find("tess_handoff") != std::string::npos,
+            "merged kHs live handoff did not declare tess_handoff interface variable");
+      Check(asm_text.find("OpDecorate %tess_handoff Location 2\n") != std::string::npos,
+            "merged kHs tess_handoff was not placed at Location ((ls_stride + 15) / 16) == 2");
+      if (stage == ShaderType::Local) {
+        Check(asm_text.find("%tess_handoff = OpVariable %_ptr_Output__arr_v4uint_uint_1 Output") !=
+                  std::string::npos,
+              "merged kHs LS tess_handoff output type did not match uvec4[1]");
+      } else {
+        const std::string expected_hs_var =
+            "%tess_handoff = OpVariable %_ptr_Input__arr__arr_v4uint_uint_1_uint_" +
+            std::to_string(in_cp) + " Input";
+        Check(asm_text.find(expected_hs_var) != std::string::npos,
+              "merged kHs HS tess_handoff input type did not match uvec4[in_cp][1]");
+        const bool has_bounds_cmp = asm_text.find("OpULessThan %bool") != std::string::npos;
+        if (out_cp > in_cp) {
+          Check(has_bounds_cmp,
+                "merged kHs HS with out_cp > in_cp must bounds-check InvocationId before handoff load");
+        }
       }
     }
   }
@@ -15152,6 +15287,7 @@ int main() {
   TestLargeMixedIndirectBufferAndImageUsesCompactShaderDataMap();
   TestDynamicIndirectBufferCollapsesStridesAndPadsCapacity();
   TestMergedHsProgramSplittingAndReflection();
+  TestMergedHsLiveRegisterHandoff();
   TestDeepSsaAndPredicateDagOn1MbStack();
 
   return 0;

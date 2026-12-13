@@ -5,9 +5,11 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
 #include <array>
@@ -274,6 +276,132 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	return value;
 }
 
+// Folds HS-handoff-probe tautologies under 0 <= LaneId < 32 (fixed probe output_cp == 32).
+bool FoldHsProbeLaneIdBounds(IR::Program& program) {
+	using namespace IR;
+	const auto is_u32_imm = [](Value v, uint32_t& out) {
+		v = v.Resolve();
+		if (!v.IsImmediate() || v.GetType() != Type::U32) return false;
+		out = v.U32();
+		return true;
+	};
+	const auto is_lane_id = [](Value v) {
+		const auto* inst = v.Resolve().TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::LaneId;
+	};
+	const auto is_lane_or_masked = [&](Value v, Value& lane_val) {
+		v = v.Resolve();
+		if (is_lane_id(v)) {
+			lane_val = v;
+			return true;
+		}
+		const auto* inst = v.TryInstruction();
+		if (inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+			uint32_t mask = 0;
+			if (is_lane_id(inst->Arg(0)) && is_u32_imm(inst->Arg(1), mask) && mask == 31u) {
+				lane_val = inst->Arg(0).Resolve();
+				return true;
+			}
+			if (is_lane_id(inst->Arg(1)) && is_u32_imm(inst->Arg(0), mask) && mask == 31u) {
+				lane_val = inst->Arg(1).Resolve();
+				return true;
+			}
+		}
+		return false;
+	};
+
+	bool changed = false;
+	for (auto* block: program.blocks) {
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			uint32_t   k  = 0;
+			switch (op) {
+				case ValueOpcode::BitwiseAnd32: {
+					Value lane_val;
+					if (is_lane_or_masked(Value(&inst), lane_val) && lane_val != Value(&inst)) {
+						inst.ReplaceUsesWith(lane_val);
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::UGreaterThanEqual32: {
+					if (is_lane_id(inst.Arg(0)) && is_u32_imm(inst.Arg(1), k) && k >= 32u) {
+						inst.ReplaceUsesWith(Value(false));
+						changed = true;
+					} else if (is_u32_imm(inst.Arg(0), k) && is_lane_id(inst.Arg(1)) && k >= 31u) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::ULessThan32: {
+					if (is_lane_id(inst.Arg(0)) && is_u32_imm(inst.Arg(1), k) && k >= 32u) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					} else if (is_u32_imm(inst.Arg(0), k) && is_lane_id(inst.Arg(1)) && k >= 31u) {
+						inst.ReplaceUsesWith(Value(false));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::UGreaterThan32: {
+					if (is_u32_imm(inst.Arg(0), k) && is_lane_id(inst.Arg(1)) && k >= 32u) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					} else if (is_lane_id(inst.Arg(0)) && is_u32_imm(inst.Arg(1), k) && k >= 31u) {
+						inst.ReplaceUsesWith(Value(false));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::ULessThanEqual32: {
+					if (is_lane_id(inst.Arg(0)) && is_u32_imm(inst.Arg(1), k) && k >= 31u) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					} else if (is_u32_imm(inst.Arg(0), k) && is_lane_id(inst.Arg(1)) && k >= 32u) {
+						inst.ReplaceUsesWith(Value(false));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::SLessThan32: {
+					if (is_lane_id(inst.Arg(0)) && is_u32_imm(inst.Arg(1), k) && k >= 32u &&
+					    k <= 0x7fffffffu) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::SGreaterThan32: {
+					if (is_u32_imm(inst.Arg(0), k) && is_lane_id(inst.Arg(1)) && k >= 32u &&
+					    k <= 0x7fffffffu) {
+						inst.ReplaceUsesWith(Value(true));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::BitCount32: {
+					const auto* bfi = inst.Arg(0).Resolve().TryInstruction();
+					if (bfi != nullptr && bfi->GetOpcode() == ValueOpcode::BitFieldInsert) {
+						uint32_t base = 0, insert = 0, offset = 0;
+						Value    lane_val;
+						if (is_u32_imm(bfi->Arg(0), base) && base == 0u &&
+						    is_u32_imm(bfi->Arg(1), insert) && insert == 0xffffffffu &&
+						    is_u32_imm(bfi->Arg(2), offset) && offset == 0u &&
+						    is_lane_or_masked(bfi->Arg(3), lane_val)) {
+							inst.ReplaceUsesWith(lane_val);
+							changed = true;
+						}
+					}
+					break;
+				}
+				default: break;
+			}
+		}
+	}
+	return changed;
+}
+
 } // namespace
 
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
@@ -286,6 +414,143 @@ void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<cons
 	     "patch_base=0x%x patch_size=%u\n",
 	     info.input_control_points, info.output_control_points, info.ls_stride, info.hs_stride,
 	     info.patch_base, info.patch_size);
+}
+
+void AnalyzeMergedHsHandoff(std::span<const uint32_t> code, const CompileOptions& options,
+                            std::vector<uint8_t>& vgprs, std::vector<uint8_t>& sgprs) {
+	vgprs.clear();
+	sgprs.clear();
+
+	Decoder::Program local;
+	Decoder::Program control;
+	uint32_t         ls_body_pc = 0;
+	if (!Decoder::TryDecodeMergedHsPrograms(code, local, control, ls_body_pc)) {
+		return;
+	}
+	if (local.has_swap_pc || control.has_swap_pc) {
+		return;
+	}
+
+	ShaderVertexInputInfo probe_vertex {};
+	probe_vertex.float_mode =
+	    options.input_info.vertex != nullptr ? options.input_info.vertex->float_mode : 0xc0u;
+	probe_vertex.wave_size                   = options.wave_size;
+	probe_vertex.tess.input_control_points   = 32u;
+	probe_vertex.tess.output_control_points  = 32u;
+	const uint32_t user_data_end =
+	    options.user_data_base + static_cast<uint32_t>(options.user_data.size());
+	const uint32_t probe_user_data_base  = 8u;
+	const uint32_t probe_user_data_count = user_data_end > 8u ? user_data_end - 8u : 0u;
+
+	// Determine the exact registers written in the LS body (plus LS hardware inputs v2, v5).
+	const auto                 local_cfg = CFG::BuildGraph(local);
+	ShaderStageInputInfo       probe_input {};
+	probe_input.vertex = &probe_vertex;
+	probe_vertex.logical_stage = ShaderType::Local;
+	Frontend::TranslateOptions local_opts {
+	    .stage           = ShaderType::Local,
+	    .wave_size       = options.wave_size,
+	    .shader_hash     = options.shader_hash,
+	    .user_data_base  = probe_user_data_base,
+	    .user_data_count = probe_user_data_count,
+	    .input_info      = probe_input,
+	};
+	auto                                  local_ir = Frontend::TranslateProgram(local, local_cfg, local_opts);
+	std::array<bool, IR::NumVectorRegs>   ls_written_vgpr {};
+	std::array<bool, IR::NumScalarRegs>   ls_written_sgpr {};
+	ls_written_vgpr[2] = true; // VertexIndex
+	ls_written_vgpr[5] = true; // InstanceIndex
+	for (size_t bi = 1u; bi < local_ir.blocks.size(); ++bi) {
+		if (local_ir.blocks[bi]->start_pc < ls_body_pc) {
+			continue;
+		}
+		for (const auto& inst: *local_ir.blocks[bi]) {
+			if (inst.GetOpcode() == IR::ValueOpcode::SetVectorRegister) {
+				const uint32_t reg = IR::RegIndex(inst.Arg(0).VectorRegister());
+				if (reg < IR::NumVectorRegs) ls_written_vgpr[reg] = true;
+			} else if (inst.GetOpcode() == IR::ValueOpcode::SetScalarRegister) {
+				const uint32_t reg = IR::RegIndex(inst.Arg(0).ScalarRegister());
+				if (reg < IR::NumScalarRegs) ls_written_sgpr[reg] = true;
+			}
+		}
+	}
+	// Never hand off HS hardware/system registers.
+	ls_written_vgpr[0] = false;
+	ls_written_vgpr[1] = false;
+	ls_written_sgpr[2] = false;
+	ls_written_sgpr[3] = false;
+	ls_written_sgpr[4] = false;
+
+	for (uint32_t r = 0; r < IR::NumVectorRegs; ++r) {
+		if (ls_written_vgpr[r]) control.merged_handoff_vgprs.push_back(static_cast<uint8_t>(r));
+	}
+	for (uint32_t r = 0; r < IR::NumScalarRegs; ++r) {
+		if (ls_written_sgpr[r]) control.merged_handoff_sgprs.push_back(static_cast<uint8_t>(r));
+	}
+	if (control.merged_handoff_vgprs.empty() && control.merged_handoff_sgprs.empty()) {
+		return;
+	}
+
+	// Probe HS liveness using exact SSA + LaneId<32 tautology folding + lane-mask simplification.
+	auto       native_hs_cfg = CFG::BuildGraph(control);
+	CFG::Graph structured_hs_cfg;
+	const auto* selected_hs_cfg = &native_hs_cfg;
+	if (!native_hs_cfg.irreducible) {
+		structured_hs_cfg = CFG::Structurize(native_hs_cfg);
+		if (!structured_hs_cfg.unsupported) {
+			selected_hs_cfg = &structured_hs_cfg;
+		}
+	}
+	probe_vertex.logical_stage = ShaderType::TessellationControl;
+	Frontend::TranslateOptions hs_opts {
+	    .stage           = ShaderType::TessellationControl,
+	    .wave_size       = options.wave_size,
+	    .shader_hash     = options.shader_hash,
+	    .user_data_base  = probe_user_data_base,
+	    .user_data_count = probe_user_data_count,
+	    .input_info      = probe_input,
+	};
+	auto hs_ir = Frontend::TranslateProgram(control, *selected_hs_cfg, hs_opts);
+	IR::RewriteToSsa(hs_ir.blocks);
+	const auto simplify_probe = [&hs_ir] {
+		IR::ConstantPropagationPass(hs_ir.blocks, hs_ir.wave_size, true);
+		IR::RemoveIdentities(hs_ir);
+		IR::EliminateDeadCode(hs_ir.blocks);
+	};
+	simplify_probe();
+	for (uint32_t round = 0; round < 4u && FoldHsProbeLaneIdBounds(hs_ir); ++round) {
+		simplify_probe();
+	}
+	for (uint32_t round = 0; round < 2u && IR::SimplifyLaneMasks(hs_ir); ++round) {
+		simplify_probe();
+	}
+
+	std::array<bool, IR::NumVectorRegs> live_vgpr {};
+	std::array<bool, IR::NumScalarRegs> live_sgpr {};
+	const auto                          vgpr_count =
+	    static_cast<uint32_t>(control.merged_handoff_vgprs.size());
+	for (const auto* block: hs_ir.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() != IR::ValueOpcode::GetTessellationAttribute) continue;
+			const auto kind = static_cast<IR::TessellationAttribute>(inst.Arg(0).U32());
+			const auto slot = inst.Arg(1).U32() / 4u;
+			if (kind == IR::TessellationAttribute::ControlHandoffInput) {
+				live_vgpr.at(control.merged_handoff_vgprs.at(slot)) = true;
+			} else if (kind == IR::TessellationAttribute::ControlHandoffScalarInput) {
+				live_sgpr.at(control.merged_handoff_sgprs.at(slot - vgpr_count)) = true;
+			}
+		}
+	}
+	for (uint32_t r = 0; r < IR::NumVectorRegs; ++r) {
+		if (live_vgpr[r]) vgprs.push_back(static_cast<uint8_t>(r));
+	}
+	for (uint32_t r = 0; r < IR::NumScalarRegs; ++r) {
+		if (live_sgpr[r]) sgprs.push_back(static_cast<uint8_t>(r));
+	}
+	if (!vgprs.empty() || !sgprs.empty()) {
+		LOGF("Merged HS handoff: hash=0x%016" PRIx64 " vgprs=%zu sgprs=%zu\n", options.shader_hash,
+		     vgprs.size(), sgprs.size());
+	}
 }
 
 void LowerTessellationMemory(IR::Program& program, const CompileOptions& options) {
