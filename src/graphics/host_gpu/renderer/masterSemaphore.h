@@ -22,6 +22,9 @@ public:
 	[[nodiscard]] uint64_t KnownGpuTick() const noexcept {
 		return m_gpu_tick.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] uint64_t WaitedTick() const noexcept {
+		return m_waited_tick.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool     IsFree(uint64_t tick) const noexcept { return KnownGpuTick() >= tick; }
 	[[nodiscard]] uint64_t NextTick() noexcept {
 		return m_current_tick.fetch_add(1, std::memory_order_release);
@@ -35,6 +38,7 @@ private:
 	GraphicContext&       m_graphics;
 	vk::Semaphore         m_semaphore = nullptr;
 	std::atomic<uint64_t> m_gpu_tick {0};
+	std::atomic<uint64_t> m_waited_tick {0};
 	std::atomic<uint64_t> m_current_tick {1};
 };
 

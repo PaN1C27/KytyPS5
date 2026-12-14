@@ -66,6 +66,13 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		EXIT("MasterSemaphore::Wait failed: %s, tick=%" PRIu64 " known_gpu_tick=%" PRIu64 "\n",
 		     vk::to_string(result).c_str(), tick, m_gpu_tick.load(std::memory_order_acquire));
 	}
+	// Only advance m_waited_tick to the value explicitly waited on via vkWaitSemaphores so
+	// Vulkan SyncVal observes an explicit host-wait synchronization edge for ticks <= waited_tick.
+	auto waited = m_waited_tick.load(std::memory_order_acquire);
+	while (waited < tick &&
+	       !m_waited_tick.compare_exchange_weak(waited, tick, std::memory_order_release,
+	                                            std::memory_order_relaxed)) {
+	}
 	Refresh();
 }
 

@@ -170,8 +170,12 @@ public:
 	                      bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 	[[nodiscard]] bool HasPendingComputeSync() const noexcept {
-		return m_compute_sync.sync_pending;
+		return m_compute_sync.sync_pending || !m_pending_indirect_dispatches.empty();
 	}
+	[[nodiscard]] bool HasPendingIndirectDispatches() const noexcept {
+		return !m_pending_indirect_dispatches.empty();
+	}
+	void FlushPendingIndirectDispatches(const CommandBuffer& buffer);
 	void SyncCompute(CommandBuffer& buffer);
 	void FlushPendingCompute(vk::CommandBuffer vk_buffer, bool require_all = true);
 	void ResetComputeSyncState() noexcept { m_compute_sync.ResetAll(); }
@@ -181,9 +185,46 @@ public:
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);
 	void                           RebindImages(PreparedBindings& bindings);
+	struct DispatchThreadEntry {
+		uint64_t src_address = 0;
+		uint64_t dst_address = 0;
+		uint32_t group_size[3] {};
+		uint32_t reserved = 0;
+	};
+	static_assert(sizeof(DispatchThreadEntry) == 32);
+
+	struct PendingPushWrite {
+		uint32_t           dst_binding = 0;
+		vk::DescriptorType type        = vk::DescriptorType::eStorageBuffer;
+		uint32_t           count       = 0;
+		uint32_t           info_offset = 0;
+		bool               is_image    = false;
+	};
+
+	struct PendingIndirectDispatch {
+		DispatchThreadEntry                   entry {};
+		uint64_t                              indirect_offset       = 0;
+		vk::Pipeline                          pipeline              = nullptr;
+		vk::PipelineLayout                    pipeline_layout       = nullptr;
+		vk::ShaderStageFlags                  push_stages {};
+		ShaderRecompiler::IR::PushData        push_data {};
+		bool                                  has_push_data         = false;
+		bool                                  uses_image_heap       = false;
+		vk::DescriptorSet                     descriptor_set        = nullptr;
+		bool                                  uses_push_descriptors = false;
+		std::vector<PendingPushWrite>         push_writes;
+		std::vector<vk::DescriptorBufferInfo> push_buffer_infos;
+		std::vector<vk::DescriptorImageInfo>  push_image_infos;
+		uint64_t                              shader_hash           = 0;
+		uint64_t                              data_addr             = 0;
+		uint64_t                              args_addr             = 0;
+		uint32_t                              mode                  = 0;
+	};
+
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
-	                    std::span<PreparedBindings* const> bindings);
+	                    std::span<PreparedBindings* const> bindings,
+	                    PendingIndirectDispatch*           deferred = nullptr);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool allow_stencil_clear_target = false);
@@ -351,6 +392,10 @@ private:
 	vk::PipelineLayout                    m_dispatch_threads_pipeline_layout = nullptr;
 	vk::Pipeline                          m_dispatch_threads_pipeline        = nullptr;
 	std::unique_ptr<StreamBuffer>         m_indirect_dispatch_buffer;
+	std::unique_ptr<StreamBuffer>         m_indirect_entries_buffer;
+	std::vector<PendingIndirectDispatch>  m_pending_indirect_dispatches;
+	std::vector<ImageId>                  m_pending_indirect_images;
+	std::vector<ImageId>                  m_pending_indirect_written_images;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 	ComputeSyncState                      m_compute_sync;

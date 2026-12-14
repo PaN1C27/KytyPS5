@@ -108,7 +108,8 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
-                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
+                    const ShaderRecompiler::IR::BufferResource& resource,
+                    vk::PipelineStageFlags2 access_stages, uint32_t& buffer_offset) {
 	buffer_offset = 0;
 
 	const auto address = source.address;
@@ -125,7 +126,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id,
+	    access_stages);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -1292,7 +1294,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		uint32_t buffer_offset = 0;
 		const auto& source     = prepared.buffer_sources[index];
-		prepared.buffers[index] = NativeStorageBuffer(m_context, source, metadata, buffer_offset);
+		const auto  stage_flags = vk::PipelineStageFlags2 {
+		    static_cast<uint32_t>(ShaderPipelineStages(NativeShaderStage(program.stage)))};
+		prepared.buffers[index] =
+		    NativeStorageBuffer(m_context, source, metadata, stage_flags, buffer_offset);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
@@ -1413,14 +1418,16 @@ void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
 	if (!info.uses_dma || (info.address_bases.empty() && info.user_address_bases.empty())) {
 		return;
 	}
-	const auto back = [&context](uint32_t low, uint32_t high, uint32_t extent) {
+	auto&      cache = context.GetBufferCache();
+	const auto back  = [&context, &cache](uint32_t low, uint32_t high, uint32_t extent) {
 		const auto     base = low | uint64_t {high} << 32u;
 		const uint64_t last_page =
 		    std::max<uint64_t>(2u, (uint64_t {extent} + BufferCache::CACHING_PAGESIZE - 1u) /
 		                               BufferCache::CACHING_PAGESIZE);
 		for (uint64_t index = 0; index <= last_page; ++index) {
 			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
-			if (context.IsMapped(page, 1)) (void)context.GetBufferCache().FindBuffer(page, 1);
+			if (cache.IsPageCached(page)) continue;
+			if (context.IsMapped(page, 1)) (void)cache.FindBuffer(page, 1);
 		}
 	};
 	const auto& flat = stage.resources->flattened_srt;
@@ -1455,7 +1462,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		uses_image_heap |= stage->runtime->module->info.info.uses_image_heap;
 	}
 	if (uses_dma) {
-		m_context.PrepareBda();
+		m_context.PrepareBda(vk::PipelineStageFlagBits2::eAllGraphics);
 	}
 	if (uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
@@ -1504,7 +1511,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
-                                    std::span<PreparedBindings* const> prepared_bindings) {
+                                    std::span<PreparedBindings* const> prepared_bindings,
+                                    PendingIndirectDispatch*           deferred) {
 	KYTY_PROFILER_FUNCTION();
 	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
@@ -1692,6 +1700,50 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 
 	flush_image_barriers();
+
+	if (deferred != nullptr) {
+		deferred->has_push_data         = has_push_data;
+		deferred->uses_image_heap       = pipeline.uses_image_heap;
+		deferred->uses_push_descriptors = pipeline.uses_push_descriptors;
+		if (has_push_data) {
+			deferred->push_data = push_data;
+		}
+		if (!m_descriptor_writes.empty()) {
+			if (pipeline.uses_push_descriptors) {
+				deferred->push_writes.reserve(m_descriptor_writes.size());
+				for (const auto& write: m_descriptor_writes) {
+					PendingPushWrite pw {};
+					pw.dst_binding = write.dstBinding;
+					pw.type        = write.descriptorType;
+					pw.count       = write.descriptorCount;
+					if (write.pImageInfo != nullptr) {
+						pw.is_image    = true;
+						pw.info_offset = static_cast<uint32_t>(deferred->push_image_infos.size());
+						deferred->push_image_infos.insert(deferred->push_image_infos.end(),
+						                                  write.pImageInfo,
+						                                  write.pImageInfo + write.descriptorCount);
+					} else if (write.pBufferInfo != nullptr) {
+						pw.is_image    = false;
+						pw.info_offset = static_cast<uint32_t>(deferred->push_buffer_infos.size());
+						deferred->push_buffer_infos.insert(
+						    deferred->push_buffer_infos.end(), write.pBufferInfo,
+						    write.pBufferInfo + write.descriptorCount);
+					}
+					deferred->push_writes.push_back(pw);
+				}
+			} else {
+				const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+				for (auto& write: m_descriptor_writes) {
+					write.dstSet = set;
+				}
+				m_context.GetGraphics().device.updateDescriptorSets(
+				    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
+				    nullptr);
+				deferred->descriptor_set = set;
+			}
+		}
+		return;
+	}
 
 	if (has_push_data) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,

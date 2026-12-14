@@ -347,6 +347,7 @@ bool RenderExecutor::TryConsumeComputeCopy(const ShaderComputeInputInfo& input,
 	    (src_addr < dst_addr + size && dst_addr < src_addr + size)) {
 		return false;
 	}
+	FlushPendingIndirectDispatches(command);
 	FlushPendingCompute(command.Handle(), true);
 	if (!command.GetContext().GetTextureCache().CopyImageFromBuffer(command, dst_addr, src_addr,
 	                                                                size)) {
@@ -410,7 +411,136 @@ static bool HasBufferOrSharedWrites(const ShaderComputeInputInfo& input_info,
 	return bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage);
 }
 
+void RenderExecutor::FlushPendingIndirectDispatches(const CommandBuffer& buffer) {
+	if (m_pending_indirect_dispatches.empty()) {
+		return;
+	}
+	auto pending = std::move(m_pending_indirect_dispatches);
+	m_pending_indirect_dispatches.clear();
+	m_pending_indirect_images.clear();
+	m_pending_indirect_written_images.clear();
+
+	const uint32_t count = static_cast<uint32_t>(pending.size());
+	const uint64_t bytes = uint64_t {count} * sizeof(DispatchThreadEntry);
+	auto&          graphics  = m_context.GetGraphics();
+	auto&          scheduler = m_context.GetCommandScheduler();
+	if (m_indirect_entries_buffer == nullptr) {
+		m_indirect_entries_buffer =
+		    std::make_unique<StreamBuffer>(graphics, scheduler, MemoryUsage::Stream, 1024 * 1024);
+	}
+	vk::DeviceAddress entries_address = 0;
+	auto [mapped, offset] = m_indirect_entries_buffer->Map(bytes, 8, false);
+	if (mapped != nullptr) {
+		auto* dst = reinterpret_cast<DispatchThreadEntry*>(mapped);
+		for (uint32_t i = 0; i < count; ++i) {
+			dst[i] = pending[i].entry;
+		}
+		m_indirect_entries_buffer->Commit();
+		entries_address = m_indirect_entries_buffer->BufferDeviceAddress() + offset;
+	} else {
+		auto temporary = std::make_unique<Buffer>(
+		    graphics, scheduler, MemoryUsage::Upload, 0,
+		    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, bytes);
+		auto* dst = reinterpret_cast<DispatchThreadEntry*>(temporary->Mapped().data());
+		for (uint32_t i = 0; i < count; ++i) {
+			dst[i] = pending[i].entry;
+		}
+		temporary->Flush(0, bytes);
+		entries_address = temporary->BufferDeviceAddress();
+		scheduler.DeferOperation([owner = std::move(temporary)]() mutable { owner.reset(); });
+	}
+
+	struct DispatchThreadBatchParams {
+		uint64_t entries_address;
+		uint32_t count;
+		uint32_t reserved;
+	};
+	static_assert(sizeof(DispatchThreadBatchParams) == 16);
+
+	buffer.EndRendering();
+	const auto vk_buffer = buffer.Handle();
+	const DispatchThreadBatchParams params {
+	    .entries_address = entries_address,
+	    .count           = count,
+	    .reserved        = 0,
+	};
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_dispatch_threads_pipeline);
+	vk_buffer.pushConstants(m_dispatch_threads_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
+	                        0, sizeof(params), &params);
+	vk_buffer.dispatch((count + 63u) / 64u, 1, 1);
+
+	uint64_t min_offset = UINT64_MAX;
+	uint64_t max_end    = 0;
+	for (const auto& d: pending) {
+		min_offset = std::min(min_offset, d.indirect_offset);
+		max_end    = std::max(max_end, d.indirect_offset + sizeof(vk::DispatchIndirectCommand));
+	}
+	vk::BufferMemoryBarrier indirect_barrier {};
+	indirect_barrier.srcAccessMask       = vk::AccessFlagBits::eShaderWrite;
+	indirect_barrier.dstAccessMask       = vk::AccessFlagBits::eIndirectCommandRead;
+	indirect_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	indirect_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	indirect_barrier.buffer              = m_indirect_dispatch_buffer->Handle();
+	indirect_barrier.offset              = min_offset;
+	indirect_barrier.size                = max_end - min_offset;
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                          vk::PipelineStageFlagBits::eDrawIndirect, vk::DependencyFlags {}, 0,
+	                          nullptr, 1, &indirect_barrier, 0, nullptr);
+
+	const uint64_t current_tick = scheduler.CurrentTick();
+	const auto     indirect_handle = m_indirect_dispatch_buffer->Handle();
+	std::vector<vk::WriteDescriptorSet> writes;
+	for (const auto& d: pending) {
+		if (d.uses_image_heap) {
+			m_context.GetImageHeap().BindSet(vk_buffer, vk::PipelineBindPoint::eCompute,
+			                                 d.pipeline_layout);
+		}
+		if (d.has_push_data) {
+			vk_buffer.pushConstants(d.pipeline_layout, d.push_stages, 0, sizeof(d.push_data),
+			                        d.push_data.dwords.data());
+		}
+		if (d.uses_push_descriptors) {
+			if (!d.push_writes.empty()) {
+				writes.clear();
+				writes.reserve(d.push_writes.size());
+				for (const auto& pw: d.push_writes) {
+					vk::WriteDescriptorSet w {};
+					w.dstBinding      = pw.dst_binding;
+					w.descriptorType  = pw.type;
+					w.descriptorCount = pw.count;
+					if (pw.is_image) {
+						w.pImageInfo = d.push_image_infos.data() + pw.info_offset;
+					} else {
+						w.pBufferInfo = d.push_buffer_infos.data() + pw.info_offset;
+					}
+					writes.push_back(w);
+				}
+				vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, d.pipeline_layout,
+				                               0, static_cast<uint32_t>(writes.size()),
+				                               writes.data());
+			}
+		} else if (d.descriptor_set != nullptr) {
+			vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, d.pipeline_layout, 0, 1,
+			                             &d.descriptor_set, 0, nullptr);
+		}
+		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, d.pipeline);
+		graphics.RecordDeviceCheckpoint(
+		    vk_buffer, {
+		                   .tick           = current_tick,
+		                   .primary_hash   = d.shader_hash,
+		                   .secondary_hash = d.data_addr,
+		                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeIndirect,
+		                   .arg0           = static_cast<uint32_t>(d.args_addr),
+		                   .arg1           = static_cast<uint32_t>(d.args_addr >> 32u),
+		                   .arg2           = d.mode,
+		               });
+		vk_buffer.dispatchIndirect(indirect_handle, d.indirect_offset);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	}
+}
+
 void RenderExecutor::SyncCompute(CommandBuffer& buffer) {
+	FlushPendingIndirectDispatches(buffer);
 	if (!m_compute_sync.sync_pending) {
 		return;
 	}
@@ -540,6 +670,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		     thread_group_x, thread_group_y, thread_group_z, mode);
 		return;
 	}
+	FlushPendingIndirectDispatches(buffer);
 
 	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS     = 0x41u;
 	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS = 0xa038u;
@@ -617,7 +748,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
-		m_context.PrepareBda();
+		m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	if (program.info.uses_image_heap) {
@@ -742,6 +873,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	const bool cpu_known = !m_compute_sync.untracked_write &&
+	                       !m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(args)) &&
 	                       !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	                       LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
 	if (cpu_known && (args.x == 0 || args.y == 0 || args.z == 0)) {
@@ -756,9 +888,31 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const bool use_thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	input_info.dispatch_thread_dimensions = use_thread_dimensions;
-	input_info.indirect_args_address      = args_addr;
+	if (cpu_known) {
+		input_info.workgroup_counts[0] = args.x;
+		input_info.workgroup_counts[1] = args.y;
+		input_info.workgroup_counts[2] = args.z;
+		if (use_thread_dimensions) {
+			const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x,
+			                                cs_regs.cs_regs.num_thread_y,
+			                                cs_regs.cs_regs.num_thread_z};
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				const auto size    = std::max(group_sizes[axis], 1u);
+				const auto threads = input_info.workgroup_counts[axis];
+				input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
+			}
+		}
+		input_info.indirect_args_address = 0;
+	} else {
+		input_info.indirect_args_address = args_addr;
+	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (cpu_known && use_thread_dimensions) {
+		input_info.dispatch_threads_num[0] = args.x;
+		input_info.dispatch_threads_num[1] = args.y;
+		input_info.dispatch_threads_num[2] = args.z;
+	}
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
@@ -768,6 +922,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                               std::max(input_info.threads_num[2], 1u);
 		if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+			FlushPendingIndirectDispatches(buffer);
 			if (!cpu_known) {
 				LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 			}
@@ -775,25 +930,67 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			return;
 		}
 		if (cpu_known) {
-			input_info.dispatch_threads_num[0] = args.x;
-			input_info.dispatch_threads_num[1] = args.y;
-			input_info.dispatch_threads_num[2] = args.z;
-			const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x,
-			                                cs_regs.cs_regs.num_thread_y,
-			                                cs_regs.cs_regs.num_thread_z};
-			for (uint32_t axis = 0; axis < 3u; ++axis) {
-				const auto size    = std::max(group_sizes[axis], 1u);
-				const auto threads = input_info.dispatch_threads_num[axis];
-				input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
-			}
-			if (resources.specialization_reads.empty() &&
-			    (TryConsumeComputeMetaClear(input_info, buffer, args.x, args.y, args.z, mode) ||
-			     TryConsumeComputeFill(input_info, buffer, args.x, args.y, args.z, mode) ||
-			     TryConsumeComputeCopy(input_info, buffer, args.x, args.y, args.z, mode))) {
-				ResetBindings();
-				return;
+			if (resources.specialization_reads.empty()) {
+				FlushPendingIndirectDispatches(buffer);
+				if (TryConsumeComputeMetaClear(input_info, buffer, args.x, args.y, args.z, mode) ||
+				    TryConsumeComputeFill(input_info, buffer, args.x, args.y, args.z, mode) ||
+				    TryConsumeComputeCopy(input_info, buffer, args.x, args.y, args.z, mode)) {
+					ResetBindings();
+					return;
+				}
 			}
 		}
+	}
+	if (cpu_known) {
+		FlushPendingIndirectDispatches(buffer);
+		buffer.EndRendering();
+		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		auto& bindings = m_compute_bindings;
+		PrepareBindings(input_info.stage, bindings);
+		if (use_thread_dimensions &&
+		    program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			std::copy(std::begin(input_info.dispatch_threads_num),
+			          std::end(input_info.dispatch_threads_num),
+			          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
+			bindings.shader_data[program.bindings.dispatch_thread_dword + 3] = 0;
+		}
+		PreparedBindings* descriptor_stage = &bindings;
+		CacheDmaBases(m_context, input_info.stage);
+		FindBuffers(std::span {&descriptor_stage, 1u});
+		if (program.info.uses_dma) {
+			m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
+		}
+		PrepareRayQuery(m_context, input_info.stage, bindings);
+		if (program.info.uses_image_heap) {
+			m_context.GetImageHeap().Rebind(*this);
+		}
+		RebindImages(bindings);
+		BindSharedMemory(m_context, input_info, bindings, 0);
+		RebindBuffers(bindings);
+		if (pipeline.uses_image_heap) {
+			m_context.GetImageHeap().FlushUploads(buffer);
+		}
+		const auto vk_buffer = buffer.Handle();
+		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+		               std::span {&descriptor_stage, 1u});
+		EmitComputePreBarrier(vk_buffer, input_info, bindings);
+		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+		m_context.GetGraphics().RecordDeviceCheckpoint(
+		    vk_buffer, {
+		                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
+		                   .primary_hash   = program.shader_hash,
+		                   .secondary_hash = cs_regs.cs_regs.data_addr,
+		                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeDirect,
+		                   .arg0           = input_info.workgroup_counts[0],
+		                   .arg1           = input_info.workgroup_counts[1],
+		                   .arg2           = input_info.workgroup_counts[2],
+		               });
+		vk_buffer.dispatch(input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+		                   input_info.workgroup_counts[2]);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+		RecordComputeDispatch(vk_buffer, input_info, bindings, false);
+		ResetBindings();
+		return;
 	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -803,7 +1000,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
-		m_context.PrepareBda();
+		m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindSharedMemory(m_context, input_info, bindings, args_addr);
@@ -813,7 +1010,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	RebindImages(bindings);
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
-	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+	    args_addr, sizeof(vk::DispatchIndirectCommand), false, false, {},
+	    vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eComputeShader);
 	EXIT_IF((args_offset & 3u) != 0);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		const uint64_t thread_args_addr = args_buffer->BufferDeviceAddress() + args_offset;
@@ -824,19 +1022,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		bindings.shader_data[dword + 3] = 1;
 	}
 	RebindBuffers(bindings);
-	struct DispatchThreadParams {
-		uint64_t src_address;
-		uint64_t dst_address;
-		uint32_t group_size[3];
-		uint32_t reserved;
-	};
-	static_assert(sizeof(DispatchThreadParams) == 32);
 	uint64_t dispatch_offset = 0;
 	if (use_thread_dimensions) {
 		auto& graphics = m_context.GetGraphics();
 		if (m_dispatch_threads_pipeline == nullptr) {
-			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0,
-			                                  sizeof(DispatchThreadParams)};
+			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 16u};
 			vk::PipelineLayoutCreateInfo layout_info {};
 			layout_info.pushConstantRangeCount = 1;
 			layout_info.pPushConstantRanges    = &push;
@@ -858,59 +1048,155 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().FlushUploads(buffer);
 	}
-	const auto vk_buffer       = buffer.Handle();
-	Buffer*    indirect_buffer = args_buffer;
-	uint64_t   indirect_offset = args_offset;
-	if (m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(vk::DispatchIndirectCommand))) {
+	if (!use_thread_dimensions) {
+		FlushPendingIndirectDispatches(buffer);
+		const auto vk_buffer = buffer.Handle();
+		if (m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(vk::DispatchIndirectCommand))) {
+			ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
+			++m_compute_sync.compute_sync_barriers;
+			m_compute_sync.ClearBatch();
+		}
+		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+		               std::span {&descriptor_stage, 1u});
+		EmitComputePreBarrier(vk_buffer, input_info, bindings);
+		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+		m_context.GetGraphics().RecordDeviceCheckpoint(
+		    vk_buffer, {
+		                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
+		                   .primary_hash   = program.shader_hash,
+		                   .secondary_hash = cs_regs.cs_regs.data_addr,
+		                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeIndirect,
+		                   .arg0           = static_cast<uint32_t>(args_addr),
+		                   .arg1           = static_cast<uint32_t>(args_addr >> 32u),
+		                   .arg2           = mode,
+		               });
+		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+		RecordComputeDispatch(vk_buffer, input_info, bindings, true);
+		ResetBindings();
+		return;
+	}
+
+	// Batched USE_THREAD_DIMENSIONS indirect dispatch path.
+	constexpr size_t MaxPendingIndirectDispatches = 128;
+	const bool       uses_shared_memory           = bindings.shared_memory.buffer != nullptr;
+	const bool       uses_gds                     = bindings.gds.buffer != nullptr;
+	const bool       writes_buffers               = HasBufferOrSharedWrites(input_info, bindings);
+	const bool       has_address_writes           = program.has_address_writes;
+	const bool       args_overlap =
+	    m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(vk::DispatchIndirectCommand));
+
+	bool image_conflict = false;
+	if (!m_pending_indirect_dispatches.empty()) {
+		const bool pending_uses_image_heap = std::ranges::any_of(
+		    m_pending_indirect_dispatches, [](const auto& d) { return d.uses_image_heap; });
+		if ((pipeline.uses_image_heap && !m_pending_indirect_images.empty()) ||
+		    (pending_uses_image_heap && !program.info.images.empty())) {
+			image_conflict = true;
+		}
+		for (uint32_t i = 0; !image_conflict && i < program.info.images.size(); ++i) {
+			const auto& binding = bindings.images[i];
+			if (!binding.image_id) continue;
+			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+			if (std::ranges::find(m_pending_indirect_written_images, binding.image_id) !=
+			    m_pending_indirect_written_images.end()) {
+				image_conflict = true;
+			} else if (storage &&
+			           std::ranges::find(m_pending_indirect_images, binding.image_id) !=
+			               m_pending_indirect_images.end()) {
+				image_conflict = true;
+			}
+		}
+	}
+
+	const bool needs_pre_flush =
+	    !m_pending_indirect_dispatches.empty() &&
+	    (m_pending_indirect_dispatches.size() >= MaxPendingIndirectDispatches || args_overlap ||
+	     image_conflict || uses_shared_memory || uses_gds || has_address_writes ||
+	     (writes_buffers && m_compute_sync.non_compute_active) || m_compute_sync.untracked_write);
+	if (needs_pre_flush) {
+		FlushPendingIndirectDispatches(buffer);
+	}
+
+	const auto vk_buffer = buffer.Handle();
+	if (args_overlap) {
 		ComputeSyncBarrier(vk_buffer, m_compute_sync.read_indirect);
 		++m_compute_sync.compute_sync_barriers;
 		m_compute_sync.ClearBatch();
 	}
-	if (use_thread_dimensions) {
-		const DispatchThreadParams params {
-		    .src_address = args_buffer->BufferDeviceAddress() + args_offset,
-		    .dst_address = m_indirect_dispatch_buffer->BufferDeviceAddress() + dispatch_offset,
-		    .group_size  = {std::max(input_info.threads_num[0], 1u),
-		                    std::max(input_info.threads_num[1], 1u),
-		                    std::max(input_info.threads_num[2], 1u)},
-		    .reserved    = 0,
-		};
-		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_dispatch_threads_pipeline);
-		vk_buffer.pushConstants(m_dispatch_threads_pipeline_layout,
-		                        vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params);
-		vk_buffer.dispatch(1, 1, 1);
-		vk::BufferMemoryBarrier indirect_barrier {};
-		indirect_barrier.srcAccessMask       = vk::AccessFlagBits::eShaderWrite;
-		indirect_barrier.dstAccessMask       = vk::AccessFlagBits::eIndirectCommandRead;
-		indirect_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		indirect_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		indirect_barrier.buffer              = m_indirect_dispatch_buffer->Handle();
-		indirect_barrier.offset              = dispatch_offset;
-		indirect_barrier.size                = sizeof(vk::DispatchIndirectCommand);
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-		                          vk::PipelineStageFlagBits::eDrawIndirect,
-		                          vk::DependencyFlags {}, 0, nullptr, 1, &indirect_barrier, 0,
-		                          nullptr);
-		indirect_buffer = m_indirect_dispatch_buffer.get();
-		indirect_offset = dispatch_offset;
-	}
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
-	               std::span {&descriptor_stage, 1u});
 	EmitComputePreBarrier(vk_buffer, input_info, bindings);
-	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	m_context.GetGraphics().RecordDeviceCheckpoint(
-	    vk_buffer, {
-	                   .tick           = m_context.GetCommandScheduler().CurrentTick(),
-	                   .primary_hash   = program.shader_hash,
-	                   .secondary_hash = cs_regs.cs_regs.data_addr,
-	                   .kind           = GraphicContext::DeviceCheckpointKind::ComputeIndirect,
-	                   .arg0           = static_cast<uint32_t>(args_addr),
-	                   .arg1           = static_cast<uint32_t>(args_addr >> 32u),
-	                   .arg2           = mode,
-	               });
-	vk_buffer.dispatchIndirect(indirect_buffer->Handle(), indirect_offset);
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	RecordComputeDispatch(vk_buffer, input_info, bindings, true);
+
+	PendingIndirectDispatch queued {};
+	queued.entry = {
+	    .src_address = args_buffer->BufferDeviceAddress() + args_offset,
+	    .dst_address = m_indirect_dispatch_buffer->BufferDeviceAddress() + dispatch_offset,
+	    .group_size  = {std::max(input_info.threads_num[0], 1u),
+	                    std::max(input_info.threads_num[1], 1u),
+	                    std::max(input_info.threads_num[2], 1u)},
+	    .reserved    = 0,
+	};
+	queued.indirect_offset = dispatch_offset;
+	queued.pipeline        = pipeline.pipeline;
+	queued.pipeline_layout = pipeline.pipeline_layout;
+	queued.push_stages     = pipeline.push_stages;
+	queued.shader_hash     = program.shader_hash;
+	queued.data_addr       = cs_regs.cs_regs.data_addr;
+	queued.args_addr       = args_addr;
+	queued.mode            = mode;
+
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	               std::span {&descriptor_stage, 1u}, &queued);
+
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		const auto& binding = bindings.images[i];
+		if (!binding.image_id) continue;
+		m_pending_indirect_images.push_back(binding.image_id);
+		if (binding.desc.type == TextureCache::BindingType::Storage) {
+			m_pending_indirect_written_images.push_back(binding.image_id);
+		}
+	}
+	m_pending_indirect_dispatches.push_back(std::move(queued));
+
+	const bool must_flush_after =
+	    uses_shared_memory || uses_gds || has_address_writes ||
+	    m_context.GetBufferCache().HasHotSyncRanges();
+	if (must_flush_after) {
+		FlushPendingIndirectDispatches(buffer);
+		RecordComputeDispatch(vk_buffer, input_info, bindings, true);
+	} else {
+		// Record written ranges immediately so later dispatches in this batch detect RAW hazards.
+		m_compute_sync.sync_pending      = true;
+		m_compute_sync.pending_in_cmdbuf = true;
+		m_compute_sync.read_indirect     = true;
+		const auto& layout = program.bindings;
+		const auto& spec   = input_info.stage.specialization != nullptr
+		                         ? *input_info.stage.specialization
+		                         : input_info.stage.module->specialization;
+		const auto total_resources =
+		    layout.dynamic_indirect_buffers ? input_info.stage.resources->buffers.size()
+		                                    : program.info.buffers.size();
+		uint32_t next_child_slot = layout.live_base_buffer_count;
+		for (uint32_t resource = 0; resource < total_resources; ++resource) {
+			const uint32_t meta_index =
+			    (!layout.dynamic_indirect_buffers || resource < layout.base_buffer_count)
+			        ? resource
+			        : spec.buffers[resource].indirect_root;
+			const auto&    metadata = program.info.buffers[meta_index];
+			const uint32_t slot =
+			    (!layout.dynamic_indirect_buffers || resource < layout.base_buffer_count)
+			        ? metadata.descriptor_index
+			        : (metadata.live ? next_child_slot++ : UINT32_MAX);
+			if (slot == UINT32_MAX || !metadata.written) {
+				continue;
+			}
+			EXIT_IF(slot >= bindings.buffer_sources.size());
+			const auto& source = bindings.buffer_sources[slot];
+			if (source.address != 0 && source.size != 0) {
+				m_compute_sync.RecordWriteRange(source.address, source.size);
+				m_compute_sync.has_buffer_writes = true;
+			}
+		}
+	}
 	ResetBindings();
 }
 

@@ -54,8 +54,27 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 
 } // namespace
 
+void BufferCache::MarkBdaAccess(vk::PipelineStageFlags2 stages) noexcept {
+	const uint64_t tick   = m_scheduler.CurrentTick();
+	const uint64_t waited = m_scheduler.GetMasterSemaphore().WaitedTick();
+	if (m_bda_access_tick <= waited) {
+		m_bda_access_tick   = tick;
+		m_bda_access_stages = stages;
+	} else {
+		if (tick > m_bda_access_tick) {
+			m_bda_access_tick = tick;
+		}
+		m_bda_access_stages |= stages;
+	}
+}
+
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	auto* bytes = static_cast<const uint8_t*>(source);
 	while (size != 0) {
 		const auto chunk  = std::min(size, m_staging_buffer.Size());
@@ -64,31 +83,43 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
-		const auto command = m_scheduler.Current().Handle();
-		vk::BufferMemoryBarrier2 before {};
-		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-		before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-		before.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-		before.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		before.buffer        = buffer.Handle();
-		before.offset        = destination_offset;
-		before.size          = chunk;
+		const auto     command      = m_scheduler.Current().Handle();
+		const uint64_t current_tick = m_scheduler.CurrentTick();
+		const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
+		vk::PipelineStageFlags2 prior_stages {};
+		if (buffer.gpu_access_tick > waited_tick) {
+			prior_stages |= buffer.gpu_access_stages;
+		}
+		if (m_bda_access_tick > waited_tick) {
+			prior_stages |= m_bda_access_stages;
+		}
+		vk::BufferMemoryBarrier2 barrier {};
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = buffer.Handle();
+		barrier.offset              = destination_offset;
+		barrier.size                = chunk;
 		vk::DependencyInfo dependency {};
 		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 		dependency.bufferMemoryBarrierCount = 1;
-		dependency.pBufferMemoryBarriers    = &before;
-		command.pipelineBarrier2(dependency);
+		dependency.pBufferMemoryBarriers    = &barrier;
+		if (prior_stages) {
+			barrier.srcStageMask  = prior_stages;
+			barrier.srcAccessMask =
+			    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+			barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+			barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+			command.pipelineBarrier2(dependency);
+		}
 		const vk::BufferCopy copy {offset, destination_offset, chunk};
 		command.copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
-		auto after          = before;
-		after.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-		after.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-		after.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-		after.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-		dependency.pBufferMemoryBarriers = &after;
+		barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+		barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+		barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.dstAccessMask =
+		    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 		command.pipelineBarrier2(dependency);
+		buffer.MarkGpuAccess(current_tick, vk::PipelineStageFlagBits2::eTransfer, waited_tick);
 		bytes += chunk;
 		address += chunk;
 		size -= chunk;
@@ -195,28 +226,49 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	}
 
 	auto& command = m_scheduler.Current();
+	if (m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	command.EndRendering();
-	const auto              native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = buffer.Handle();
-	before.offset              = 0;
-	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
-	                       nullptr);
+	const auto     native       = command.Handle();
+	const uint64_t current_tick = m_scheduler.CurrentTick();
+	const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
+	vk::PipelineStageFlags2 prior_stages {};
+	if (buffer.gpu_access_tick > waited_tick) {
+		prior_stages |= buffer.gpu_access_stages;
+	}
+	if (m_bda_access_tick > waited_tick) {
+		prior_stages |= m_bda_access_stages;
+	}
+	if (prior_stages) {
+		vk::BufferMemoryBarrier2 before {};
+		before.srcStageMask        = prior_stages;
+		before.srcAccessMask       =
+		    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+		before.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+		before.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.buffer              = buffer.Handle();
+		before.offset              = 0;
+		before.size                = buffer.Size();
+		vk::DependencyInfo dep {};
+		dep.bufferMemoryBarrierCount = 1;
+		dep.pBufferMemoryBarriers    = &before;
+		native.pipelineBarrier2(dep);
+	}
 	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
 	                  static_cast<uint32_t>(copies.size()), copies.data());
+	buffer.SetGpuTransferAccess(current_tick);
 
-	auto after          = before;
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	after.buffer        = download.buffer->Handle();
-	after.offset        = download.offset;
-	after.size          = total_size;
+	vk::BufferMemoryBarrier after {};
+	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.buffer              = download.buffer->Handle();
+	after.offset              = download.offset;
+	after.size                = total_size;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
@@ -748,15 +800,21 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 	}
 
 	auto& command = m_scheduler.Current();
+	if (m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	command.EndRendering();
 	const auto native = command.Handle();
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
 	                       static_cast<uint32_t>(before_barriers.size()), before_barriers.data(), 0,
 	                       nullptr);
+	const uint64_t transfer_tick = m_scheduler.CurrentTick();
 	for (const auto& batch: batches) {
 		native.copyBuffer(batch.buffer->Handle(), m_download_buffer.Handle(),
 		                  static_cast<uint32_t>(batch.copies.size()), batch.copies.data());
+		batch.buffer->MarkGpuAccess(transfer_tick, vk::PipelineStageFlagBits2::eTransfer,
+		                            m_scheduler.GetMasterSemaphore().WaitedTick());
 	}
 
 	std::vector<vk::BufferMemoryBarrier> after_barriers;
@@ -971,6 +1029,11 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 }
 
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	if (accumulate_stream_score) {
@@ -1062,11 +1125,20 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		    }
 	    });
 	auto& command = m_scheduler.Current();
+	if (m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	command.EndRendering();
-	const auto native = command.Handle();
-	auto& before_barriers = m_upload_barriers_scratch;
+	const auto     native       = command.Handle();
+	const uint64_t current_tick = m_scheduler.CurrentTick();
+	const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
+	const bool     bda_active   = m_bda_access_tick > waited_tick;
+	auto&          before_barriers = m_upload_before_barriers_scratch;
+	auto&          after_barriers  = m_upload_after_barriers_scratch;
 	before_barriers.clear();
+	after_barriers.clear();
 	before_barriers.reserve(uploads.size());
+	after_barriers.reserve(uploads.size());
 	{
 		size_t first = 0;
 		for (const auto& upload: uploads) {
@@ -1081,24 +1153,59 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 				continue;
 			}
 			const auto handle = upload.buffer->Handle();
-			bool       merged = false;
-			for (auto& barrier: before_barriers) {
+			vk::PipelineStageFlags2 prior_stages {};
+			if (upload.buffer->gpu_access_tick > waited_tick) {
+				prior_stages |= upload.buffer->gpu_access_stages;
+			}
+			if (bda_active) {
+				prior_stages |= m_bda_access_stages;
+			}
+			if (prior_stages) {
+				bool merged = false;
+				for (auto& barrier: before_barriers) {
+					if (barrier.buffer == handle) {
+						const uint64_t merged_begin = std::min(barrier.offset, min_offset);
+						const uint64_t merged_end   = std::max(barrier.offset + barrier.size, max_end);
+						barrier.offset              = merged_begin;
+						barrier.size                = merged_end - merged_begin;
+						barrier.srcStageMask |= prior_stages;
+						merged = true;
+						break;
+					}
+				}
+				if (!merged) {
+					before_barriers.push_back(vk::BufferMemoryBarrier2 {
+					    .srcStageMask        = prior_stages,
+					    .srcAccessMask       = vk::AccessFlagBits2::eMemoryRead |
+					                           vk::AccessFlagBits2::eMemoryWrite,
+					    .dstStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+					    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+					    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+					    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+					    .buffer              = handle,
+					    .offset              = min_offset,
+					    .size                = max_end - min_offset,
+					});
+				}
+			}
+			bool after_merged = false;
+			for (auto& barrier: after_barriers) {
 				if (barrier.buffer == handle) {
 					const uint64_t merged_begin = std::min(barrier.offset, min_offset);
 					const uint64_t merged_end   = std::max(barrier.offset + barrier.size, max_end);
 					barrier.offset              = merged_begin;
 					barrier.size                = merged_end - merged_begin;
-					merged                      = true;
+					after_merged                = true;
 					break;
 				}
 			}
-			if (!merged) {
-				before_barriers.push_back(vk::BufferMemoryBarrier {
-				    .srcAccessMask       = vk::AccessFlagBits::eMemoryRead |
-				                           vk::AccessFlagBits::eMemoryWrite |
-				                           vk::AccessFlagBits::eTransferRead |
-				                           vk::AccessFlagBits::eTransferWrite,
-				    .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+			if (!after_merged) {
+				after_barriers.push_back(vk::BufferMemoryBarrier2 {
+				    .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+				    .srcAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+				    .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+				    .dstAccessMask       = vk::AccessFlagBits2::eMemoryRead |
+				                           vk::AccessFlagBits2::eMemoryWrite,
 				    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				    .buffer              = handle,
@@ -1109,15 +1216,17 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 	}
 	if (!before_barriers.empty()) {
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-		                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
-		                       static_cast<uint32_t>(before_barriers.size()),
-		                       before_barriers.data(), 0, nullptr);
+		vk::DependencyInfo dep {};
+		dep.bufferMemoryBarrierCount = static_cast<uint32_t>(before_barriers.size());
+		dep.pBufferMemoryBarriers    = before_barriers.data();
+		native.pipelineBarrier2(dep);
 	}
 	size_t first = 0;
 	for (const auto& upload: uploads) {
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
+		upload.buffer->MarkGpuAccess(current_tick, vk::PipelineStageFlagBits2::eTransfer,
+		                             waited_tick);
 		if (m_scheduler.Context().MayOverlapRayTracing(upload.buffer->CpuAddress(),
 		                                               upload.buffer->Size())) {
 			for (const auto& copy: copies.subspan(first, upload.end - first)) {
@@ -1127,22 +1236,18 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 		first = upload.end;
 	}
-	if (!before_barriers.empty()) {
-		for (auto& barrier: before_barriers) {
-			barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-			barrier.dstAccessMask =
-			    vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-		}
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-		                       vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr,
-		                       static_cast<uint32_t>(before_barriers.size()),
-		                       before_barriers.data(), 0, nullptr);
+	if (!after_barriers.empty()) {
+		vk::DependencyInfo dep {};
+		dep.bufferMemoryBarrierCount = static_cast<uint32_t>(after_barriers.size());
+		dep.pBufferMemoryBarriers    = after_barriers.data();
+		native.pipelineBarrier2(dep);
 	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
-                                                       BufferId id) {
+                                                       BufferId id,
+                                                       vk::PipelineStageFlags2 access_stages) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
 	bool known_cpu_clean = false;
@@ -1192,6 +1297,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		m_scheduler.Context().NotifyRayTracingMemoryWrite(vaddr, size);
 	}
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, known_cpu_clean);
+	buffer.MarkGpuAccess(m_scheduler.CurrentTick(), access_stages,
+	                     m_scheduler.GetMasterSemaphore().WaitedTick());
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
@@ -1203,6 +1310,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 			TouchBuffer(buffer);
 			FlushPendingSubpageWrites(vaddr, size);
 			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+			buffer.MarkGpuAccess(m_scheduler.CurrentTick(),
+			                     vk::PipelineStageFlagBits2::eTransfer |
+			                         vk::PipelineStageFlagBits2::eComputeShader,
+			                     m_scheduler.GetMasterSemaphore().WaitedTick());
 			return {&buffer, buffer.Offset(vaddr)};
 		}
 	}
@@ -1241,15 +1352,22 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		return;
 	}
 
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true, {},
+	                                      vk::PipelineStageFlagBits2::eTransfer);
 	dst->Fill(dst_offset, size, value);
 }
 
 void BufferCache::WriteData(uint64_t vaddr, const void* source, uint64_t size) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || source == nullptr);
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true, {},
+	                                      vk::PipelineStageFlagBits2::eTransfer);
 	(void)dst_offset;
 	WriteDataBuffer(*dst, vaddr, source, size);
 }
@@ -1309,15 +1427,22 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	}
 
 	auto& command = m_scheduler.Current();
+	if (m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
-	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
-	                                    : std::pair {&m_gds_buffer, src_vaddr};
-	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
-	                                    : std::pair {&m_gds_buffer, dst_vaddr};
+	auto [src, src_offset] = src_memory
+	                             ? ObtainBuffer(src_vaddr, size, false, true, src_id,
+	                                            vk::PipelineStageFlagBits2::eTransfer)
+	                             : std::pair {&m_gds_buffer, src_vaddr};
+	auto [dst, dst_offset] = dst_memory
+	                             ? ObtainBuffer(dst_vaddr, size, true, true, dst_id,
+	                                            vk::PipelineStageFlagBits2::eTransfer)
+	                             : std::pair {&m_gds_buffer, dst_vaddr};
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
 }
 
@@ -1558,6 +1683,11 @@ void BufferCache::RunGarbageCollector() {
 }
 
 void BufferCache::ProcessFaultBuffer() {
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	m_fault_manager.ProcessFaultBuffer();
 }
 

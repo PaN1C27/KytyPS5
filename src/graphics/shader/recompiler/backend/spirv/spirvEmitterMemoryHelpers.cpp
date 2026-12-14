@@ -588,7 +588,9 @@ void EmitMemoryBindings(EmitterState& state) {
 	                        ? bindings.live_base_buffer_count
 	                        : bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)];
 	state.memory_byte_offsets.resize(count);
+	state.memory_dword_offsets.assign(count, 0u);
 	state.memory_byte_sizes.resize(count);
+	state.memory_dword_sizes.assign(count, 0u);
 	state.memory_strides.assign(count, 0u);
 	state.memory_invalid_formats.assign(count, 0u);
 	std::vector<bool> dynamic_offsets(count);
@@ -610,8 +612,14 @@ void EmitMemoryBindings(EmitterState& state) {
 			if (dynamic_offsets[i + lane]) continue;
 			state.memory_byte_offsets[i + lane] = EmitNative<spv::OpBitFieldUExtract, IR::Type::U32>(
 			    state, word, ConstantU32(state, lane * 8u), ConstantU32(state, 8u));
+			state.memory_dword_offsets[i + lane] =
+			    Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+			           state.memory_byte_offsets[i + lane], ConstantU32(state, 2u));
 			state.memory_byte_sizes[i + lane] =
 			    EmitShaderDataDwordLoad(state, bindings.MemorySizeDword() + i + lane);
+			state.memory_dword_sizes[i + lane] =
+			    Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+			           state.memory_byte_sizes[i + lane], ConstantU32(state, 2u));
 		}
 	}
 	if (bindings.dynamic_buffer_strides) {
@@ -751,13 +759,16 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	} else {
 		EXIT_IF(static_index >= state.memory_byte_offsets.size());
 		access.byte_offset    = state.memory_byte_offsets[static_index];
+		access.dword_offset   = state.memory_dword_offsets[static_index];
 		access.length         = state.memory_byte_sizes[static_index];
 		access.stride         = state.memory_strides[static_index];
 		access.invalid_format = state.memory_invalid_formats[static_index];
 	}
 	// storage_buffers[i] views the binding as 1 << i byte elements.
 	const auto shift = static_cast<uint32_t>(&buffer - state.storage_buffers.data());
-	if (shift != 0u) {
+	if (!non_uniform && shift == 2u) {
+		access.length = state.memory_dword_sizes[static_index];
+	} else if (shift != 0u) {
 		access.length = Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.length,
 		                       ConstantU32(state, shift));
 	}

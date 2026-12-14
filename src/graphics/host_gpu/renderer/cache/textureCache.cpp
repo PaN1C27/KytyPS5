@@ -1190,6 +1190,11 @@ bool TextureCache::CanDownload(const Image& image) const {
 }
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -1966,6 +1971,9 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	if (command.IsInvalid() || !GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid image clear\n");
 	}
+	if (command.GetContext().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		command.GetContext().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	std::scoped_lock lock {m_lock};
 	struct ClearTarget {
 		ImageId               id {};
@@ -2066,6 +2074,9 @@ bool TextureCache::CopyImageFromBuffer(CommandBuffer& command, uint64_t dst_addr
 	    !GuestRange {src_address, size}.Valid()) {
 		EXIT("TextureCache: invalid image copy from buffer\n");
 	}
+	if (command.GetContext().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		command.GetContext().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	if (src_address < dst_address + size && dst_address < src_address + size) {
 		return false;
 	}
@@ -2132,6 +2143,9 @@ bool TextureCache::CopyImageFromBuffer(CommandBuffer& command, uint64_t dst_addr
 
 void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
+	if (command.GetContext().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		command.GetContext().GetRenderExecutor().FlushPendingIndirectDispatches(command);
+	}
 	auto& image = m_slot_images[id];
 	const auto aspects = ImageAspectMask(image.backing.format);
 	EXIT_IF(range.baseMipLevel >= image.info.resources.levels);
@@ -2282,6 +2296,11 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 
 void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
                                  uint64_t destination_size, uint32_t levels) {
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
 	if (UploadBinding(image) == BindingType::DepthTarget) {
 		EXIT_IF(destination_size != image.info.data.size || levels != image.info.resources.levels);
 		DownloadDepth(image, destination, destination_offset);

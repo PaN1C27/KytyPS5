@@ -654,6 +654,9 @@ void RayTracing::Apply(Area& area) {
 }
 
 vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
+	if (m_scheduler.Active() && m_context.GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_context.GetRenderExecutor().FlushPendingIndirectDispatches(m_scheduler.Current());
+	}
 	Collect();
 	DrainMemoryWrites();
 	if (const auto top_it = m_tlases.find(tlas);

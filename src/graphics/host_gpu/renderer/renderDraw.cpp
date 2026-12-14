@@ -584,6 +584,7 @@ enum class CbColorMode : uint8_t {
 };
 
 bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
+	FlushPendingIndirectDispatches(buffer);
 	const auto& ctx  = buffer.GetRegisters();
 	const auto  mode = ctx.GetColorControl().mode;
 	if (mode == static_cast<uint8_t>(CbColorMode::EliminateFastClear)) {
@@ -726,7 +727,8 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
-		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
+		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(
+		    range.base_address, size, false, false, {}, vk::PipelineStageFlagBits2::eVertexInput);
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -917,8 +919,9 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
 	} else {
-		auto [buffer_ptr, offset] =
-		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+		auto [buffer_ptr, offset] = buffer.GetContext().GetBufferCache().ObtainBuffer(
+		    source.address, source.size, false, false, {},
+		    vk::PipelineStageFlagBits2::eVertexInput);
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 	}
@@ -1006,6 +1009,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	if (!buffer.GetRegisters().GetRenderControl().copy_depth_to_color) {
 		return false;
 	}
+	FlushPendingIndirectDispatches(buffer);
 	auto& ucfg = buffer.GetUserConfig();
 	const auto& hw = buffer.GetRegisters();
 	auto&       depth = m_targets.depth;
@@ -1154,16 +1158,22 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 		index_binding = PrepareIndexBuffer(buffer, index_source);
 	} else if (draw.indexed) {
-		const auto [indices, offset] =
-		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
+		const auto [indices, offset] = m_context.GetBufferCache().ObtainBuffer(
+		    index_begin, index_end - index_begin, false, false, {},
+		    vk::PipelineStageFlagBits2::eMeshShaderEXT);
 		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
 	}
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	uint32_t                     max_draw_count = emit.indirect.count;
 	if (emit.indirect.address != 0) {
-		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address,
-		                                                      indirect_args_size, false);
+		const auto indirect_stages =
+		    mesh_task ? (vk::PipelineStageFlagBits2::eDrawIndirect |
+		                 vk::PipelineStageFlagBits2::eTaskShaderEXT |
+		                 vk::PipelineStageFlagBits2::eMeshShaderEXT)
+		              : vk::PipelineStageFlagBits2::eDrawIndirect;
+		args_buffer = m_context.GetBufferCache().ObtainBuffer(
+		    emit.indirect.address, indirect_args_size, false, false, {}, indirect_stages);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 		const uint64_t avail_bytes =
 		    std::min(indirect_args_size, args_buffer.first->Size() - args_buffer.second);
@@ -1173,8 +1183,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		max_draw_count = static_cast<uint32_t>(std::min<uint64_t>(
 		    emit.indirect.count, (avail_bytes - indirect_min_size) / emit.indirect.stride + 1u));
 		if (emit.indirect.count_address != 0) {
-			count_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.count_address,
-			                                                       sizeof(uint32_t), false);
+			count_buffer = m_context.GetBufferCache().ObtainBuffer(
+			    emit.indirect.count_address, sizeof(uint32_t), false, false, {}, indirect_stages);
 			EXIT_IF((count_buffer.second & 3u) != 0);
 		}
 	}
@@ -1210,6 +1220,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
+	FlushPendingIndirectDispatches(buffer);
 	auto vk_buffer = buffer.Handle();
 	FlushPendingCompute(vk_buffer, false);
 	if (!mesh_active) {
@@ -1387,6 +1398,7 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const GraphicContext&        
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+	FlushPendingIndirectDispatches(buffer);
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations(false);
@@ -1479,6 +1491,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+	FlushPendingIndirectDispatches(buffer);
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations(false);
@@ -1560,6 +1573,7 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	if (hw.GetColorControl().mode != 3) {
 		return false;
 	}
+	FlushPendingIndirectDispatches(buffer);
 
 	const auto& src_rt = hw.GetRenderTarget(0);
 	const auto& dst_rt = hw.GetRenderTarget(1);

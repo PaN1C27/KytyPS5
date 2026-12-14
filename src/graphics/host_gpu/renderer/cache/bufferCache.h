@@ -60,12 +60,17 @@ public:
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
+	[[nodiscard]] bool     IsPageCached(uint64_t vaddr) const noexcept {
+		const auto* id = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		return id != nullptr && *id && !m_slot_buffers[*id].is_deleted;
+	}
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
-	                                                        bool     is_written,
-	                                                        bool     is_texel_buffer = false,
-	                                                        BufferId id              = {});
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(
+	    uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer = false,
+	    BufferId id = {},
+	    vk::PipelineStageFlags2 access_stages = vk::PipelineStageFlagBits2::eAllCommands);
+	void MarkBdaAccess(vk::PipelineStageFlags2 stages) noexcept;
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -247,7 +252,10 @@ private:
 	uint8_t                                           m_checked_color_metadata_mask = 0;
 	std::vector<vk::BufferCopy>                       m_upload_copies_scratch;
 	std::vector<BufferUpload>                         m_uploads_scratch;
-	std::vector<vk::BufferMemoryBarrier>              m_upload_barriers_scratch;
+	std::vector<vk::BufferMemoryBarrier2>             m_upload_before_barriers_scratch;
+	std::vector<vk::BufferMemoryBarrier2>             m_upload_after_barriers_scratch;
+	uint64_t                                          m_bda_access_tick = 0;
+	vk::PipelineStageFlags2                           m_bda_access_stages {};
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
