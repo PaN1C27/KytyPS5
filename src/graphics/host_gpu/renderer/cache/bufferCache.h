@@ -254,6 +254,8 @@ private:
 	std::vector<BufferUpload>                         m_uploads_scratch;
 	std::vector<vk::BufferMemoryBarrier2>             m_upload_before_barriers_scratch;
 	std::vector<vk::BufferMemoryBarrier2>             m_upload_after_barriers_scratch;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_bda_sync_ranges_scratch;
+	std::vector<Buffer*>                              m_bda_sync_buffers_scratch;
 	uint64_t                                          m_bda_access_tick = 0;
 	vk::PipelineStageFlags2                           m_bda_access_stages {};
 	MemoryTracker                                     m_memory_tracker;

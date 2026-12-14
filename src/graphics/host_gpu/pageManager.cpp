@@ -244,6 +244,68 @@ struct PageManager::Impl {
 		release_pending();
 	}
 
+	void UpdateGpuWriteWatchers(Region& region, uint64_t base_addr, const RegionBits& cpu_cleared,
+	                            const RegionBits& gpu_added) {
+		const auto cpu_first = cpu_cleared.FirstRange().first;
+		const auto cpu_last  = cpu_cleared.LastRange().second;
+		const auto gpu_first = gpu_added.FirstRange().first;
+		const auto gpu_last  = gpu_added.LastRange().second;
+		const auto first     = std::min(cpu_first, gpu_first);
+		const auto last      = std::max(cpu_last, gpu_last);
+		if (first >= last) {
+			return;
+		}
+
+		SpinGuard lock(region.lock);
+		auto      perms                 = region.pages[first].Perms();
+		uint64_t  range_begin           = 0;
+		uint64_t  range_bytes           = 0;
+		uint64_t  potential_range_bytes = 0;
+
+		const auto release_pending = [&] {
+			if (range_bytes != 0) {
+				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				range_bytes           = 0;
+				potential_range_bytes = 0;
+			}
+		};
+
+		for (size_t page_index = first; page_index < last; page_index++) {
+			auto&      page      = region.pages[page_index];
+			const auto address   = base_addr + page_index * PAGE_SIZE;
+			const bool clear_cpu = cpu_cleared.Get(page_index);
+			const bool add_gpu   = gpu_added.Get(page_index);
+
+			const auto old_perms  = page.Perms();
+			const auto new_write  = clear_cpu ? page.AddDelta<1, false>(address) : page.write_watchers;
+			const auto new_access = add_gpu ? page.AddDelta<1, true>(address) : page.access_watchers;
+			const auto new_perms  = page.Perms();
+
+			if (new_perms != perms) [[unlikely]] {
+				release_pending();
+				perms = new_perms;
+			} else if (range_bytes != 0) {
+				potential_range_bytes += PAGE_SIZE;
+			}
+
+			if (!clear_cpu && !add_gpu) {
+				continue;
+			}
+
+			const bool watcher_edge =
+			    (clear_cpu && new_write == 1) || (add_gpu && new_access == 1);
+			if (watcher_edge && old_perms != new_perms) {
+				if (range_bytes == 0) {
+					range_begin           = page_index;
+					potential_range_bytes = PAGE_SIZE;
+				}
+				range_bytes = potential_range_bytes;
+			}
+		}
+
+		release_pending();
+	}
+
 	template <bool track, bool is_read>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 		ValidateRange(vaddr, size);
@@ -307,5 +369,11 @@ template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, Reg
 template void PageManager::UpdatePageWatchersForRegion<true, false>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&);
+
+void PageManager::UpdateGpuWriteWatchersForRegion(uint64_t base_addr, const RegionBits& cpu_cleared,
+                                                  const RegionBits& gpu_added) {
+	auto* region = m_impl->GetOrCreateRegion(base_addr);
+	m_impl->UpdateGpuWriteWatchers(*region, base_addr, cpu_cleared, gpu_added);
+}
 
 } // namespace Libs::Graphics

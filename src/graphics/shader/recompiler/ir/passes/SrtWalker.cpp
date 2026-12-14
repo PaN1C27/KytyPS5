@@ -239,9 +239,33 @@ thread_local const ResourcePlan*         t_running_plan              = nullptr;
 thread_local bool*                       t_deferred_control_read     = nullptr;
 thread_local uint64_t                    t_srt_gpu_dirty_reads       = 0;
 thread_local std::array<SrtCleanBackingSet, SrtCleanBackingSets> t_srt_clean_backing_cache {};
-thread_local uint64_t                    t_srt_clean_backing_epoch   = 0;
-thread_local bool                        t_srt_clean_backing_enabled = false;
+thread_local std::array<uint64_t, SrtCleanBackingSets / 64u>     t_srt_clean_nonempty_bits {};
+thread_local uint32_t                                            t_srt_clean_populated_sets  = 0;
+constexpr uint32_t                                               SrtCleanBloomBlockShift     = 21u;
+thread_local uint64_t                                            t_srt_clean_min_addr        = UINT64_MAX;
+thread_local uint64_t                                            t_srt_clean_max_end         = 0;
+thread_local uint64_t                                            t_srt_clean_block_bloom     = 0;
+thread_local uint64_t                                            t_srt_clean_backing_epoch   = 0;
+thread_local bool                                                t_srt_clean_backing_enabled = false;
 alignas(64) const std::array<SrtCleanBackingSet, SrtCleanBackingSets> kEmptyCleanBackingCache {};
+
+void ResetSrtCleanBackingCache() noexcept {
+	if (t_srt_clean_populated_sets != 0u) {
+		for (uint32_t word = 0u; word < t_srt_clean_nonempty_bits.size(); ++word) {
+			uint64_t bits = t_srt_clean_nonempty_bits[word];
+			while (bits != 0u) {
+				const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bits));
+				bits &= bits - 1u;
+				t_srt_clean_backing_cache[(word << 6u) | bit] = {};
+			}
+			t_srt_clean_nonempty_bits[word] = 0u;
+		}
+		t_srt_clean_populated_sets = 0u;
+		t_srt_clean_min_addr       = UINT64_MAX;
+		t_srt_clean_max_end        = 0u;
+		t_srt_clean_block_bloom    = 0u;
+	}
+}
 
 bool MaskImplies(Value mask, Value target) {
 	target = target.Resolve();
@@ -2528,6 +2552,29 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			c.L(next);
 		}
 		c.mov(c.byte[At(m_control_phase)], 0);
+		if (m_states_end > m_states) {
+			// Any node left in state 4 (Deferred during m_control_phase == 1) must be reset to 0
+			// before non-control-phase SRT reads, descriptors, and outputs run; otherwise EmitNode
+			// returns immediately and leaves WalkedDescriptor known == 0. Keep m_any_deferred set
+			// so desc_phi sources still downgrade definite -> speculative below.
+			Xbyak::Label no_deferred_reset, reset_deferred_loop, reset_deferred_next;
+			c.cmp(c.byte[At(m_any_deferred)], 0);
+			c.je(no_deferred_reset, Near);
+			c.mov(c.byte[At(m_cond_deferred)], 0);
+			c.lea(c.rcx, c.ptr[At(m_states)]);
+			c.mov(c.r9d, m_states_end - m_states);
+			c.L(reset_deferred_loop);
+			c.cmp(c.byte[c.rcx], 4);
+			c.jne(reset_deferred_next, Near);
+			c.mov(c.byte[c.rcx], 0);
+			c.L(reset_deferred_next);
+			c.inc(c.rcx);
+			c.dec(c.r9d);
+			c.jnz(reset_deferred_loop, Near);
+			c.L(no_deferred_reset);
+		} else {
+			c.mov(c.byte[At(m_cond_deferred)], 0);
+		}
 	}
 	if (resources) {
 		const auto flat = [&](uint32_t slot) {
@@ -2592,6 +2639,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			auto&      skip  = exits.emplace_back();
 			const auto known = c.dword[At(source * DescriptorStride + 8u * sizeof(uint32_t))];
 			c.mov(known, 0);
+			c.mov(c.byte[At(m_cond_deferred)], 0);
 			Gate(gates[source], skip);
 			for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
 				Fetch(descriptors[source][word], skip);
@@ -2657,7 +2705,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	const bool                 prev_clean_enabled = t_srt_clean_backing_enabled;
 	if (runtime.clean_backing_epoch != 0u) {
 		if (t_srt_clean_backing_epoch != runtime.clean_backing_epoch) {
-			t_srt_clean_backing_cache.fill({});
+			ResetSrtCleanBackingCache();
 			t_srt_clean_backing_epoch = runtime.clean_backing_epoch;
 		}
 		clean_cache                 = t_srt_clean_backing_cache.data();
@@ -2778,21 +2826,36 @@ void MarkSrtWalkerGpuDirtyRead() { ++t_srt_gpu_dirty_reads; }
 uint64_t SrtWalkerGpuDirtyReadCount() { return t_srt_gpu_dirty_reads; }
 
 void InvalidateSrtCleanBackingAll() noexcept {
-	t_srt_clean_backing_cache.fill({});
+	ResetSrtCleanBackingCache();
 }
 
 void InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept {
-	if (size == 0u) {
+	if (size == 0u || t_srt_clean_populated_sets == 0u) {
 		return;
 	}
 	if (UINT64_MAX - vaddr < size) {
-		t_srt_clean_backing_cache.fill({});
+		ResetSrtCleanBackingCache();
 		return;
 	}
-	const uint64_t end        = vaddr + size;
+	const uint64_t end = vaddr + size;
+	if (end <= t_srt_clean_min_addr || vaddr >= t_srt_clean_max_end) {
+		return;
+	}
+	const uint64_t first_block = vaddr >> SrtCleanBloomBlockShift;
+	const uint64_t last_block  = (end - 1u) >> SrtCleanBloomBlockShift;
+	if (last_block - first_block < 64u) {
+		uint64_t range_mask = 0u;
+		for (uint64_t b = first_block; b <= last_block; ++b) {
+			range_mask |= uint64_t {1} << (b & 63u);
+		}
+		if ((t_srt_clean_block_bloom & range_mask) == 0u) {
+			return;
+		}
+	}
 	const uint64_t first_page = vaddr >> SrtCleanBackingShift;
 	const uint64_t last_page  = (end - 1u) >> SrtCleanBackingShift;
-	const auto     clear_if_overlapping = [&](SrtCleanBackingSet& set) noexcept {
+	const auto     clear_set_if_overlapping = [&](uint32_t idx) noexcept {
+		auto& set = t_srt_clean_backing_cache[idx];
 		for (auto& slot: set.ways) {
 			if (slot.clean_len == 0u) {
 				continue;
@@ -2802,15 +2865,36 @@ void InvalidateSrtCleanBackingRange(uint64_t vaddr, uint64_t size) noexcept {
 				slot.clean_len = 0u;
 			}
 		}
+		if (set.ways[0].clean_len == 0u && set.ways[1].clean_len == 0u) {
+			const uint64_t mask = uint64_t {1} << (idx & 63u);
+			if ((t_srt_clean_nonempty_bits[idx >> 6u] & mask) != 0u) {
+				t_srt_clean_nonempty_bits[idx >> 6u] &= ~mask;
+				if (--t_srt_clean_populated_sets == 0u) {
+					t_srt_clean_min_addr    = UINT64_MAX;
+					t_srt_clean_max_end     = 0u;
+					t_srt_clean_block_bloom = 0u;
+				}
+			}
+		}
 	};
-	if (last_page - first_page + 1u >= SrtCleanBackingSets) {
-		for (auto& set: t_srt_clean_backing_cache) {
-			clear_if_overlapping(set);
+	const uint64_t page_span = last_page - first_page + 1u;
+	if (page_span >= SrtCleanBackingSets ||
+	    page_span >= uint64_t {t_srt_clean_populated_sets} * 2u) {
+		for (uint32_t word = 0u; word < t_srt_clean_nonempty_bits.size(); ++word) {
+			uint64_t bits = t_srt_clean_nonempty_bits[word];
+			while (bits != 0u) {
+				const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bits));
+				bits &= bits - 1u;
+				clear_set_if_overlapping((word << 6u) | bit);
+			}
 		}
 		return;
 	}
 	for (uint64_t page = first_page; page <= last_page; ++page) {
-		clear_if_overlapping(t_srt_clean_backing_cache[SrtCleanBackingSetIndex(page)]);
+		const uint32_t idx = SrtCleanBackingSetIndex(page);
+		if ((t_srt_clean_nonempty_bits[idx >> 6u] & (uint64_t {1} << (idx & 63u))) != 0u) {
+			clear_set_if_overlapping(idx);
+		}
 	}
 }
 
@@ -2834,7 +2918,9 @@ void PopulateSetWindow(uint64_t clean_lo, uint64_t clean_hi, uint64_t backing_lo
 		if (sub_hi - sub_lo < 4u) {
 			continue;
 		}
-		auto& set = t_srt_clean_backing_cache[SrtCleanBackingSetIndex(page)];
+		const uint32_t idx       = SrtCleanBackingSetIndex(page);
+		auto&          set       = t_srt_clean_backing_cache[idx];
+		const bool     was_empty = set.ways[0].clean_len == 0u && set.ways[1].clean_len == 0u;
 		const auto overlaps = [&](const SrtCleanBackingSlot& slot) noexcept {
 			if (slot.clean_len == 0u) {
 				return false;
@@ -2856,6 +2942,13 @@ void PopulateSetWindow(uint64_t clean_lo, uint64_t clean_hi, uint64_t backing_lo
 		slot.backing_delta = (backing_lo + (sub_lo - clean_lo)) - sub_lo;
 		// Record the other way as next victim (2-way pseudo-LRU).
 		set.ways[0].reserved = way ^ 1u;
+		if (was_empty) {
+			t_srt_clean_nonempty_bits[idx >> 6u] |= uint64_t {1} << (idx & 63u);
+			++t_srt_clean_populated_sets;
+		}
+		t_srt_clean_min_addr = std::min(t_srt_clean_min_addr, sub_lo);
+		t_srt_clean_max_end  = std::max(t_srt_clean_max_end, sub_hi);
+		t_srt_clean_block_bloom |= uint64_t {1} << ((sub_lo >> SrtCleanBloomBlockShift) & 63u);
 	}
 }
 
@@ -2875,7 +2968,7 @@ bool TryReadSrtCleanBacking(uint64_t epoch, uint64_t vaddr,
 		return false;
 	}
 	if (t_srt_clean_backing_epoch != epoch) {
-		t_srt_clean_backing_cache.fill({});
+		ResetSrtCleanBackingCache();
 		t_srt_clean_backing_epoch = epoch;
 		return false;
 	}
@@ -2903,7 +2996,7 @@ void PopulateSrtCleanBackingSlotForEpoch(uint64_t epoch, uint64_t clean_lo, uint
 		return;
 	}
 	if (t_srt_clean_backing_epoch != epoch) {
-		t_srt_clean_backing_cache.fill({});
+		ResetSrtCleanBackingCache();
 		t_srt_clean_backing_epoch = epoch;
 	}
 	PopulateSetWindow(clean_lo, clean_hi, backing_lo);

@@ -1076,16 +1076,23 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	auto&    copies     = m_upload_copies_scratch;
 	uint64_t total_size = 0;
 	copies.clear();
-	m_memory_tracker.ForEachUploadRange(
-	    vaddr, size, is_written,
-	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-		    total_size += bytes;
-	    },
-	    [&]() noexcept {
-		    const BufferUpload upload {&buffer, copies.size()};
-		    UploadCopies({&upload, 1}, copies, total_size);
-	    });
+	const auto on_range = [&](uint64_t address, uint64_t bytes) noexcept {
+		copies.emplace_back(total_size, buffer.Offset(address), bytes);
+		total_size += bytes;
+	};
+	if (is_written) {
+		m_memory_tracker.ForEachGpuWriteUploadRange(
+		    vaddr, size, on_range, [&]() noexcept {
+			    const BufferUpload upload {&buffer, copies.size()};
+			    UploadCopies({&upload, 1}, copies, total_size, true);
+		    });
+	} else {
+		m_memory_tracker.ForEachUploadRange(
+		    vaddr, size, false, on_range, [&]() noexcept {
+			    const BufferUpload upload {&buffer, copies.size()};
+			    UploadCopies({&upload, 1}, copies, total_size, false);
+		    });
+	}
 	if (is_written && total_size != 0) {
 		TouchHotReadbackRange(vaddr, size);
 	}
@@ -1721,8 +1728,21 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	copies.clear();
 	uploads.clear();
 	if (!queued.Empty()) {
+		auto& sync_ranges  = m_bda_sync_ranges_scratch;
+		auto& sync_buffers = m_bda_sync_buffers_scratch;
+		sync_ranges.clear();
+		sync_buffers.clear();
 		queued.ForEach([&](uint64_t begin, uint64_t end) {
 			mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+				if (const auto* owner = m_page_table.Find(start >> PageTable::kPageBits);
+				    owner != nullptr && *owner) {
+					auto& buffer = m_slot_buffers[*owner];
+					if (buffer.IsInBounds(start, finish - start)) {
+						sync_ranges.emplace_back(start, finish - start);
+						sync_buffers.push_back(&buffer);
+						return;
+					}
+				}
 				auto it = m_buffers.upper_bound(start);
 				if (it != m_buffers.begin()) {
 					--it;
@@ -1732,26 +1752,29 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 					const auto first  = std::max(buffer.CpuAddress(), start);
 					const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
 					if (first < last) {
-						// Reads follow every range's protection; a write in between re-queues its page.
-						m_memory_tracker.ForEachUploadRange(
-						    first, last - first, false,
-						    [&](uint64_t address, uint64_t bytes) noexcept {
-							    if (!pending.Empty() && pending.Intersects(address, bytes)) {
-								    ForgetColorMetadataChecks(address, bytes);
-								    pending.Subtract(address, bytes);
-							    }
-							    if (uploads.empty() || uploads.back().buffer != &buffer) {
-								    uploads.push_back({&buffer, 0});
-							    }
-							    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-							    uploads.back().end = copies.size();
-							    total_size += bytes;
-						    },
-						    []() noexcept {});
+						sync_ranges.emplace_back(first, last - first);
+						sync_buffers.push_back(&buffer);
 					}
 				}
 			});
 		});
+		if (!sync_ranges.empty()) {
+			// Reads follow every range's protection; a write in between re-queues its page.
+			m_memory_tracker.ForEachCpuUploadSlices(
+			    sync_ranges, [&](size_t slice_index, uint64_t address, uint64_t bytes) noexcept {
+				    auto* buffer = sync_buffers[slice_index];
+				    if (!pending.Empty() && pending.Intersects(address, bytes)) {
+					    ForgetColorMetadataChecks(address, bytes);
+					    pending.Subtract(address, bytes);
+				    }
+				    if (uploads.empty() || uploads.back().buffer != buffer) {
+					    uploads.push_back({buffer, 0});
+				    }
+				    copies.emplace_back(total_size, buffer->Offset(address), bytes);
+				    uploads.back().end = copies.size();
+				    total_size += bytes;
+			    });
+		}
 	}
 	if (!pending.Empty()) {
 		pending.ForEach([&](uint64_t start, uint64_t finish) {

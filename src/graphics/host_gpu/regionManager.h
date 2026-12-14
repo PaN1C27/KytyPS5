@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <utility>
 
 #if defined(_MSC_VER)
@@ -135,6 +136,85 @@ public:
 		}
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		}
+	}
+
+	template <typename Func>
+	void PrepareGpuWriteRange(uint64_t offset, uint64_t size, Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
+		RegionBits cpu_mask(m_cpu_dirty, start, end);
+		RegionBits gpu_added(~m_gpu_dirty, start, end);
+		const bool has_cpu = !cpu_mask.None();
+		const bool has_gpu = !gpu_added.None();
+		if (has_cpu) {
+			m_cpu_dirty.UnsetRange(start, end);
+		}
+		if (has_gpu) {
+			m_gpu_dirty.SetRange(start, end);
+		}
+		if (has_cpu && has_gpu) {
+			m_page_manager.UpdateGpuWriteWatchersForRegion(m_cpu_addr, cpu_mask, gpu_added);
+		} else if (has_cpu) {
+			UpdateProtection<true, false>(cpu_mask);
+		} else if (has_gpu) {
+			UpdateProtection<true, true>(gpu_added);
+		}
+		if (has_cpu) {
+			for (const auto [first, last]: cpu_mask) {
+				func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+			}
+		}
+	}
+
+	struct CpuUploadSlice {
+		uint64_t offset = 0;
+		uint64_t bytes  = 0;
+		size_t   tag    = 0;
+	};
+
+	template <typename EmitRange>
+	void ForEachCpuModifiedRanges(std::span<const CpuUploadSlice> slices, EmitRange&& emit_range) {
+		bool any_dirty = false;
+		for (const auto& slice: slices) {
+			const auto [start, end] = GetPageRange(slice.offset, slice.bytes);
+			if (m_cpu_dirty.Any(start, end)) {
+				any_dirty = true;
+				break;
+			}
+		}
+		if (!any_dirty) {
+			return;
+		}
+		RegionBits combined;
+		{
+			std::scoped_lock guard(lock);
+			for (const auto& slice: slices) {
+				const auto [start, end] = GetPageRange(slice.offset, slice.bytes);
+				if (!m_cpu_dirty.Any(start, end)) {
+					continue;
+				}
+				RegionBits slice_mask(m_cpu_dirty, start, end);
+				m_cpu_dirty.UnsetRange(start, end);
+				for (const auto [first, last]: slice_mask) {
+					combined.SetRange(first, last);
+				}
+			}
+			if (combined.None()) {
+				return;
+			}
+			UpdateProtection<true, false>(combined);
+		}
+		for (const auto& slice: slices) {
+			const auto [start, end] = GetPageRange(slice.offset, slice.bytes);
+			if (!combined.Any(start, end)) {
+				continue;
+			}
+			RegionBits slice_dirty(combined, start, end);
+			combined.UnsetRange(start, end);
+			for (const auto [first, last]: slice_dirty) {
+				emit_range(slice.tag, m_cpu_addr + first * TRACKER_PAGE_SIZE,
+				           (last - first) * TRACKER_PAGE_SIZE);
+			}
 		}
 	}
 

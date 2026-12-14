@@ -22,6 +22,8 @@ public:
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
+	void UpdateGpuWriteWatchersForRegion(uint64_t base_addr, const RegionBits& cpu_cleared,
+	                                     const RegionBits& gpu_added);
 
 private:
 	struct Impl;

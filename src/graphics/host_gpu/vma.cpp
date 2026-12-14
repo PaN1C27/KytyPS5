@@ -62,6 +62,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
+	TrimImagePool(0);
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -321,18 +322,92 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
+void GraphicContext::TrimImagePool(uint64_t target_bytes) {
+	if (allocator == nullptr) {
+		return;
+	}
+	std::vector<PooledImage> to_destroy;
+	{
+		std::lock_guard lock(m_image_pool_mutex);
+		if (target_bytes == 0) {
+			to_destroy.swap(m_image_pool);
+			m_image_pool_bytes = 0;
+		} else if (m_image_pool_bytes > target_bytes) {
+			size_t erase_count = 0;
+			while (erase_count < m_image_pool.size() && m_image_pool_bytes > target_bytes) {
+				m_image_pool_bytes -= m_image_pool[erase_count].bytes;
+				to_destroy.push_back(m_image_pool[erase_count]);
+				++erase_count;
+			}
+			m_image_pool.erase(m_image_pool.begin(),
+			                   m_image_pool.begin() + static_cast<ptrdiff_t>(erase_count));
+		}
+	}
+	for (const auto& entry: to_destroy) {
+		vmaDestroyImage(allocator, entry.image, entry.allocation);
+	}
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+
+	const bool eligible = image_info.pNext == nullptr &&
+	                      image_info.sharingMode == vk::SharingMode::eExclusive &&
+	                      image_info.initialLayout == vk::ImageLayout::eUndefined &&
+	                      image_info.tiling == vk::ImageTiling::eOptimal;
+	if (eligible) {
+		const ImagePoolKey key {
+		    .format     = image_info.format,
+		    .image_type = image_info.imageType,
+		    .extent     = image_info.extent,
+		    .mip_levels = image_info.mipLevels,
+		    .layers     = image_info.arrayLayers,
+		    .samples    = static_cast<uint32_t>(image_info.samples),
+		    .usage      = image_info.usage,
+		    .flags      = image_info.flags,
+		    .tiling     = image_info.tiling,
+		};
+		std::lock_guard lock(m_image_pool_mutex);
+		for (size_t i = m_image_pool.size(); i-- > 0;) {
+			if (m_image_pool[i].key == key) {
+				const auto entry = m_image_pool[i];
+				m_image_pool_bytes -= entry.bytes;
+				m_image_pool.erase(m_image_pool.begin() + static_cast<ptrdiff_t>(i));
+				image.image      = entry.image;
+				image.allocation = entry.allocation;
+				image.format     = image_info.format;
+				image.image_type = image_info.imageType;
+				image.extent     = image_info.extent;
+				image.layers     = image_info.arrayLayers;
+				image.mip_levels = image_info.mipLevels;
+				image.samples    = static_cast<uint32_t>(image_info.samples);
+				image.usage      = image_info.usage;
+				image.flags      = image_info.flags;
+				image.state      = {.layout = image_info.initialLayout};
+				image.subresource_states.clear();
+				image.poolable   = true;
+				return true;
+			}
+		}
+	}
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
+	auto             result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (result != vk::Result::eSuccess) {
+		TrimImagePool(0);
+		image.allocation = nullptr;
+		native_image     = VK_NULL_HANDLE;
+		result           = static_cast<vk::Result>(vmaCreateImage(
+		    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
+		    &native_image, &image.allocation, nullptr));
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
@@ -349,6 +424,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.flags      = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
+	image.poolable   = eligible;
 
 	return true;
 }
@@ -357,9 +433,54 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	if (image.poolable) {
+		VmaAllocationInfo alloc_info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &alloc_info);
+		const uint64_t bytes = alloc_info.size;
+		if (bytes > 0 && bytes <= kMaxPooledImageBytes / 2) {
+			const ImagePoolKey key {
+			    .format     = image.format,
+			    .image_type = image.image_type,
+			    .extent     = image.extent,
+			    .mip_levels = image.mip_levels,
+			    .layers     = image.layers,
+			    .samples    = image.samples,
+			    .usage      = image.usage,
+			    .flags      = image.flags,
+			    .tiling     = vk::ImageTiling::eOptimal,
+			};
+			std::vector<PooledImage> evicted;
+			{
+				std::lock_guard lock(m_image_pool_mutex);
+				size_t          erase_count = 0;
+				while (erase_count < m_image_pool.size() &&
+				       (m_image_pool.size() - erase_count >= kMaxPooledImages ||
+				        m_image_pool_bytes + bytes > kMaxPooledImageBytes)) {
+					m_image_pool_bytes -= m_image_pool[erase_count].bytes;
+					evicted.push_back(m_image_pool[erase_count]);
+					++erase_count;
+				}
+				if (erase_count != 0) {
+					m_image_pool.erase(m_image_pool.begin(),
+					                   m_image_pool.begin() + static_cast<ptrdiff_t>(erase_count));
+				}
+				m_image_pool.push_back({key, image.image, image.allocation, bytes});
+				m_image_pool_bytes += bytes;
+			}
+			image.image      = nullptr;
+			image.allocation = nullptr;
+			image.poolable   = false;
+			for (const auto& entry: evicted) {
+				vmaDestroyImage(allocator, entry.image, entry.allocation);
+			}
+			return;
+		}
+	}
+
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;
+	image.poolable   = false;
 }
 
 } // namespace Libs::Graphics
