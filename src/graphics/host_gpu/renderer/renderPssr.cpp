@@ -41,6 +41,7 @@ void MemoryBarrier(vk::CommandBuffer command) {
 } // namespace
 
 RenderExecutor::~RenderExecutor() {
+	m_indirect_entries_buffer.reset();
 	m_indirect_dispatch_buffer.reset();
 	const auto device = m_context.GetGraphics().device;
 	device.destroyPipeline(m_dispatch_threads_pipeline, nullptr);
@@ -215,6 +216,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	         source_view.base_layer == destination_view.base_layer));
 
 	buffer.EndRendering();
+	FlushPendingIndirectDispatches(buffer);
 	const auto command = buffer.Handle();
 	FlushPendingCompute(command, true);
 	const auto range   = [](const ImageViewInfo& view) {

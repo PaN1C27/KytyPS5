@@ -2441,9 +2441,11 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	const auto access    = PrepareMemoryResourceAccess(state, mem);
 	// Scalar buffer addressing aligns the base and each offset independently.
-	auto element = Binary(
-	    state, spv::OpIAdd, TypeU32(state), index,
-	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset, ConstantU32(state, 2)));
+	const auto base_dword = access.dword_offset != 0u
+	                            ? access.dword_offset
+	                            : Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+	                                     access.byte_offset, ConstantU32(state, 2));
+	auto       element    = Binary(state, spv::OpIAdd, TypeU32(state), index, base_dword);
 	// The device computes byte offsets in 32 bits, so elements from 2^30 on would wrap back into
 	// the range; the host prefix adds at most 63.
 	constexpr uint32_t last_element = UINT32_MAX >> 2u;

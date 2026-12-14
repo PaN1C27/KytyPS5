@@ -36,6 +36,7 @@ void CommandBuffer::Begin() {
 
 void CommandBuffer::End() const {
 	EndRendering();
+	m_context.GetRenderExecutor().FlushPendingIndirectDispatches(*this);
 	m_context.GetRenderExecutor().FlushPendingCompute(Handle(), true);
 	m_context.GetRenderExecutor().ResetComputeSyncState();
 	auto buffer = Handle();

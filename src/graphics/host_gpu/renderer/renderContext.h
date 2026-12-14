@@ -121,7 +121,8 @@ public:
 	    bool                                                deferred_control = true);
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
-	void               PrepareBda();
+	void               PrepareBda(
+	    vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eAllCommands);
 	void               RunGarbageCollector();
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);

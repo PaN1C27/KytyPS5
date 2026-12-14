@@ -151,8 +151,12 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 }
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
-	if (state.profile.relaxed_float) {
+	if (state.profile.relaxed_float || state.known_non_denorm_f32.contains(value)) {
 		return value;
+	}
+	if (const auto found = state.current_block_flushed_f32.find(value);
+	    found != state.current_block_flushed_f32.end()) {
+		return found->second;
 	}
 	// x * 0 keeps the sign of a denormal; NaN and infinity fail the ordered compare.
 	const auto magnitude = state.builder.AllocateId();
@@ -160,8 +164,12 @@ uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
 	                          GLSLstd450FAbs, value);
 	const auto denormal = Binary(state, spv::OpFOrdLessThan, TypeBool(state), magnitude,
 	                             ConstantF32(state, 0x00800000u));
-	return Select(state, TypeF32(state), denormal,
-	              Binary(state, spv::OpFMul, TypeF32(state), value, ConstantF32(state, 0)), value);
+	const auto flushed =
+	    Select(state, TypeF32(state), denormal,
+	           Binary(state, spv::OpFMul, TypeF32(state), value, ConstantF32(state, 0)), value);
+	state.known_non_denorm_f32.insert(flushed);
+	state.current_block_flushed_f32.emplace(value, flushed);
+	return flushed;
 }
 
 uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signed_zero) {

@@ -873,11 +873,12 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    predicate);
 			return result;
 		}
+		const auto bank   = EmitAcquireWave64Bank(ctx.state);
 		const auto result = ctx.state.builder.AllocateId();
 		ctx.state.builder.AddFunction(
 		    spv::OpFunctionCall, TypeBool(ctx.state), result,
 		    zero ? ctx.state.wave64_cond_all_function : ctx.state.wave64_cond_any_function,
-		    predicate);
+		    predicate, bank);
 		return result;
 	}
 	if (ctx.other_half != nullptr) {
@@ -903,22 +904,30 @@ uint32_t EmitLiveMask(EmitterState& state) {
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto  arg = inst.Arg(0).Resolve();
+	const auto* def = arg.TryInstruction();
+	if (def == nullptr ||
+	    (ctx.wave_uniform_insts != nullptr && ctx.wave_uniform_insts->contains(def))) {
+		return ctx.Arg(inst, 0);
+	}
 	if (ctx.state.wave64_workgroup) {
 		const auto ir_type = inst.Arg(0).GetType();
 		if (ir_type == IR::Type::U32 || ir_type == IR::Type::U8 || ir_type == IR::Type::U16 ||
 		    ir_type == IR::Type::F16) {
+			const auto bank   = EmitAcquireWave64Bank(ctx.state);
 			const auto result = ctx.state.builder.AllocateId();
 			ctx.state.builder.AddFunction(spv::OpFunctionCall, TypeU32(ctx.state), result,
 			                              ctx.state.wave64_readfirstlane_u32_function,
-			                              ctx.Arg(inst, 0), ctx.Arg(inst, 1));
+			                              ctx.Arg(inst, 0), ctx.Arg(inst, 1), bank);
 			return result;
 		}
 		if (ir_type == IR::Type::F32) {
 			const auto bits = Unary(ctx.state, spv::OpBitcast, TypeU32(ctx.state), ctx.Arg(inst, 0));
+			const auto bank = EmitAcquireWave64Bank(ctx.state);
 			const auto res  = ctx.state.builder.AllocateId();
 			ctx.state.builder.AddFunction(spv::OpFunctionCall, TypeU32(ctx.state), res,
 			                              ctx.state.wave64_readfirstlane_u32_function, bits,
-			                              ctx.Arg(inst, 1));
+			                              ctx.Arg(inst, 1), bank);
 			return Unary(ctx.state, spv::OpBitcast, TypeF32(ctx.state), res);
 		}
 	}
@@ -959,23 +968,26 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (!state.wave64_workgroup) {
 		return result;
 	}
+	const auto bank      = EmitAcquireWave64Bank(state);
 	const auto lid       = EmitLocalInvocationIndex(state);
 	const auto is_leader = Binary(state, spv::OpIEqual, TypeBool(state),
 	                              EmitAndConstant(state, lid, 31), ConstantU32(state, 0u));
 	const auto half      = EmitBinaryU32(state, spv::OpShiftRightLogical, lid,
 	                                     ConstantU32(state, 5u));
-	const auto slot      = EmitAddU32(state, ConstantU32(state, 64u), half);
-	EmitWave64Barrier(state);
+	const auto slot =
+	    EmitAddU32(state, bank, EmitAddU32(state, ConstantU32(state, 64u), half));
 	EmitIfCondition(state, is_leader, [&] {
 		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), result);
 	});
 	EmitWave64Barrier(state);
 	const auto w0 = state.builder.AllocateId();
 	const auto w1 = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), w0,
-	                          Wave64SharedElementPointer(state, ConstantU32(state, 64u)));
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), w1,
-	                          Wave64SharedElementPointer(state, ConstantU32(state, 65u)));
+	state.builder.AddFunction(
+	    spv::OpLoad, TypeU32(state), w0,
+	    Wave64SharedElementPointer(state, EmitAddU32(state, bank, ConstantU32(state, 64u))));
+	state.builder.AddFunction(
+	    spv::OpLoad, TypeU32(state), w1,
+	    Wave64SharedElementPointer(state, EmitAddU32(state, bank, ConstantU32(state, 65u))));
 	return combine(state, w0, w1);
 }
 

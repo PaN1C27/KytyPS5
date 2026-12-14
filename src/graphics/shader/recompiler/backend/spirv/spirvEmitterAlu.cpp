@@ -292,8 +292,10 @@ uint32_t EmitFPRecipSqrt32(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitFPSqrt(EmitterState& state, uint32_t arg0) {
-	return EmitExt(state, TypeF32(state), GLSLstd450Sqrt,
-	               {EmitFlushF32DenormToSignedZero(state, arg0)});
+	const auto result = EmitExt(state, TypeF32(state), GLSLstd450Sqrt,
+	                            {EmitFlushF32DenormToSignedZero(state, arg0)});
+	state.known_non_denorm_f32.insert(result);
+	return result;
 }
 
 uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0) {

@@ -53,7 +53,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 			lds_bytes = std::max(workgroup->lds_size_dwords * 4u, 8u);
 			lds_bytes = (lds_bytes + 7u) & ~7u;
 		}
-		if (wg_threads == 64u && lds_bytes <= (32u * 1024u - 264u)) {
+		if (wg_threads == 64u && lds_bytes <= (32u * 1024u - 528u)) {
 			state.wave64_workgroup     = true;
 			state.wave64_shared_offset = lds_bytes;
 		}

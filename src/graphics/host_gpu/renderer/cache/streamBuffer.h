@@ -70,10 +70,29 @@ public:
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
 
 	// BufferCache state lives directly on the resource.
-	bool     is_deleted   = false;
-	int      stream_score = 0;
-	size_t   lru_id       = 0;
-	uint64_t lru_tick     = 0;
+	bool                            is_deleted   = false;
+	int                             stream_score = 0;
+	size_t                          lru_id       = 0;
+	uint64_t                        lru_tick     = 0;
+	mutable uint64_t                gpu_access_tick = 0;
+	mutable vk::PipelineStageFlags2 gpu_access_stages {};
+
+	void MarkGpuAccess(uint64_t tick, vk::PipelineStageFlags2 stages,
+	                   uint64_t waited_tick) const noexcept {
+		if (gpu_access_tick <= waited_tick) {
+			gpu_access_tick   = tick;
+			gpu_access_stages = stages;
+		} else {
+			if (tick > gpu_access_tick) {
+				gpu_access_tick = tick;
+			}
+			gpu_access_stages |= stages;
+		}
+	}
+	void SetGpuTransferAccess(uint64_t tick) const noexcept {
+		gpu_access_tick   = tick;
+		gpu_access_stages = vk::PipelineStageFlagBits2::eTransfer;
+	}
 
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }

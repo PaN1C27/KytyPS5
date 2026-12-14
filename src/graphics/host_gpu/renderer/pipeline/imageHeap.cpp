@@ -604,6 +604,11 @@ void ImageHeap::WriteDescriptors() {
 
 void ImageHeap::FlushUploads(CommandBuffer& buffer) {
 	KYTY_PROFILER_FUNCTION();
+	const bool has_dirty = std::ranges::any_of(
+	    m_active, [](const auto* view) { return view->dirty_begin != view->dirty_end; });
+	if (has_dirty) {
+		m_context.GetRenderExecutor().FlushPendingIndirectDispatches(buffer);
+	}
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
@@ -658,6 +663,11 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	});
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
+}
+
+void ImageHeap::BindSet(vk::CommandBuffer command, vk::PipelineBindPoint bind_point,
+                        vk::PipelineLayout layout) const {
+	command.bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0, nullptr);
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {

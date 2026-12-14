@@ -316,6 +316,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 }
 
 bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
+	FlushPendingIndirectDispatches(buffer);
 	const auto& hw       = buffer.GetRegisters();
 	const auto& z        = hw.GetDepthRenderTarget();
 	const auto& override = hw.GetDepthRenderOverride();
@@ -384,6 +385,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		        transfer_format != DepthAspectTransferFormat(destination.backing.format) ||
 		        transfer_bytes == 0);
 		auto&          copy_buffer = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+		FlushPendingIndirectDispatches(buffer);
 		FlushPendingCompute(command, false);
 		const uint32_t width       = write_desc.info.extent.width;
 		const uint32_t height      = write_desc.info.extent.height;

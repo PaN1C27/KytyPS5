@@ -21,9 +21,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -50,13 +52,17 @@ struct ShaderMapEntry {
 	uint64_t      hash;
 };
 
-static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
-static std::mutex                                                      g_shader_map_mutex;
+static std::unique_ptr<std::deque<ShaderMapEntry>>                         g_shader_map_storage;
+static std::unique_ptr<std::unordered_map<uint64_t, const ShaderMapEntry*>> g_shader_map;
+static std::atomic<uint64_t>                                               g_shader_map_gen {1};
+static std::mutex                                                          g_shader_map_mutex;
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
 
-	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMapEntry>>();
+	g_shader_map_storage = std::make_unique<std::deque<ShaderMapEntry>>();
+	g_shader_map         = std::make_unique<std::unordered_map<uint64_t, const ShaderMapEntry*>>();
+	g_shader_map_gen.fetch_add(1, std::memory_order_release);
 }
 
 // The program's code and, at align16(code size), its literal buffer, as sized by the 0x30-byte
@@ -89,16 +95,34 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
 	std::scoped_lock lock(g_shader_map_mutex);
-	(*g_shader_map)[addr] = {mapped, hash};
+	g_shader_map_storage->push_back({std::move(mapped), hash});
+	(*g_shader_map)[addr] = &g_shader_map_storage->back();
+	g_shader_map_gen.fetch_add(1, std::memory_order_release);
 }
 
-static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
+static const ShaderMapEntry& ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
+
+	struct CacheSlot {
+		uint64_t              addr  = 0;
+		const ShaderMapEntry* entry = nullptr;
+		uint64_t              gen   = 0;
+	};
+	constexpr size_t                                  CacheSize = 256;
+	static thread_local std::array<CacheSlot, CacheSize> tl_cache {};
+
+	const uint64_t gen  = g_shader_map_gen.load(std::memory_order_acquire);
+	auto&          slot = tl_cache[((addr >> 4u) ^ (addr >> 12u)) & (CacheSize - 1u)];
+	if (slot.addr == addr && slot.gen == gen && slot.entry != nullptr) {
+		return *slot.entry;
+	}
 
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
-		return iter->second;
+		const uint64_t current_gen = g_shader_map_gen.load(std::memory_order_acquire);
+		slot = {addr, iter->second, current_gen};
+		return *iter->second;
 	}
 
 	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);
@@ -556,7 +580,7 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,
                             const HW::UserConfig& user_config, ShaderVertexInputInfo& info) {
 	const auto& sh     = context.GetShaderRegisters();
-	const auto [data, hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoVS():");
+	const auto& [data, hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoVS():");
 	const bool merged = (context.GetShaderStages() & 0x20u) != 0;
 	// GS_EN controls amplification, not whether an NGG shader uses a workgroup.
 	const bool native_ngg = !merged && data.type == Prospero::ShaderBinaryType::kGs &&
@@ -595,7 +619,7 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	mesh.fast_launch = fast_launch != 0;
 	if (data.type == Prospero::ShaderBinaryType::kGsFront) {
 		EXIT_IF(regs.gs_regs.data_addr == 0);
-		const auto [back, back_hash] = ShaderGetMappedData(regs.gs_regs.data_addr, "ShaderGetInputInfoGS():");
+		const auto& [back, back_hash] = ShaderGetMappedData(regs.gs_regs.data_addr, "ShaderGetInputInfoGS():");
 		const auto back_params =
 		    GetShaderParams(regs.gs_regs.data_addr, back_hash, {}, back);
 		params.back_code = back_params.code;
@@ -651,20 +675,19 @@ std::array<ShaderParams, 3>
 PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context& context,
                             std::array<ShaderVertexInputInfo, 3>& input_info) {
 	const auto& sh = context.GetShaderRegisters();
-	const auto [local, local_hash] =
+	const auto& local_entry =
 	    ShaderGetMappedData(regs.ls_regs.data_addr, "ShaderGetInputInfoLS():");
-	const bool     merged_hs = local.type == Prospero::ShaderBinaryType::kHs;
-	ShaderMapEntry control_entry {{}, local_hash};
-	if (merged_hs) {
-		control_entry.data = local;
-	} else {
+	const auto& [local, local_hash] = local_entry;
+	const bool            merged_hs     = local.type == Prospero::ShaderBinaryType::kHs;
+	const ShaderMapEntry* control_entry = &local_entry;
+	if (!merged_hs) {
 		EXIT_NOT_IMPLEMENTED(local.type != Prospero::ShaderBinaryType::kHsFront ||
 		                     regs.hs_regs.user_data_addr == 0);
-		control_entry = ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
-		EXIT_NOT_IMPLEMENTED(control_entry.data.type != Prospero::ShaderBinaryType::kHsBack);
+		control_entry = &ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
+		EXIT_NOT_IMPLEMENTED(control_entry->data.type != Prospero::ShaderBinaryType::kHsBack);
 	}
-	const auto& [control, control_hash]      = control_entry;
-	const auto [evaluation, evaluation_hash] =
+	const auto& [control, control_hash]       = *control_entry;
+	const auto& [evaluation, evaluation_hash] =
 	    ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
 	EXIT_NOT_IMPLEMENTED(evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
@@ -722,7 +745,7 @@ ShaderParams PrepareProgram(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
     ShaderPixelInputInfo&                               ps_info) {
-	const auto [data, hash] = ShaderGetMappedData(regs.ps_regs.data_addr, "ShaderGetInputInfoPS():");
+	const auto& [data, hash] = ShaderGetMappedData(regs.ps_regs.data_addr, "ShaderGetInputInfoPS():");
 	ShaderGetStaticInputInfoPS(regs, sh, target_export_mapping, data, ps_info);
 	return GetShaderParams(
 	    regs.ps_regs.data_addr, hash,
@@ -730,7 +753,7 @@ ShaderParams PrepareProgram(
 }
 
 ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& info) {
-	const auto [data, hash] = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():");
+	const auto& [data, hash] = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():");
 	ShaderGetStaticInputInfoCS(regs, data, info);
 	return GetShaderParams(
 	    regs.cs_regs.data_addr, hash,

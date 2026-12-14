@@ -895,7 +895,6 @@ bool IsCrossHalfWave64Op(const EmitterState& state, const IR::Inst& inst,
 		case Op::DataCacheInvalidate:
 		case Op::MeshAllocate:
 		case Op::Ballot:
-		case Op::ReadFirstLane:
 		case Op::ReadLane:
 		case Op::SubgroupReduceU32:
 		case Op::DataAppend:
@@ -906,6 +905,11 @@ bool IsCrossHalfWave64Op(const EmitterState& state, const IR::Inst& inst,
 		case Op::PermuteU32:
 		case Op::BpermuteU32:
 		case Op::WqmU64: return true;
+		case Op::ReadFirstLane: {
+			const auto  arg = inst.Arg(0).Resolve();
+			const auto* def = arg.TryInstruction();
+			return def != nullptr && !uniform_insts.contains(def);
+		}
 		case Op::ConditionRef: {
 			const auto kind = inst.Flags<CFG::BranchCondition>();
 			if (kind == CFG::BranchCondition::ScalarInstruction) {
@@ -2158,6 +2162,11 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 				case Op::DataAppend:
 				case Op::DataConsume: needs.shuffle = true; break;
 				case Op::ReadFirstLane: {
+					const auto  arg = inst.Arg(0).Resolve();
+					const auto* def = arg.TryInstruction();
+					if (def == nullptr || uniform_insts.contains(def)) {
+						break;
+					}
 					const auto t = inst.Arg(0).GetType();
 					if (t == IR::Type::U32 || t == IR::Type::U8 || t == IR::Type::U16 ||
 					    t == IR::Type::F16 || t == IR::Type::F32) {
@@ -2218,6 +2227,15 @@ uint32_t Wave64SharedElementPointer(EmitterState& state, uint32_t index) {
 	return pointer;
 }
 
+uint32_t EmitAcquireWave64Bank(EmitterState& state) {
+	const auto u32_t = TypeU32(state);
+	const auto bank  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32_t, bank, state.wave64_bank_variable);
+	const auto next = EmitBinaryU32(state, spv::OpBitwiseXor, bank, ConstantU32(state, 66u));
+	state.builder.AddFunction(spv::OpStore, state.wave64_bank_variable, next);
+	return bank;
+}
+
 void DefineWave64WorkgroupHelpers(EmitterState& state) {
 	const auto needs = AnalyzeWave64HelperNeeds(state);
 	if (!needs.shared) {
@@ -2232,27 +2250,30 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpLoad, u32_t, val, Wave64SharedElementPointer(state, index));
 		return val;
 	};
-	const auto emit_warp_slot = [&](uint32_t lid) {
+	const auto emit_warp_slot = [&](uint32_t lid, uint32_t bank) {
 		const auto is_leader = Binary(state, spv::OpIEqual, bool_t,
 		                              EmitBinaryU32(state, spv::OpBitwiseAnd, lid,
 		                                            ConstantU32(state, 31u)),
 		                              ConstantU32(state, 0u));
 		const auto half =
 		    EmitBinaryU32(state, spv::OpShiftRightLogical, lid, ConstantU32(state, 5u));
-		const auto slot = EmitAddU32(state, ConstantU32(state, 64u), half);
+		const auto slot =
+		    EmitAddU32(state, bank, EmitAddU32(state, ConstantU32(state, 64u), half));
 		return std::pair {is_leader, slot};
 	};
 
-	// 1. wave64_ballot(bool pred) -> uvec4
+	// 1. wave64_ballot(bool pred, uint bank) -> uvec4 (1-barrier double-buffered)
 	if (needs.ballot) {
-		const auto fn_type = state.builder.Type(spv::OpTypeFunction, v4u32_t, bool_t);
+		const auto fn_type = state.builder.Type(spv::OpTypeFunction, v4u32_t, bool_t, u32_t);
 		state.wave64_ballot_function = state.builder.AllocateId();
 		const auto pred        = state.builder.AllocateId();
+		const auto bank        = state.builder.AllocateId();
 		const auto entry_label = state.builder.AllocateId();
 		state.builder.AddName(state.wave64_ballot_function, "wave64_ballot");
 		state.builder.AddFunction(spv::OpFunction, v4u32_t, state.wave64_ballot_function,
 		                          spv::FunctionControlMaskNone, fn_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, pred);
+		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
 		const auto lid        = EmitLocalInvocationIndex(state);
 		const auto sub_ballot = state.builder.AllocateId();
@@ -2260,14 +2281,13 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpGroupNonUniformBallot, v4u32_t, sub_ballot, scope_sg,
 		                          pred);
 		state.builder.AddFunction(spv::OpCompositeExtract, u32_t, mask, sub_ballot, 0);
-		const auto [is_leader, slot] = emit_warp_slot(lid);
-		EmitWave64Barrier(state);
+		const auto [is_leader, slot] = emit_warp_slot(lid, bank);
 		EmitIfCondition(state, is_leader, [&] {
 			state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), mask);
 		});
 		EmitWave64Barrier(state);
-		const auto lo     = load_shared(ConstantU32(state, 64u));
-		const auto hi     = load_shared(ConstantU32(state, 65u));
+		const auto lo     = load_shared(EmitAddU32(state, bank, ConstantU32(state, 64u)));
+		const auto hi     = load_shared(EmitAddU32(state, bank, ConstantU32(state, 65u)));
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeConstruct, v4u32_t, result, lo, hi,
 		                          ConstantU32(state, 0u), ConstantU32(state, 0u));
@@ -2275,31 +2295,32 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
 
-	// 2 & 3. wave64_cond_any / wave64_cond_all(bool pred) -> bool
+	// 2 & 3. wave64_cond_any / wave64_cond_all(bool pred, uint bank) -> bool
 	const auto define_cond = [&](uint32_t& fn_id, const char* name, spv::Op vote_op,
 	                             spv::Op combine_op) {
-		const auto fn_type     = state.builder.Type(spv::OpTypeFunction, bool_t, bool_t);
+		const auto fn_type     = state.builder.Type(spv::OpTypeFunction, bool_t, bool_t, u32_t);
 		fn_id                  = state.builder.AllocateId();
 		const auto pred        = state.builder.AllocateId();
+		const auto bank        = state.builder.AllocateId();
 		const auto entry_label = state.builder.AllocateId();
 		state.builder.AddName(fn_id, name);
 		state.builder.AddFunction(spv::OpFunction, bool_t, fn_id, spv::FunctionControlMaskNone,
 		                          fn_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, pred);
+		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
 		const auto lid      = EmitLocalInvocationIndex(state);
 		const auto sub_vote = state.builder.AllocateId();
 		state.builder.AddFunction(vote_op, bool_t, sub_vote, scope_sg, pred);
 		const auto word = Select(state, u32_t, sub_vote, ConstantU32(state, 1u),
 		                         ConstantU32(state, 0u));
-		const auto [is_leader, slot] = emit_warp_slot(lid);
-		EmitWave64Barrier(state);
+		const auto [is_leader, slot] = emit_warp_slot(lid, bank);
 		EmitIfCondition(state, is_leader, [&] {
 			state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), word);
 		});
 		EmitWave64Barrier(state);
-		const auto w0       = load_shared(ConstantU32(state, 64u));
-		const auto w1       = load_shared(ConstantU32(state, 65u));
+		const auto w0       = load_shared(EmitAddU32(state, bank, ConstantU32(state, 64u)));
+		const auto w1       = load_shared(EmitAddU32(state, bank, ConstantU32(state, 65u)));
 		const auto combined = EmitBinaryU32(state, combine_op, w0, w1);
 		const auto result   = Binary(state, spv::OpINotEqual, bool_t, combined,
 		                             ConstantU32(state, 0u));
@@ -2315,41 +2336,46 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		            spv::OpBitwiseAnd);
 	}
 
-	// 4. wave64_shuffle_u32(uint val, uint lane) -> uint
+	// 4. wave64_shuffle_u32(uint val, uint lane, uint bank) -> uint
 	if (needs.shuffle) {
-		const auto fn_type = state.builder.Type(spv::OpTypeFunction, u32_t, u32_t, u32_t);
+		const auto fn_type = state.builder.Type(spv::OpTypeFunction, u32_t, u32_t, u32_t, u32_t);
 		state.wave64_shuffle_u32_function = state.builder.AllocateId();
 		const auto val         = state.builder.AllocateId();
 		const auto lane        = state.builder.AllocateId();
+		const auto bank        = state.builder.AllocateId();
 		const auto entry_label = state.builder.AllocateId();
 		state.builder.AddName(state.wave64_shuffle_u32_function, "wave64_shuffle_u32");
 		state.builder.AddFunction(spv::OpFunction, u32_t, state.wave64_shuffle_u32_function,
 		                          spv::FunctionControlMaskNone, fn_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, val);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, lane);
+		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
 		const auto lid = EmitLocalInvocationIndex(state);
-		EmitWave64Barrier(state);
-		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, lid), val);
+		state.builder.AddFunction(spv::OpStore,
+		                          Wave64SharedElementPointer(state, EmitAddU32(state, bank, lid)),
+		                          val);
 		EmitWave64Barrier(state);
 		const auto idx    = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 63u));
-		const auto result = load_shared(idx);
+		const auto result = load_shared(EmitAddU32(state, bank, idx));
 		state.builder.AddFunction(spv::OpReturnValue, result);
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
 
-	// 5. wave64_readfirstlane_u32(uint val, bool exec) -> uint (fused 2-barrier helper)
+	// 5. wave64_readfirstlane_u32(uint val, bool exec, uint bank) -> uint (1-barrier double-buffered)
 	if (needs.readfirstlane) {
-		const auto fn_type = state.builder.Type(spv::OpTypeFunction, u32_t, u32_t, bool_t);
+		const auto fn_type = state.builder.Type(spv::OpTypeFunction, u32_t, u32_t, bool_t, u32_t);
 		state.wave64_readfirstlane_u32_function = state.builder.AllocateId();
 		const auto val         = state.builder.AllocateId();
 		const auto exec        = state.builder.AllocateId();
+		const auto bank        = state.builder.AllocateId();
 		const auto entry_label = state.builder.AllocateId();
 		state.builder.AddName(state.wave64_readfirstlane_u32_function, "wave64_readfirstlane_u32");
 		state.builder.AddFunction(spv::OpFunction, u32_t, state.wave64_readfirstlane_u32_function,
 		                          spv::FunctionControlMaskNone, fn_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, val);
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, exec);
+		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
 		const auto lid        = EmitLocalInvocationIndex(state);
 		const auto sub_ballot = state.builder.AllocateId();
@@ -2357,15 +2383,16 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpGroupNonUniformBallot, v4u32_t, sub_ballot, scope_sg,
 		                          exec);
 		state.builder.AddFunction(spv::OpCompositeExtract, u32_t, mask, sub_ballot, 0);
-		const auto [is_leader, slot] = emit_warp_slot(lid);
-		EmitWave64Barrier(state);
-		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, lid), val);
+		const auto [is_leader, slot] = emit_warp_slot(lid, bank);
+		state.builder.AddFunction(spv::OpStore,
+		                          Wave64SharedElementPointer(state, EmitAddU32(state, bank, lid)),
+		                          val);
 		EmitIfCondition(state, is_leader, [&] {
 			state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), mask);
 		});
 		EmitWave64Barrier(state);
-		const auto lo     = load_shared(ConstantU32(state, 64u));
-		const auto hi     = load_shared(ConstantU32(state, 65u));
+		const auto lo     = load_shared(EmitAddU32(state, bank, ConstantU32(state, 64u)));
+		const auto hi     = load_shared(EmitAddU32(state, bank, ConstantU32(state, 65u)));
 		const auto lo_lsb = EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, lo);
 		const auto hi_lsb = EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, hi);
 		const auto hi_lane = EmitGlsl<GLSLstd450SMax, IR::Type::U32>(
@@ -2373,7 +2400,7 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		    ConstantU32(state, 0u));
 		const auto has_lo = Binary(state, spv::OpINotEqual, bool_t, lo, ConstantU32(state, 0u));
 		const auto first  = Select(state, u32_t, has_lo, lo_lsb, hi_lane);
-		const auto result = load_shared(first);
+		const auto result = load_shared(EmitAddU32(state, bank, first));
 		state.builder.AddFunction(spv::OpReturnValue, result);
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
@@ -2445,9 +2472,10 @@ uint32_t ValueEmitContext::HalfArg(const IR::Inst& inst, size_t index, uint32_t 
 
 uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	if (state.wave64_workgroup) {
+		const auto bank   = EmitAcquireWave64Bank(state);
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFunctionCall, TypeU32Vector(state, 4), result,
-		                          state.wave64_ballot_function, Def(predicate));
+		                          state.wave64_ballot_function, Def(predicate), bank);
 		return result;
 	}
 	const auto ballot_type = TypeU32Vector(state, 4);
@@ -2498,9 +2526,10 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 		const auto ir_type  = inst.Arg(index).GetType();
 		const auto val      = Arg(inst, index);
 		const auto call_u32 = [&](uint32_t u32_val) {
-			const auto res = state.builder.AllocateId();
+			const auto bank = EmitAcquireWave64Bank(state);
+			const auto res  = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), res,
-			                          state.wave64_shuffle_u32_function, u32_val, lane);
+			                          state.wave64_shuffle_u32_function, u32_val, lane, bank);
 			return res;
 		};
 		switch (ir_type) {
@@ -2725,6 +2754,13 @@ void EmitProgram(EmitterState& state) {
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
 		                          state.pixel_valid_mask_variable, spv::StorageClassFunction);
 	}
+	if (state.wave64_shared_variable != 0) {
+		state.wave64_bank_variable = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
+		                          state.wave64_bank_variable, spv::StorageClassFunction);
+		state.builder.AddName(state.wave64_bank_variable, "wave64_bank");
+	}
 	for (uint32_t half = 0; half < state.lane_count; half++) {
 		auto& lane = half == 0 ? ctx : high;
 		if (state.program.dispatcher_fallback) {
@@ -2753,6 +2789,9 @@ void EmitProgram(EmitterState& state) {
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
 		                          ConstantU32(state, 1));
+	}
+	if (state.wave64_bank_variable != 0) {
+		state.builder.AddFunction(spv::OpStore, state.wave64_bank_variable, ConstantU32(state, 0u));
 	}
 	if (state.lds_storage_class == spv::StorageClassStorageBuffer && state.lds_variable != 0) {
 		const auto group_x = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);

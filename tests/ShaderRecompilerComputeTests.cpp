@@ -236,6 +236,7 @@ struct RecordedCommandCounter {
   static inline uint32_t image_copies = 0;
   static inline VertexBuffers vertex_buffers;
   static inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
+  static inline PFN_vkCmdPipelineBarrier2 pipeline_barrier2 = nullptr;
   static inline PFN_vkCmdCopyBuffer copy_buffer = nullptr;
   static inline PFN_vkCmdCopyImage copy_image = nullptr;
   static inline PFN_vkCmdBindVertexBuffers2 bind_vertex_buffers = nullptr;
@@ -259,6 +260,10 @@ struct RecordedCommandCounter {
       indirect_barriers += std::get<2>(std::tie(args...)) == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
       pipeline_barrier(args...);
     });
+    pipeline_barrier2 = std::exchange(dispatcher.vkCmdPipelineBarrier2, [](auto... args) {
+      ++barriers;
+      pipeline_barrier2(args...);
+    });
     copy_image = std::exchange(dispatcher.vkCmdCopyImage, [](auto... args) {
       ++image_copies;
       copy_image(args...);
@@ -270,6 +275,7 @@ struct RecordedCommandCounter {
   }
   ~RecordedCommandCounter() {
     VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier = pipeline_barrier;
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier2 = pipeline_barrier2;
     VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyImage = copy_image;
     VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyBuffer = copy_buffer;
     VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBindVertexBuffers2 = bind_vertex_buffers;
@@ -8416,9 +8422,9 @@ public:
     {
       const RecordedCommandCounter counter;
       context.PrepareBda();
-      Require(name, "one barrier pair",
-              RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 1,
-              "two ranges of one buffer did not upload in one copy behind one barrier pair");
+      Require(name, "one post-upload barrier",
+              RecordedCommandCounter::barriers == 1 && RecordedCommandCounter::copies == 1,
+              "two ranges of one fresh buffer did not upload in one copy behind one post-upload barrier");
     }
     Require(name, "mapped intersection",
             !cache.IsRegionCpuModified(base, page) &&
@@ -8479,9 +8485,9 @@ public:
     {
       const RecordedCommandCounter counter;
       context.PrepareBda();
-      Require(name, "shared barrier pair",
-              RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 2,
-              "two buffers did not upload behind one barrier pair");
+      Require(name, "shared post-upload barrier",
+              RecordedCommandCounter::barriers == 1 && RecordedCommandCounter::copies == 2,
+              "two fresh buffers did not upload behind one shared post-upload barrier");
     }
     Require(name, "replacement upload", !cache.IsRegionCpuModified(base, 3 * page),
             "buffers replacing an evicted one did not upload their untracked pages");
@@ -8496,7 +8502,15 @@ public:
       cache.RunGarbageCollector();
       cache.InvalidateMemory(base + 8, 1);
       words[2] = interval;
-      context.PrepareBda();
+      if (interval == 0) {
+        const RecordedCommandCounter counter;
+        context.PrepareBda();
+        Require(name, "bda-active barrier pair",
+                RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 1,
+                "an upload with un-waited BDA access did not emit a before/after barrier pair");
+      } else {
+        context.PrepareBda();
+      }
       Require(
           name, "repeated writes",
           !cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
@@ -15555,9 +15569,18 @@ public:
                   "the offset indirect packet was not consumed");
         }
         // Group-dimension dispatches emit no indirect-only barrier; thread-dimension dispatches
-        // emit one scoped eComputeShader -> eDrawIndirect buffer barrier for the converted args.
-        const uint32_t expected_indirect_barriers =
-            (test.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 ? 1u : 0u;
+        // batch their conversion until flushed, emitting one scoped eComputeShader -> eDrawIndirect
+        // barrier for the entire batch.
+        const bool is_thread_dims =
+            (test.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+        if (is_thread_dims) {
+          Require(name, "deferred indirect batch before flush",
+                  RecordedCommandCounter::indirect_barriers == 0u &&
+                      context.GetRenderExecutor().HasPendingIndirectDispatches(),
+                  "thread-dimension indirect dispatch did not defer into the pending batch");
+          context.GetRenderExecutor().FlushPendingIndirectDispatches(scheduler.Current());
+        }
+        const uint32_t expected_indirect_barriers = is_thread_dims ? 1u : 0u;
         Require(name, "scoped indirect barrier",
                 RecordedCommandCounter::indirect_barriers == expected_indirect_barriers,
                 "the indirect dispatch recorded an unexpected indirect-only barrier count");
@@ -15582,6 +15605,111 @@ public:
                   "case " + std::to_string(index) + " word " + std::to_string(i) +
                       " expected " + Hex(expected) + ", got " + Hex(actual[i]));
         }
+      }
+      // Batched USE_THREAD_DIMENSIONS: 3 consecutive GPU-owned indirect dispatches share a single
+      // batched converter dispatch and a single eComputeShader -> eDrawIndirect barrier, while a
+      // CPU-known USE_THREAD_DIMENSIONS dispatch uses the direct fast-path with 0 indirect barriers.
+      {
+        constexpr u32 batch_n = 3u;
+        constexpr std::array<u32, batch_n> batch_threads{5u, 9u, 13u};
+        for (u32 b = 0; b < batch_n; ++b) {
+          const auto args   = argument_address(b);
+          const auto output = base + b * case_size + BufferCache::CACHING_PAGESIZE + 0x100u;
+          cache.FillBuffer(output, 16u * sizeof(u32), sentinel, false);
+          for (u32 i = 0; i < 3; ++i) {
+            auto [buffer, offset] = cache.ObtainBuffer(args + i * 4u, 4, true);
+            buffer->Fill(offset, 4, i == 0 ? batch_threads[b] : 1u);
+          }
+        }
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+                             .num_thread_x = 4, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+        {
+          const RecordedCommandCounter batch_counter;
+          for (u32 b = 0; b < batch_n; ++b) {
+            const auto args   = argument_address(b);
+            const auto output = base + b * case_size + BufferCache::CACHING_PAGESIZE + 0x100u;
+            set_buffer(0, output, 16u * sizeof(u32));
+            const std::array<u32, 3> packet{
+                static_cast<u32>(args), static_cast<u32>(args >> 32u),
+                0x41u | Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS};
+            Require(name, "batched indirect packet",
+                    CpOpDispatchIndirect(processor, 0xc0021600u, packet.data(), 0, 0) == 3,
+                    "batched indirect packet was not consumed");
+          }
+          Require(name, "batched indirect queued before flush",
+                  RecordedCommandCounter::indirect_barriers == 0u &&
+                      context.GetRenderExecutor().HasPendingIndirectDispatches(),
+                  "expected 3 indirect dispatches to remain queued prior to flush");
+          context.GetRenderExecutor().FlushPendingIndirectDispatches(scheduler.Current());
+          Require(name, "batched indirect single barrier",
+                  RecordedCommandCounter::indirect_barriers == 1u &&
+                      !context.GetRenderExecutor().HasPendingIndirectDispatches(),
+                  "expected exactly 1 indirect barrier for 3 batched thread-dimension dispatches");
+        }
+        for (u32 b = 0; b < batch_n; ++b) {
+          const auto output = base + b * case_size + BufferCache::CACHING_PAGESIZE + 0x100u;
+          cache.ReadMemory(output, 16u * sizeof(u32));
+          std::array<u32, 16> actual{};
+          Require(name, "batched output readback",
+                  LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
+                  "batched consumer output could not be read back");
+          const u32 expected_threads = batch_threads[b];
+          for (u32 i = 0; i < actual.size(); ++i) {
+            const u32 expected = i < expected_threads ? i + 1u : sentinel;
+            Require(name, "batched indirect coverage", actual[i] == expected,
+                    "batch " + std::to_string(b) + " word " + std::to_string(i) +
+                        " expected " + Hex(expected) + ", got " + Hex(actual[i]));
+          }
+        }
+        // CPU-known USE_THREAD_DIMENSIONS fast-path: emits direct dispatch with 0 indirect barriers.
+        const auto cpu_args   = base + BufferCache::CACHING_PAGESIZE + 0x400u;
+        const auto cpu_output = base + BufferCache::CACHING_PAGESIZE + 0x500u;
+        const std::array<u32, 3> cpu_dims{7u, 1u, 1u};
+        const std::array<u32, 16> init_out{sentinel, sentinel, sentinel, sentinel,
+                                           sentinel, sentinel, sentinel, sentinel,
+                                           sentinel, sentinel, sentinel, sentinel,
+                                           sentinel, sentinel, sentinel, sentinel};
+        Require(name, "cpu_known setup",
+                LibKernel::Memory::TryWriteBacking(cpu_args, cpu_dims.data(), sizeof(cpu_dims)) &&
+                    LibKernel::Memory::TryWriteBacking(cpu_output, init_out.data(), sizeof(init_out)),
+                "cpu_known setup failed");
+        cache.InvalidateMemory(cpu_args, sizeof(cpu_dims));
+        cache.InvalidateMemory(cpu_output, sizeof(init_out));
+        set_buffer(0, cpu_output, 16u * sizeof(u32));
+        {
+          const RecordedCommandCounter cpu_counter;
+          const std::array<u32, 3> cpu_packet{
+              static_cast<u32>(cpu_args), static_cast<u32>(cpu_args >> 32u),
+              0x41u | Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS};
+          Require(name, "cpu_known indirect packet",
+                  CpOpDispatchIndirect(processor, 0xc0021600u, cpu_packet.data(), 0, 0) == 3,
+                  "cpu_known indirect packet was not consumed");
+          Require(name, "cpu_known avoids indirect barrier",
+                  RecordedCommandCounter::indirect_barriers == 0u &&
+                      !context.GetRenderExecutor().HasPendingIndirectDispatches(),
+                  "cpu_known thread-dimension dispatch should run directly without indirect conversion");
+        }
+        cache.ReadMemory(cpu_output, 16u * sizeof(u32));
+        std::array<u32, 16> cpu_actual{};
+        Require(name, "cpu_known readback",
+                LibKernel::Memory::TryReadBacking(cpu_output, cpu_actual.data(), sizeof(cpu_actual)),
+                "cpu_known output could not be read back");
+        for (u32 i = 0; i < cpu_actual.size(); ++i) {
+          const u32 expected = i < cpu_dims[0] ? i + 1u : sentinel;
+          Require(name, "cpu_known coverage", cpu_actual[i] == expected,
+                  "cpu_known word " + std::to_string(i) + " expected " + Hex(expected) +
+                      ", got " + Hex(cpu_actual[i]));
+        }
+        // Verify MasterSemaphore::WaitedTick() stays <= KnownGpuTick() and advances on Wait.
+        auto &sem = scheduler.GetMasterSemaphore();
+        const auto prev_waited = sem.WaitedTick();
+        const auto wait_target = scheduler.CurrentTick();
+        scheduler.Finish();
+        Require(name, "MasterSemaphore WaitedTick monotonicity",
+                sem.WaitedTick() >= prev_waited && sem.WaitedTick() <= sem.KnownGpuTick() &&
+                    sem.KnownGpuTick() >= wait_target,
+                "MasterSemaphore WaitedTick invariant violated");
       }
       // The same GPU-written DWORD supplies indirect X and the output descriptor's
       // native NUM_RECORDS. Four lanes per group exercise the descriptor's OOB bound.
@@ -47600,6 +47728,88 @@ TestCase Wave64WorkgroupLocalLoopDivergent() {
   return test;
 }
 
+TestCase Wave64WorkgroupDoubleBufferedLoop() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Run a 5-iteration loop executing back-to-back cross-half ReadFirstLane + ReadLane across both
+  // 32-lane halves so double-buffered wave64_shared banks (0 and 66) alternate repeatedly without
+  // any data race despite 1 barrier per helper.
+  AppendVMovU32(&code, 1, 0);                            // v1 = accum
+  code.push_back(EncodeSMovB32(10, InlineU32(0)));       // s10 = iter
+  const auto loop_hdr = code.size();
+  // v2 = (lane + s10)
+  code.push_back(EncodeVop2(0x25, 2, 10, 0));            // v_add_nc_u32 v2, s10, v0
+  // s11 = readfirstlane(v2) -> lane 0's value = iter
+  code.push_back(EncodeVop1(0x02, 11, Vgpr(2)));         // v_readfirstlane_b32 s11, v2
+  // s12 = readlane(v2, 63 - iter) -> crosses into half 1
+  code.push_back(EncodeSop2(0x01, 13, InlineU32(63), 10)); // s_sub_u32 s13, 63, s10
+  AppendVop3(&code, 0x360, 12, Vgpr(2), 13);               // v_readlane_b32 s12, v2, s13
+  // s14 = s11 + s12; v1 += s14
+  code.push_back(EncodeSop2(0x00, 14, 11, 12));            // s_add_u32 s14, s11, s12
+  code.push_back(EncodeVop2(0x25, 1, 14, 1));              // v_add_nc_u32 v1, s14, v1
+  code.push_back(EncodeSop2(0x00, 10, 10, InlineU32(1)));  // s10 += 1
+  code.push_back(EncodeSopc(0x0a, 10, InlineU32(5)));      // s_cmp_lt_u32 s10, 5
+  const int32_t back =
+      static_cast<int32_t>(loop_hdr) - static_cast<int32_t>(code.size()) - 1;
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(back))); // s_cbranch_scc1
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));               // v1 += lane
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupDoubleBufferedLoop";
+  test.code = std::move(code);
+  test.initial.resize(64, 0);
+  // Each iter i in 0..4: s11 = i, s12 = (63 - i) + i = 63 => s14 = 63 + i.
+  // Sum over i=0..4 of (63 + i) = 315 + 10 = 325.
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(325u + lane);
+  }
+  test.opcodes = {O::V_MOV_B32, O::S_MOV_B32, O::V_ADD_NC_U32, O::V_READFIRSTLANE_B32,
+                  O::S_SUB_U32, O::V_READLANE_B32, O::S_ADD_U32, O::S_CMP_LT_U32,
+                  O::S_CBRANCH_SCC1, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+TestCase Wave64WorkgroupUniformReadFirstLaneElided() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // s4 = WorkgroupId.x (runtime wave-uniform GetBuiltin); s11 = s4 + 0x12340000; v1 = s11.
+  // V_READFIRSTLANE_B32 on wave-uniform v1 must elide completely (0 barriers, no wave64_shared).
+  code.push_back(EncodeSop2(0x00, 11, 4, 255));    // s_add_u32 s11, s4, literal
+  code.push_back(0x12340000u);
+  code.push_back(EncodeVop1(0x01, 1, 11));         // v_mov_b32 v1, s11
+  code.push_back(EncodeVop1(0x02, 10, Vgpr(1)));   // v_readfirstlane_b32 s10, v1
+  code.push_back(EncodeVop2(0x25, 2, 10, 0));      // v_add_nc_u32 v2, s10, v0
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64WorkgroupUniformReadFirstLaneElided";
+  test.code = std::move(code);
+  test.initial.resize(64, 0);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.expected.push_back(0x12340000u + lane);
+  }
+  test.opcodes = {O::S_ADD_U32, O::V_MOV_B32, O::V_READFIRSTLANE_B32, O::V_ADD_NC_U32,
+                  O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.workgroup_register = 4;
+  test.has_compute_info = true;
+  return test;
+}
+
 void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
   const auto check_spv = [&](const TestCase &test, const std::vector<const char *> &must_have,
@@ -47617,9 +47827,24 @@ void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
               std::string("unexpected SPIR-V token: ") + needle);
     }
     RunCase(&vulkan, test);
+    return text;
   };
-  check_spv(Wave64Workgroup64x1x1CrossHalfOps(),
-            {"LocalSize 64 1 1", "wave64_shared", "wave64_readfirstlane_u32", "wave64_shuffle_u32"});
+  const auto cross_text = check_spv(
+      Wave64Workgroup64x1x1CrossHalfOps(),
+      {"LocalSize 64 1 1", "wave64_shared", "wave64_bank", "wave64_readfirstlane_u32",
+       "wave64_shuffle_u32", "OpConstant %uint 132"});
+  // Double-buffered helpers emit exactly 1 OpControlBarrier per helper (not 2).
+  const auto cross_barriers = CountText(cross_text, "OpControlBarrier ");
+  Require("Wave64Workgroup64x1x1CrossHalfOps", "1 barrier per helper",
+          cross_barriers <= 4u,
+          "expected <= 4 OpControlBarrier (1 per emitted helper), got " +
+              std::to_string(cross_barriers));
+  check_spv(Wave64WorkgroupDoubleBufferedLoop(),
+            {"LocalSize 64 1 1", "wave64_shared", "wave64_bank", "wave64_readfirstlane_u32",
+             "wave64_shuffle_u32"});
+  check_spv(Wave64WorkgroupUniformReadFirstLaneElided(),
+            {"LocalSize 64 1 1"},
+            {"wave64_shared", "wave64_readfirstlane_u32", "OpControlBarrier"});
   check_spv(Wave64Workgroup8x8x1AndIntraHalfOps(), {"LocalSize 8 8 1"});
   check_spv(Wave64WorkgroupLdsLockstepAndInt64Atomics(),
             {"LocalSize 64 1 1", "WorkgroupMemoryExplicitLayoutKHR", "Aliased", "wave64_shared"});

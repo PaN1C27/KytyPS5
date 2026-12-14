@@ -404,7 +404,11 @@ uint32_t ConstantI32(EmitterState& state, int32_t value) {
 }
 
 uint32_t ConstantF32(EmitterState& state, uint32_t bits) {
-	return state.builder.Constant(spv::OpConstant, TypeF32(state), bits);
+	const auto id = state.builder.Constant(spv::OpConstant, TypeF32(state), bits);
+	if ((bits & 0x7fffffffu) == 0u || (bits & 0x7f800000u) != 0u) {
+		state.known_non_denorm_f32.insert(id);
+	}
+	return id;
 }
 
 uint32_t ConstantF32Value(EmitterState& state, float value) {
@@ -758,7 +762,7 @@ void DefineModule(EmitterState& state) {
 			state.wave64_shared_is_block = true;
 			const auto array = state.builder.DecoratedType(
 			    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}},
-			    TypeU32(state), ConstantU32(state, 66u));
+			    TypeU32(state), ConstantU32(state, 132u));
 			const auto block = state.builder.DecoratedType(
 			    spv::OpTypeStruct,
 			    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, state.wave64_shared_offset}},
@@ -770,7 +774,7 @@ void DefineModule(EmitterState& state) {
 			                            spv::DecorationAliased);
 		} else {
 			state.wave64_shared_variable = state.builder.DefineGlobalVariable(
-			    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 66u),
+			    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 132u),
 			    spv::StorageClassWorkgroup);
 		}
 		state.builder.AddName(state.wave64_shared_variable, "wave64_shared");

@@ -22,7 +22,7 @@ public:
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 
 private:
-	static constexpr uint32_t DescriptorSetBatch = 32;
+	static constexpr uint32_t DescriptorSetBatch = 16;
 
 	struct Batch {
 		std::array<vk::DescriptorSet, DescriptorSetBatch> sets {};

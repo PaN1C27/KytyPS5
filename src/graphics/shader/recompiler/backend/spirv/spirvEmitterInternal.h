@@ -140,6 +140,7 @@ struct EmitterState {
 	bool                                             wave64_shared_is_block  = false;
 	uint32_t                                         wave64_shared_offset    = 0;
 	uint32_t                                         wave64_shared_variable  = 0;
+	uint32_t                                         wave64_bank_variable    = 0;
 	uint32_t                                         wave64_ballot_function  = 0;
 	uint32_t                                         wave64_cond_any_function = 0;
 	uint32_t                                         wave64_cond_all_function = 0;
@@ -147,7 +148,9 @@ struct EmitterState {
 	uint32_t                                         wave64_readfirstlane_u32_function = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
+	std::vector<uint32_t>                           memory_dword_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
+	std::vector<uint32_t>                           memory_dword_sizes;
 	std::vector<uint32_t>                           memory_strides;
 	std::vector<uint32_t>                           memory_invalid_formats;
 	uint32_t                                         bda_pagetable_variable  = 0;
@@ -209,6 +212,8 @@ struct EmitterState {
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
 	std::unordered_map<const IR::Inst*, IndirectResourcePlan> indirect_plans;
+	std::unordered_set<uint32_t>                              known_non_denorm_f32;
+	std::unordered_map<uint32_t, uint32_t>                    current_block_flushed_f32;
 };
 
 uint32_t TypeVoid(EmitterState& state);
@@ -238,6 +243,7 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 
 inline void EmitLabel(EmitterState& state, uint32_t label) {
 	state.current_label = label;
+	state.current_block_flushed_f32.clear();
 	state.builder.AddFunction(spv::OpLabel, label);
 	if (state.debug_source != 0 && state.current_block != nullptr) {
 		// Source lines encode the containing native block's byte offset plus one.
@@ -448,6 +454,7 @@ struct Wave64HelperNeeds {
 
 Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state);
 void              EmitWave64Barrier(EmitterState& state);
+uint32_t          EmitAcquireWave64Bank(EmitterState& state);
 uint32_t          Wave64SharedElementPointer(EmitterState& state, uint32_t index);
 void              DefineWave64WorkgroupHelpers(EmitterState& state);
 
@@ -487,6 +494,7 @@ struct MemoryResourceAccess {
 	uint32_t              descriptor_index = 0;
 	uint32_t              length           = 0;
 	uint32_t              byte_offset      = 0;
+	uint32_t              dword_offset     = 0;
 	uint32_t              stride           = 0;
 	uint32_t              invalid_format   = 0;
 	uint32_t              element_bits     = 32;

@@ -45,6 +45,9 @@ public:
 	void FlushUploads(CommandBuffer& buffer);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
+	// Re-binds the heap descriptor set after an incompatible push-constant layout disturbed it.
+	void BindSet(vk::CommandBuffer command, vk::PipelineBindPoint bind_point,
+	             vk::PipelineLayout layout) const;
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
