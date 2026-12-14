@@ -148,11 +148,34 @@ struct GraphicContext {
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
+	void                   TrimImagePool(uint64_t target_bytes = 0);
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
 
 private:
+	struct ImagePoolKey {
+		vk::Format           format     = vk::Format::eUndefined;
+		vk::ImageType        image_type = vk::ImageType::e2D;
+		vk::Extent3D         extent     = {1, 1, 1};
+		uint32_t             mip_levels = 1;
+		uint32_t             layers     = 1;
+		uint32_t             samples    = 1;
+		vk::ImageUsageFlags  usage      = {};
+		vk::ImageCreateFlags flags      = {};
+		vk::ImageTiling      tiling     = vk::ImageTiling::eOptimal;
+
+		bool operator==(const ImagePoolKey&) const = default;
+	};
+	struct PooledImage {
+		ImagePoolKey  key;
+		vk::Image     image      = nullptr;
+		VmaAllocation allocation = nullptr;
+		uint64_t      bytes      = 0;
+	};
+	static constexpr size_t   kMaxPooledImages     = 32;
+	static constexpr uint64_t kMaxPooledImageBytes = 256ull * 1024 * 1024;
+
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;
@@ -160,6 +183,9 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	                                    m_image_format_properties;
+	std::mutex                          m_image_pool_mutex;
+	std::vector<PooledImage>            m_image_pool;
+	uint64_t                            m_image_pool_bytes = 0;
 	std::unique_ptr<DeviceCheckpoint[]> m_device_checkpoints;
 	std::atomic<uint64_t>               m_device_checkpoint_next {0};
 	std::atomic<bool>                   m_fault_logged {false};
@@ -186,7 +212,8 @@ struct VulkanImage {
 	vk::Image                     image       = nullptr;
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;
-	VmaAllocation                allocation = nullptr;
+	VmaAllocation                 allocation  = nullptr;
+	bool                          poolable    = false;
 };
 
 

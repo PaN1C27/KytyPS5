@@ -1378,6 +1378,95 @@ void TestQueryRegionDirtyState() {
   Release(memory);
 }
 
+void TestFusedGpuWriteUploadRange() {
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(4);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto size = page_size * 4;
+
+  // Cold CPU-dirty pages transitioning directly to GPU-written must emit ONE Protect(NoAccess)
+  // syscall instead of two (ReadOnly + NoAccess), leaving write+access watchers balanced.
+  ResetProtectionLog();
+  uint32_t ranges = 0;
+  bool uploaded = false;
+  tracker.ForEachGpuWriteUploadRange(
+      address, size,
+      [&](uint64_t start, uint64_t bytes) noexcept {
+        Check(start == address && bytes == size,
+              "fused GPU-write upload did not emit exact CPU-dirty range");
+        ranges++;
+      },
+      [&]() noexcept {
+        Check(Protection(memory) == PAGE_NOACCESS &&
+                  Protection(memory + page_size * 3) == PAGE_NOACCESS,
+              "fused GPU-write upload did not arm NoAccess before upload_func");
+        uploaded = true;
+      });
+  Check(ranges == 1 && uploaded && g_protection_calls == 1 &&
+            !tracker.IsRegionCpuModified(address, size) &&
+            tracker.IsRegionGpuModified(address, size) &&
+            Protection(memory) == PAGE_NOACCESS,
+        "fused GPU-write upload did not coalesce protection into 1 NoAccess call");
+
+  // Unmarking GPU modified must drop access_watchers back to 0 (PAGE_READONLY) without underflow,
+  // and marking CPU modified must drop write_watchers back to 0 (writable).
+  tracker.UnmarkRegionAsGpuModified(address, size);
+  Check(!tracker.IsRegionGpuModified(address, size) &&
+            !tracker.IsRegionCpuModified(address, size) &&
+            Protection(memory) == PAGE_READONLY,
+        "unmarking fused GPU-write pages did not restore PAGE_READONLY");
+  tracker.MarkRegionAsCpuModified(address, size);
+  Check(tracker.IsRegionCpuModified(address, size) && IsWritable(memory),
+        "restoring CPU ownership after fused GPU-write failed");
+  Release(memory);
+}
+
+void TestBatchedCpuUploadSlices() {
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(6);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto total = page_size * 6;
+
+  // Protect all 6 pages first (PAGE_READONLY), then dirty pages 0, 2, and 4 only.
+  tracker.ForEachUploadRange(address, total, false,
+                             [](uint64_t, uint64_t) noexcept {},
+                             []() noexcept {});
+  tracker.MarkRegionAsCpuModified(address + page_size * 0, page_size);
+  tracker.MarkRegionAsCpuModified(address + page_size * 2, page_size);
+  tracker.MarkRegionAsCpuModified(address + page_size * 4, page_size);
+
+  const std::array<std::pair<uint64_t, uint64_t>, 3> slices{{
+      {address + page_size * 0, page_size},
+      {address + page_size * 2, page_size},
+      {address + page_size * 4, page_size},
+  }};
+  std::vector<std::tuple<size_t, uint64_t, uint64_t>> emitted;
+  ResetProtectionLog();
+  tracker.ForEachCpuUploadSlices(
+      slices, [&](size_t tag, uint64_t start, uint64_t bytes) noexcept {
+        emitted.emplace_back(tag, start, bytes);
+      });
+  // Pages 1 and 3 are already PAGE_READONLY, so PageManager coalesces 0..4 into ONE syscall!
+  Check(g_protection_calls == 1 && emitted.size() == 3 &&
+            std::get<0>(emitted[0]) == 0 && std::get<1>(emitted[0]) == address &&
+            std::get<0>(emitted[1]) == 1 &&
+            std::get<1>(emitted[1]) == address + page_size * 2 &&
+            std::get<0>(emitted[2]) == 2 &&
+            std::get<1>(emitted[2]) == address + page_size * 4 &&
+            !tracker.IsRegionCpuModified(address, total) &&
+            Protection(memory) == PAGE_READONLY &&
+            Protection(memory + page_size * 2) == PAGE_READONLY &&
+            Protection(memory + page_size * 4) == PAGE_READONLY,
+        "batched CPU upload slices did not coalesce VirtualProtect or preserve slice tags");
+
+  tracker.MarkRegionAsCpuModified(address, total);
+  Release(memory);
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1418,6 +1507,8 @@ int main(int argc, char **argv) {
   TestFullRegionGpuUnmarkBatching();
   TestAsyncDownloadWriteBackTracking();
   TestQueryRegionDirtyState();
+  TestFusedGpuWriteUploadRange();
+  TestBatchedCpuUploadSlices();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

@@ -7,10 +7,13 @@
 #include "graphics/host_gpu/regionManager.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -141,6 +144,67 @@ public:
 				               manager->lock.unlock();
 			               });
 		}
+	}
+
+	// Fused CPU->GPU write upload path: transitions CPU-dirty pages directly to NoAccess
+	// (write_watchers+1, access_watchers+1) in a single PageManager pass before upload_func.
+	// Callers must read guest bytes from the backing store (from_backing = true) inside upload_func.
+	template <typename RangeFunc, typename UploadFunc>
+	void ForEachGpuWriteUploadRange(uint64_t vaddr, uint64_t size, RangeFunc&& range_func,
+	                                UploadFunc&& upload_func) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
+		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			manager->lock.lock();
+			manager->PrepareGpuWriteRange(offset, bytes, range_func);
+		});
+		upload_func();
+		Iterate<false>(vaddr, size,
+		               [](RegionManager* manager, uint64_t, uint64_t) { manager->lock.unlock(); });
+	}
+
+	// Batched read-only CPU-dirty upload path for ascending ranges: coalesces region locks
+	// and PageManager::UpdatePageWatchersForRegion calls per TRACKER_REGION_SIZE region.
+	template <typename EmitRange>
+	void ForEachCpuUploadSlices(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+	                            EmitRange&&                                    emit_range) {
+		static_assert(std::is_nothrow_invocable_v<EmitRange&, size_t, uint64_t, uint64_t>);
+		if (ranges.empty()) {
+			return;
+		}
+		std::array<RegionManager::CpuUploadSlice, 64> batch;
+		size_t                                        batch_count  = 0;
+		uint64_t                                      batch_region = UINT64_MAX;
+		const auto                                    flush_batch  = [&] {
+			if (batch_count == 0) {
+				return;
+			}
+			auto* manager = m_regions[batch_region].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				manager = GetOrCreateRegion(batch_region);
+			}
+			manager->ForEachCpuModifiedRanges(std::span(batch.data(), batch_count), emit_range);
+			batch_count = 0;
+		};
+		for (size_t i = 0; i < ranges.size(); ++i) {
+			const auto [vaddr, size] = ranges[i];
+			ValidateRange(vaddr, size);
+			uint64_t remaining = size;
+			uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+			uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+			while (remaining != 0) {
+				const auto bytes = std::min(TRACKER_REGION_SIZE - offset, remaining);
+				if (batch_count != 0 && (index != batch_region || batch_count == batch.size())) {
+					flush_batch();
+				}
+				batch_region         = index;
+				batch[batch_count++] = {offset, bytes, i};
+				remaining -= bytes;
+				offset = 0;
+				++index;
+			}
+		}
+		flush_batch();
 	}
 
 private:

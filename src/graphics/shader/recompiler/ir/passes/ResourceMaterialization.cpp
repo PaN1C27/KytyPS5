@@ -786,10 +786,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = program.material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
-	std::unordered_map<DescriptorValue, uint32_t, DescriptorValueHash> candidate_map;
+	std::optional<std::unordered_map<DescriptorValue, uint32_t, DescriptorValueHash>> candidate_map;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
-		if (candidate_map.empty()) {
+		if (!candidate_map.has_value()) {
 			const auto found =
 			    std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
 			const auto ordinal =
@@ -800,16 +800,17 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				child.indirect_root = resource_index;
 				specializations.push_back(child);
 				if (descriptors.size() - children_begin == 16u) {
-					candidate_map.reserve(32u);
+					candidate_map.emplace();
+					candidate_map->reserve(32u);
 					for (uint32_t idx = 0; idx < 16u; ++idx) {
-						candidate_map.emplace(descriptors[children_begin + idx], idx + 1u);
+						candidate_map->emplace(descriptors[children_begin + idx], idx + 1u);
 					}
 				}
 			}
 			return ordinal;
 		}
 		const auto next_ordinal = static_cast<uint32_t>(descriptors.size() - children_begin + 1u);
-		const auto [it, inserted] = candidate_map.try_emplace(candidate, next_ordinal);
+		const auto [it, inserted] = candidate_map->try_emplace(candidate, next_ordinal);
 		if (inserted) {
 			descriptors.push_back(candidate);
 			auto child          = root_resource;
@@ -2309,6 +2310,9 @@ bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& run
 	auto& reads = snapshot.specialization_reads;
 	if (program.source_reads.empty()) {
 		reads.clear();
+		if (capture_reads && reads.capacity() < 64u) {
+			reads.reserve(64u);
+		}
 	} else {
 		reads = program.source_reads;
 	}

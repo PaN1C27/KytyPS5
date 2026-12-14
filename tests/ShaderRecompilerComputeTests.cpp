@@ -2474,6 +2474,89 @@ public:
       create.usage = vk::ImageUsageFlagBits::eTransferSrc |
                      vk::ImageUsageFlagBits::eTransferDst;
     }
+
+    // Verify recycled VulkanImage backing pool reuse and TrimImagePool release.
+    {
+      vk::ImageCreateInfo pool_create{};
+      pool_create.flags = vk::ImageCreateFlagBits::eMutableFormat;
+      pool_create.imageType = vk::ImageType::e2D;
+      pool_create.format = vk::Format::eR32Sfloat;
+      pool_create.extent = {64, 64, 1};
+      pool_create.mipLevels = 1;
+      pool_create.arrayLayers = 1;
+      pool_create.samples = vk::SampleCountFlagBits::e1;
+      pool_create.tiling = vk::ImageTiling::eOptimal;
+      pool_create.usage = vk::ImageUsageFlagBits::eTransferSrc |
+                          vk::ImageUsageFlagBits::eTransferDst |
+                          vk::ImageUsageFlagBits::eSampled |
+                          vk::ImageUsageFlagBits::eStorage;
+      pool_create.initialLayout = vk::ImageLayout::eUndefined;
+
+      VulkanImage pooled;
+      Require(name, "pool create 1", graphics.CreateImage(pool_create, pooled),
+              "failed to create poolable image");
+      const vk::Image first_handle = pooled.image;
+      pooled.state = {vk::PipelineStageFlagBits2::eTransfer,
+                      vk::AccessFlagBits2::eTransferWrite,
+                      vk::ImageLayout::eGeneral};
+      graphics.DeleteImage(pooled);
+      Require(name, "pool delete 1", pooled.image == nullptr && pooled.allocation == nullptr,
+              "DeleteImage did not clear handles when pooling");
+
+      Require(name, "pool reuse", graphics.CreateImage(pool_create, pooled),
+              "failed to reuse pooled image");
+      Require(name, "pool handle reused and state reset",
+              pooled.image == first_handle &&
+                  pooled.state.layout == vk::ImageLayout::eUndefined &&
+                  pooled.state.access_mask == vk::AccessFlags2{} &&
+                  pooled.subresource_states.empty(),
+              "expected identical VkImage handle reuse with fresh layout state");
+      graphics.DeleteImage(pooled);
+      graphics.TrimImagePool(0);
+
+      Require(name, "pool create after trim", graphics.CreateImage(pool_create, pooled),
+              "failed to allocate fresh image after TrimImagePool");
+      graphics.DeleteImage(pooled);
+      graphics.TrimImagePool(0);
+    }
+
+    // Verify O(1) SRT clean-backing cache occupancy tracking & selective invalidation.
+    {
+      namespace IR = ShaderRecompiler::IR;
+      constexpr uint64_t epoch = 0x55aa1234ull;
+      alignas(16) std::array<uint32_t, 16> backing_a{};
+      alignas(16) std::array<uint32_t, 16> backing_b{};
+      backing_a[0] = 0x11223344u;
+      backing_b[0] = 0x55667788u;
+      constexpr uint64_t guest_a = 0x000010000000ull;
+      constexpr uint64_t guest_b = 0x000020000000ull;
+      IR::InvalidateSrtCleanBackingAll();
+      IR::PopulateSrtCleanBackingSlotForEpoch(epoch, guest_a, guest_a + 64u,
+                                              reinterpret_cast<uint64_t>(backing_a.data()));
+      IR::PopulateSrtCleanBackingSlotForEpoch(epoch, guest_b, guest_b + 64u,
+                                              reinterpret_cast<uint64_t>(backing_b.data()));
+      uint32_t out = 0;
+      Require(name, "srt clean cache initial hits",
+              IR::TryReadSrtCleanBacking(epoch, guest_a, std::span(&out, 1)) && out == 0x11223344u &&
+                  IR::TryReadSrtCleanBacking(epoch, guest_b, std::span(&out, 1)) && out == 0x55667788u,
+              "expected clean-backing cache hits after populate");
+      // Disjoint range outside [min, max] must leave both entries intact.
+      IR::InvalidateSrtCleanBackingRange(0x000030000000ull, 0x1000000ull);
+      Require(name, "srt clean cache disjoint invalidate",
+              IR::TryReadSrtCleanBacking(epoch, guest_a, std::span(&out, 1)) && out == 0x11223344u &&
+                  IR::TryReadSrtCleanBacking(epoch, guest_b, std::span(&out, 1)) && out == 0x55667788u,
+              "disjoint invalidation should not evict cached entries");
+      // Large (>= 4 MiB) range overlapping guest_a only must evict guest_a and preserve guest_b.
+      IR::InvalidateSrtCleanBackingRange(guest_a - 0x200000ull, 0x800000ull);
+      Require(name, "srt clean cache large selective invalidate",
+              !IR::TryReadSrtCleanBacking(epoch, guest_a, std::span(&out, 1)) &&
+                  IR::TryReadSrtCleanBacking(epoch, guest_b, std::span(&out, 1)) && out == 0x55667788u,
+              "large selective invalidation should evict only overlapping guest_a");
+      IR::InvalidateSrtCleanBackingAll();
+      Require(name, "srt clean cache full clear",
+              !IR::TryReadSrtCleanBacking(epoch, guest_b, std::span(&out, 1)),
+              "full invalidation should clear remaining entry");
+    }
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -17414,6 +17497,81 @@ public:
                 !context.CanBindSpeculativeSnapshot(plan, snapshot, spec, true),
                 "speculative written buffer overlapping GPU-modified image must be rejected");
       });
+
+      // Test 5b: A node deferred during m_control_phase == 1 (state == 4) must be reset to 0 when
+      // m_control_phase transitions to 0 so descriptors sharing that node still materialize cleanly.
+      {
+        IR::Program shared_prog;
+        shared_prog.stage = ShaderType::Compute;
+        shared_prog.srt_plan_complete = true;
+        shared_prog.resource_tracking_complete = true;
+        shared_prog.user_data_count = 1u;
+
+        auto *s_entry = shared_prog.blocks.emplace_back(
+            shared_prog.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+        s_entry->id = 0u;
+        auto *s_spec = shared_prog.blocks.emplace_back(
+            shared_prog.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+        s_spec->id = 1u;
+        auto *s_end = shared_prog.blocks.emplace_back(
+            shared_prog.block_storage.emplace_back(std::make_unique<IR::Block>()).get());
+        s_end->id = 2u;
+
+        shared_prog.memory_info.push_back({.kind = IR::ResourceKind::ScalarAddress});
+        const uint64_t shared_ctrl_addr = base + 0x24000u;
+        auto &sc_addr = s_entry->AppendNewInst(
+            IR::ValueOpcode::GetAddressResource,
+            {IR::Value(static_cast<uint32_t>(shared_ctrl_addr)),
+             IR::Value(static_cast<uint32_t>(shared_ctrl_addr >> 32u))});
+        auto &sc_val = s_entry->AppendNewInst(
+            IR::ValueOpcode::LoadAddressU32,
+            {IR::Value(&sc_addr), IR::Value(0u), IR::Value(0u), IR::Value(true)});
+        sc_val.SetFlags(IR::MemoryFlags{.index = 0u});
+        auto &sc_cond = s_entry->AppendNewInst(IR::ValueOpcode::INotEqual32,
+                                               {IR::Value(&sc_val), IR::Value(0u)});
+        s_entry->SetCondition(IR::Value(&sc_cond));
+        s_entry->terminator.kind = TerminatorKind::ConditionalBranch;
+        s_entry->terminator.true_block = s_spec;
+        s_entry->terminator.false_block = s_end;
+        s_spec->terminator.kind = TerminatorKind::Branch;
+        s_spec->terminator.true_block = s_end;
+        s_end->terminator.kind = TerminatorKind::Return;
+
+        // Descriptor source 0 (used in s_spec) reuses sc_val as NumRecords (word 2).
+        IR::DescriptorSource ds_shared;
+        ds_shared.dword_count = 4u;
+        ds_shared.dwords = {
+            IR::Value(static_cast<uint32_t>(base)),
+            IR::Value(static_cast<uint32_t>((base >> 32u) & 0xffffu) | (4u << 16u)),
+            IR::Value(&sc_val),
+            IR::Value((static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u) | 0x0facu),
+        };
+        shared_prog.descriptor_sources.push_back(ds_shared);
+        shared_prog.info.buffers.push_back({.source = 0u, .max_byte_extent = 4u, .written = false});
+        shared_prog.memory_info.push_back({.kind = IR::ResourceKind::Buffer, .resource = 0u});
+        auto &sh = s_spec->AppendNewInst(IR::ValueOpcode::GetBufferResource,
+                                         {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)}, 0u);
+        auto &sl = s_spec->AppendNewInst(
+            IR::ValueOpcode::LoadBufferU32,
+            {IR::Value(&sh), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(true)});
+        sl.SetFlags(IR::MemoryFlags{.index = 1u});
+
+        auto shared_plan = IR::ExtractResourcePlan(shared_prog);
+        context.GetGpu().SendCommandSync([&] {
+          const uint32_t count_val = 0x40u;
+          context.GetBufferCache().WriteData(shared_ctrl_addr, &count_val, sizeof(count_val));
+          const std::array<uint32_t, 1> ud{0u};
+          IR::SrtRuntime runtime{.user_data = ud};
+          std::vector<uint32_t> flat;
+          bool deferred = false;
+          IR::DescriptorValue desc{};
+          Require(name, "deferred control node reset for descriptor phase",
+                  IR::WalkSrt(shared_plan, runtime, flat, nullptr, &deferred) && deferred &&
+                      IR::WalkedActiveSpeculative(shared_plan, 0u) &&
+                      IR::WalkedDescriptor(shared_plan, 0u, desc) && desc.dwords[2] == count_val,
+                  "expected deferred control node to reset from state 4 and evaluate in descriptor phase");
+        });
+      }
     }
 
     // Test 6: Exact-page GPU-dirty ImageHeap::Refresh downloads only the dirty table page and

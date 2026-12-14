@@ -1591,7 +1591,24 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 		return true;
 	}
 
-	auto& cache = m_context.GetTextureCache();
+	auto& cache    = m_context.GetTextureCache();
+	bool  full_dst = false;
+	{
+		const auto&    src_img = cache.GetImage(src.image_id);
+		const auto&    dst_img = cache.GetImage(dst.image_id);
+		const uint32_t src_w =
+		    std::max(src_img.backing.extent.width >> src.desc.view_info.base_level, 1u);
+		const uint32_t src_h =
+		    std::max(src_img.backing.extent.height >> src.desc.view_info.base_level, 1u);
+		full_dst = dst_img.backing.mip_levels == 1u && dst_img.backing.layers == 1u &&
+		           dst.desc.view_info.base_level == 0u && dst.desc.view_info.base_layer == 0u &&
+		           src_w >= dst_img.backing.extent.width &&
+		           src_h >= dst_img.backing.extent.height;
+	}
+	cache.UpdateImage(src.image_id);
+	if (!full_dst) {
+		cache.UpdateImage(dst.image_id);
+	}
 	cache.MarkGpuWritten(dst.image_id);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
