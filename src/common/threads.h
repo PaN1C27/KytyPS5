@@ -23,6 +23,23 @@ int GetThreadIdUnique();
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 int ReserveCoreForCurrentThread();
+// Pins background helper threads to efficiency cores on hybrid Windows CPUs when enough P- and
+// E-core threads are available; no-op on uniform CPUs, non-Windows, or when KYTY_BG_ECORES=0.
+void BindBackgroundToEfficiencyCores();
+// RAII guard registering the calling thread with Windows MMCSS (avrt.dll) for low-latency
+// scheduling (e.g. "Games", "Pro Audio"). Passing nullptr or running on non-Windows is a no-op.
+class MmcssGuard {
+public:
+	explicit MmcssGuard(const char* task_name, bool time_critical = false);
+	~MmcssGuard();
+
+	KYTY_CLASS_NO_COPY(MmcssGuard);
+
+private:
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	void* m_handle = nullptr;
+#endif
+};
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.
 void RestoreProcessAffinity();

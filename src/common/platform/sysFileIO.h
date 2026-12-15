@@ -19,6 +19,9 @@ struct sys_dir_entry_t {
 
 void        SysFileRead(void* data, uint32_t size, sys_file_t& f,
                         uint32_t* bytes_read = nullptr); // NOLINT(google-runtime-references)
+bool        SysFileReadAt(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
+                          uint32_t* bytes_read = nullptr); // NOLINT(google-runtime-references)
+bool        SysFileCanReadAt(const sys_file_t& f);
 void        SysFileWrite(const void* data, uint32_t size, sys_file_t& f,
                          uint32_t* bytes_written = nullptr); // NOLINT(google-runtime-references)
 // The open functions return nullptr on failure.

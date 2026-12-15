@@ -2,9 +2,12 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/logging/log.h"
+#include "common/stallWatchdog.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <cinttypes>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 
@@ -58,8 +61,36 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
-	if (result != vk::Result::eSuccess) {
+	Common::StallWatchdog::ScopedWait  stall_guard(Common::StallWatchdog::WaitKind::GpuSemaphore,
+	                                               tick);
+
+	constexpr uint64_t kWaitSliceNs = 1'000'000'000ULL;
+	uint32_t           elapsed_secs = 0;
+	for (;;) {
+		const auto result = m_graphics.device.waitSemaphores(&wait_info, kWaitSliceNs);
+		if (result == vk::Result::eSuccess) {
+			break;
+		}
+		if (result == vk::Result::eTimeout) {
+			++elapsed_secs;
+			uint64_t   counter   = 0;
+			const auto probe_res = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
+			if (probe_res == vk::Result::eErrorDeviceLost) {
+				m_graphics.LogDeviceFaultInfo();
+				EXIT("MasterSemaphore::Wait detected device lost after %us: tick=%" PRIu64
+				     " known_gpu_tick=%" PRIu64 "\n",
+				     elapsed_secs, tick, m_gpu_tick.load(std::memory_order_acquire));
+			}
+			if (elapsed_secs == 5) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "WARNING: MasterSemaphore::Wait still waiting after 5s "
+				    "(tick={}, known_gpu_tick={})\n",
+				    tick, m_gpu_tick.load(std::memory_order_acquire)));
+			} else if (elapsed_secs == 30) {
+				Common::StallWatchdog::DumpStallState("MasterSemaphore::Wait >30s");
+			}
+			continue;
+		}
 		if (result == vk::Result::eErrorDeviceLost) {
 			m_graphics.LogDeviceFaultInfo();
 		}

@@ -12,10 +12,15 @@
 #include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
+#include <mutex>
+#include <vector>
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
-	HANDLE handle;
+	HANDLE              handle    = INVALID_HANDLE_VALUE;
+	bool                read_only = false;
+	std::mutex          pool_mutex;
+	std::vector<HANDLE> read_pool;
 };
 
 // IWYU pragma: no_include <fileapi.h>
@@ -38,6 +43,67 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+bool SysFileCanReadAt(const sys_file_t& f) {
+	return f.read_only;
+}
+
+bool SysFileReadAt(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
+                   uint32_t* bytes_read) {
+	if (!f.read_only) {
+		return false;
+	}
+	if (size == 0) {
+		if (bytes_read != nullptr) {
+			*bytes_read = 0;
+		}
+		return true;
+	}
+	HANDLE h = INVALID_HANDLE_VALUE;
+	{
+		std::scoped_lock lock(f.pool_mutex);
+		if (!f.read_pool.empty()) {
+			h = f.read_pool.back();
+			f.read_pool.pop_back();
+		}
+	}
+	if (h == INVALID_HANDLE_VALUE) {
+		h = ReOpenFile(f.handle, GENERIC_READ, FILE_SHARE_POSIX, 0);
+		if (h == INVALID_HANDLE_VALUE) {
+			return false;
+		}
+	}
+
+	OVERLAPPED ov {};
+	ov.Offset     = static_cast<DWORD>(offset & 0xffffffffu);
+	ov.OffsetHigh = static_cast<DWORD>(offset >> 32u);
+	DWORD r       = 0;
+	bool  ok      = true;
+	if (ReadFile(h, data, size, &r, &ov) == 0) {
+		if (GetLastError() == ERROR_HANDLE_EOF) {
+			r = 0;
+		} else {
+			ok = false;
+		}
+	}
+
+	constexpr size_t MaxPooledReadHandles = 16;
+	bool             pooled               = false;
+	{
+		std::scoped_lock lock(f.pool_mutex);
+		if (ok && f.read_pool.size() < MaxPooledReadHandles) {
+			f.read_pool.push_back(h);
+			pooled = true;
+		}
+	}
+	if (!pooled) {
+		CloseHandle(h);
+	}
+	if (ok && bytes_read != nullptr) {
+		*bytes_read = r;
+	}
+	return ok;
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	DWORD w = 0;
 	WriteFile(f.handle, data, size, &w, nullptr);
@@ -47,13 +113,16 @@ void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* byte
 }
 
 static sys_file_t* OpenHostFile(const std::filesystem::path& file_name, DWORD access,
-                                DWORD disposition) {
+                                DWORD disposition, bool read_only = false) {
 	HANDLE handle = CreateFileW(file_name.c_str(), access, FILE_SHARE_POSIX, nullptr, disposition,
 	                            FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
-	return new sys_file_t {handle};
+	auto* f      = new sys_file_t();
+	f->handle    = handle;
+	f->read_only = read_only;
+	return f;
 }
 
 sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
@@ -61,7 +130,7 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
 }
 
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
-	return OpenHostFile(file_name, GENERIC_READ, OPEN_EXISTING);
+	return OpenHostFile(file_name, GENERIC_READ, OPEN_EXISTING, true);
 }
 
 sys_file_t* SysFileOpenW(const std::filesystem::path& file_name) {
@@ -74,6 +143,9 @@ sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 }
 
 void SysFileClose(sys_file_t* f) {
+	for (HANDLE h: f->read_pool) {
+		CloseHandle(h);
+	}
 	CloseHandle(f->handle);
 	delete f;
 }

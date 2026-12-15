@@ -203,17 +203,25 @@ public:
 	explicit operator bool() const { return !m_file.IsInvalid(); }
 	// Compresses `record` and appends it on the store thread, in call order.
 	void Append(std::vector<uint8_t>&& record);
-	void Post(Common::UniqueFunction<void>&& job);
+	void Post(Common::UniqueFunction<void>&& job, size_t queued_bytes = 0);
 	// Runs the queued jobs and stops the thread; jobs posted later never run. Safe to call again.
-	void Finish() { m_thread = {}; }
+	void Finish();
 
 private:
 	friend struct PipelineCacheTestAccess;
 
-	Common::File                             m_file;
-	std::mutex                               m_mutex;
-	std::condition_variable_any              m_ready;
-	std::queue<Common::UniqueFunction<void>> m_jobs;
+	struct QueuedJob {
+		Common::UniqueFunction<void> fn;
+		size_t                       bytes = 0;
+	};
+
+	Common::File                m_file;
+	std::mutex                  m_mutex;
+	std::condition_variable_any m_ready;
+	std::condition_variable_any m_space_available;
+	std::queue<QueuedJob>       m_jobs;
+	size_t                      m_queued_bytes = 0;
+	bool                        m_finishing    = false;
 	// Declared last, so it drains the queue and joins before the rest is destroyed.
 	std::jthread m_thread;
 };

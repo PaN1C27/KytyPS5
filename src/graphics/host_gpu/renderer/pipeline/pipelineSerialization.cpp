@@ -3,11 +3,13 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
@@ -112,37 +114,64 @@ void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const 
 
 ShaderStoreWriter::ShaderStoreWriter() {
 	m_thread = std::jthread([this](std::stop_token stop) {
+		Common::Thread::BindBackgroundToEfficiencyCores();
 		std::unique_lock lock(m_mutex);
 		// Once stop is requested the wait returns false only when the queue is empty.
 		while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
-			const auto job = std::move(m_jobs.front());
+			auto entry = std::move(m_jobs.front());
 			m_jobs.pop();
+			const size_t freed = entry.bytes;
+			m_queued_bytes     = m_queued_bytes >= freed ? m_queued_bytes - freed : 0;
+			if (freed != 0) {
+				m_space_available.notify_all();
+			}
 			lock.unlock();
-			job();
+			entry.fn();
 			lock.lock();
 		}
 	});
 }
 
-void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
-	Post([this, record = std::move(record)] {
-		std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
-		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
-		                                record.data(), record.size(), 3);
-		EXIT_IF(ZSTD_isError(size));
-		const Frame frame {.compressed_size = static_cast<uint32_t>(size),
-		                   .raw_size        = static_cast<uint32_t>(record.size()),
-		                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
-		std::memcpy(bytes.data(), &frame, sizeof(frame));
-		// A failed write leaves a partial record; the next run drops it and everything after it.
-		m_file.Write(bytes.data(), static_cast<uint32_t>(sizeof(Frame) + size));
-	});
-}
-
-void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
+void ShaderStoreWriter::Finish() {
 	{
 		std::scoped_lock lock(m_mutex);
-		m_jobs.push(std::move(job));
+		m_finishing = true;
+	}
+	m_space_available.notify_all();
+	m_thread = {};
+}
+
+void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
+	const size_t record_bytes = record.size();
+	Post(
+	    [this, record = std::move(record)] {
+		    std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
+		    const auto           size = ZSTD_compress(
+                bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame), record.data(),
+                record.size(), 3);
+		    EXIT_IF(ZSTD_isError(size));
+		    const Frame frame {.compressed_size = static_cast<uint32_t>(size),
+		                       .raw_size        = static_cast<uint32_t>(record.size()),
+		                       .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
+		    std::memcpy(bytes.data(), &frame, sizeof(frame));
+		    // A failed write leaves a partial record; the next run drops it and everything after it.
+		    m_file.Write(bytes.data(), static_cast<uint32_t>(sizeof(Frame) + size));
+	    },
+	    record_bytes);
+}
+
+void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job, size_t queued_bytes) {
+	constexpr size_t kMaxQueuedStoreBytes = 256ull * 1024 * 1024;
+	{
+		std::unique_lock lock(m_mutex);
+		if (queued_bytes != 0) {
+			m_space_available.wait(lock, [this, queued_bytes] {
+				return m_finishing || m_jobs.empty() ||
+				       m_queued_bytes + queued_bytes <= kMaxQueuedStoreBytes;
+			});
+		}
+		m_jobs.push(QueuedJob {std::move(job), queued_bytes});
+		m_queued_bytes += queued_bytes;
 	}
 	m_ready.notify_one();
 }
@@ -195,7 +224,48 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	{
+		std::atomic_size_t next   = 0;
+		const size_t       count  = jobs.size();
+		const auto         worker = [&](size_t worker_index) {
+			for (;;) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+				if (worker_index >= 1) {
+					constexpr DWORDLONG kPauseThreshold  = 2ull * 1024 * 1024 * 1024;
+					constexpr DWORDLONG kResumeThreshold = 3ull * 1024 * 1024 * 1024;
+					MEMORYSTATUSEX      mem {};
+					mem.dwLength = sizeof(mem);
+					if (GlobalMemoryStatusEx(&mem) != 0 &&
+					    (mem.ullAvailPhys < kPauseThreshold ||
+					     mem.ullAvailPageFile < kPauseThreshold)) {
+						while (next.load(std::memory_order_relaxed) < count) {
+							std::this_thread::sleep_for(std::chrono::milliseconds(50));
+							mem.dwLength = sizeof(mem);
+							if (GlobalMemoryStatusEx(&mem) == 0 ||
+							    (mem.ullAvailPhys >= kResumeThreshold &&
+							     mem.ullAvailPageFile >= kResumeThreshold)) {
+								break;
+							}
+						}
+					}
+				}
+#else
+				(void)worker_index;
+#endif
+				const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+				if (i >= count) {
+					break;
+				}
+				jobs[i]();
+			}
+		};
+		std::vector<std::jthread> helpers;
+		const size_t              workers = std::min(count, Common::ParallelThreads());
+		for (size_t w = 1; w < workers; ++w) {
+			helpers.emplace_back([&, w] { worker(w); });
+		}
+		worker(0);
+	}
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });

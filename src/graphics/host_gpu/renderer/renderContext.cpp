@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/stallWatchdog.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
@@ -23,9 +24,13 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	m_driver_cache_trimmer.Start(graphics.physical_device_properties.vendorID);
+	Common::StallWatchdog::Start();
 }
 
 RenderContext::~RenderContext() {
+	Common::StallWatchdog::Stop();
+	m_driver_cache_trimmer.Stop();
 	ShutdownGpu();
 	m_command_scheduler.Shutdown();
 }

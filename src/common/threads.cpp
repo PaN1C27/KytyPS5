@@ -1,11 +1,15 @@
 #include "common/threads.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <tuple>
 
@@ -87,6 +91,180 @@ constexpr DWORD KYTY_CS_SPIN_COUNT = 4000;
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
+#ifndef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+#define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
+#endif
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
+#endif
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
+struct AvrtApi {
+	using SetFn    = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+	using RevertFn = BOOL(WINAPI*)(HANDLE);
+	using PrioFn   = BOOL(WINAPI*)(HANDLE, int);
+
+	SetFn    set    = nullptr;
+	RevertFn revert = nullptr;
+	PrioFn   prio   = nullptr;
+};
+
+static const AvrtApi& GetAvrtApi() {
+	static const AvrtApi api = [] {
+		AvrtApi out;
+		if (HMODULE mod = LoadLibraryW(L"avrt.dll")) {
+			out.set = reinterpret_cast<AvrtApi::SetFn>(
+			    GetProcAddress(mod, "AvSetMmThreadCharacteristicsW"));
+			out.revert = reinterpret_cast<AvrtApi::RevertFn>(
+			    GetProcAddress(mod, "AvRevertMmThreadCharacteristics"));
+			out.prio = reinterpret_cast<AvrtApi::PrioFn>(
+			    GetProcAddress(mod, "AvSetMmThreadPriority"));
+		}
+		return out;
+	}();
+	return api;
+}
+
+static void ConfigureWindowsProcessScheduling() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		const char* eco_env       = std::getenv("KYTY_DISABLE_ECOQOS");
+		const bool  disable_eco   = (eco_env == nullptr || std::strcmp(eco_env, "0") != 0);
+		auto        apply_mask    = [](ULONG mask) -> bool {
+            PROCESS_POWER_THROTTLING_STATE state {};
+            state.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            state.ControlMask = mask;
+            state.StateMask   = 0;
+            return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
+                                         sizeof(state)) != 0;
+		};
+		if (disable_eco) {
+			if (!apply_mask(PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+			                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)) {
+				(void)apply_mask(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+				(void)apply_mask(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+			}
+		} else {
+			(void)apply_mask(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+		}
+
+		using TimePeriodFn = UINT(WINAPI*)(UINT);
+		static TimePeriodFn s_time_end_period = nullptr;
+		if (HMODULE winmm = LoadLibraryW(L"winmm.dll")) {
+			auto begin_fn = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+			auto end_fn   = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm, "timeEndPeriod"));
+			if (begin_fn != nullptr && end_fn != nullptr && begin_fn(1) == 0) {
+				s_time_end_period = end_fn;
+				std::atexit([] {
+					if (s_time_end_period != nullptr) {
+						s_time_end_period(1);
+					}
+				});
+			}
+		}
+	});
+}
+
+static std::array<uint64_t, 64> QueryL3CacheSizesByLogicalProcessor() {
+	std::array<uint64_t, 64> l3_sizes {};
+	DWORD                    size = 0;
+	GetLogicalProcessorInformationEx(RelationCache, nullptr, &size);
+	if (size == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+		return l3_sizes;
+	}
+	std::vector<uint8_t> buffer(size);
+	if (GetLogicalProcessorInformationEx(
+	        RelationCache,
+	        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &size) == 0) {
+		return l3_sizes;
+	}
+	for (DWORD offset = 0; offset + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= size;) {
+		const auto& entry =
+		    *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(&buffer[offset]);
+		if (entry.Size == 0) {
+			break;
+		}
+		if (entry.Relationship == RelationCache && entry.Cache.Level == 3) {
+			const WORD group_count = entry.Cache.GroupCount != 0 ? entry.Cache.GroupCount : 1;
+			for (WORD g = 0; g < group_count; ++g) {
+				const GROUP_AFFINITY& ga =
+				    (entry.Cache.GroupCount != 0) ? entry.Cache.GroupMasks[g] : entry.Cache.GroupMask;
+				if (ga.Group != 0) {
+					continue;
+				}
+				KAFFINITY mask = ga.Mask;
+				for (uint32_t lp = 0; lp < 64 && mask != 0; ++lp, mask >>= 1) {
+					if ((mask & 1u) != 0) {
+						l3_sizes[lp] = std::max<uint64_t>(l3_sizes[lp], entry.Cache.CacheSize);
+					}
+				}
+			}
+		}
+		offset += entry.Size;
+	}
+	return l3_sizes;
+}
+
+static const std::vector<ULONG>& GetBackgroundEfficiencyCpuSets() {
+	static const std::vector<ULONG> e_sets = []() -> std::vector<ULONG> {
+		DWORD_PTR process_mask = 0;
+		DWORD_PTR system_mask  = 0;
+		if (GetActiveProcessorGroupCount() != 1 ||
+		    GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0) {
+			return {};
+		}
+		ULONG size = 0;
+		GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+		if (size == 0) {
+			return {};
+		}
+		std::vector<uint8_t> buffer(size);
+		if (GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()),
+		                               size, &size, GetCurrentProcess(), 0) == 0) {
+			return {};
+		}
+		using CpuSet = decltype(SYSTEM_CPU_SET_INFORMATION::CpuSet);
+		std::vector<const CpuSet*> available;
+		BYTE                       min_eff = 255;
+		BYTE                       max_eff = 0;
+		for (ULONG offset = 0; offset < size;) {
+			const auto& entry =
+			    *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(&buffer[offset]);
+			offset += entry.Size;
+			if (entry.Type != CpuSetInformation ||
+			    (entry.CpuSet.Allocated != 0 && entry.CpuSet.AllocatedToTargetProcess == 0)) {
+				continue;
+			}
+			if (entry.CpuSet.Group != 0 || entry.CpuSet.LogicalProcessorIndex >= 64 ||
+			    (process_mask & (DWORD_PTR {1} << entry.CpuSet.LogicalProcessorIndex)) == 0) {
+				continue;
+			}
+			available.push_back(&entry.CpuSet);
+			min_eff = std::min(min_eff, entry.CpuSet.EfficiencyClass);
+			max_eff = std::max(max_eff, entry.CpuSet.EfficiencyClass);
+		}
+		if (available.empty() || min_eff == max_eff) {
+			return {};
+		}
+		std::vector<ULONG> e_ids;
+		size_t             p_count = 0;
+		for (const auto* set: available) {
+			if (set->EfficiencyClass == min_eff) {
+				e_ids.push_back(set->Id);
+			} else {
+				++p_count;
+			}
+		}
+		if (e_ids.size() < 4 || p_count < 4) {
+			return {};
+		}
+		return e_ids;
+	}();
+	return e_sets;
+}
+
 // High-resolution waitable timers need Windows 10 1803, the floor MapViewOfFile3 already sets.
 static void SleepHighResolution100ns(uint64_t units_100ns) {
 	if (units_100ns == 0) {
@@ -156,10 +334,14 @@ static int ReserveCore() {
 	if (cores.count() < 8) {
 		return -1;
 	}
-	// Highest efficiency, then scheduling class, then the last core; core 0 serves interrupts.
-	const auto* best = *std::ranges::max_element(sets, {}, [](const CpuSet* set) {
-		return std::tuple(set->EfficiencyClass, set->SchedulingClass, set->CoreIndex);
-	});
+	// Prefer cores in the largest L3 cache domain (e.g. 3D V-Cache CCD on dual-CCD X3D CPUs),
+	// then highest efficiency, scheduling class, and last core; core 0 serves interrupts.
+	const auto  l3_sizes = QueryL3CacheSizesByLogicalProcessor();
+	const auto* best     = *std::ranges::max_element(sets, {}, [&l3_sizes](const CpuSet* set) {
+        const uint64_t l3 =
+            set->LogicalProcessorIndex < l3_sizes.size() ? l3_sizes[set->LogicalProcessorIndex] : 0;
+        return std::tuple(l3, set->EfficiencyClass, set->SchedulingClass, set->CoreIndex);
+    });
 
 	std::vector<ULONG> reserved;
 	std::vector<ULONG> others;
@@ -192,7 +374,9 @@ static std::thread::id g_main_thread;
 
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
-#ifdef __linux__
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	ConfigureWindowsProcessScheduling();
+#elif defined(__linux__)
 	GetCoreReservation();
 #endif
 }
@@ -235,6 +419,62 @@ int Thread::ReserveCoreForCurrentThread() {
 	                                                                                   : -1;
 #else
 	return -1;
+#endif
+}
+
+void Thread::BindBackgroundToEfficiencyCores() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* env = std::getenv("KYTY_BG_ECORES");
+	if (env != nullptr && std::strcmp(env, "0") == 0) {
+		return;
+	}
+	const auto& e_sets = GetBackgroundEfficiencyCpuSets();
+	if (!e_sets.empty()) {
+		(void)SetThreadSelectedCpuSets(GetCurrentThread(), e_sets.data(),
+		                               static_cast<ULONG>(e_sets.size()));
+		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	}
+#endif
+}
+
+Thread::MmcssGuard::MmcssGuard(const char* task_name, bool time_critical) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (task_name == nullptr || task_name[0] == '\0') {
+		return;
+	}
+	const auto& api = GetAvrtApi();
+	if (api.set == nullptr || api.revert == nullptr) {
+		return;
+	}
+	wchar_t wide_name[64] {};
+	size_t  i = 0;
+	for (; i + 1 < std::size(wide_name) && task_name[i] != '\0'; ++i) {
+		wide_name[i] = static_cast<wchar_t>(static_cast<unsigned char>(task_name[i]));
+	}
+	wide_name[i]    = L'\0';
+	DWORD task_idx  = 0;
+	m_handle        = api.set(wide_name, &task_idx);
+	if (m_handle != nullptr && time_critical) {
+		// AVRT_PRIORITY_CRITICAL = 2
+		if (api.prio == nullptr || api.prio(m_handle, 2) == 0) {
+			(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+		}
+	}
+#else
+	(void)task_name;
+	(void)time_critical;
+#endif
+}
+
+Thread::MmcssGuard::~MmcssGuard() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (m_handle != nullptr) {
+		const auto& api = GetAvrtApi();
+		if (api.revert != nullptr) {
+			(void)api.revert(m_handle);
+		}
+		m_handle = nullptr;
+	}
 #endif
 }
 

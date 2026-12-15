@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -458,6 +459,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
+	Common::Thread::MmcssGuard gpu_mmcss("Games");
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
@@ -1196,6 +1198,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();
+	m_renderer.GetRenderExecutor().FlushPendingIndirectDispatches(command);
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
@@ -1204,10 +1207,12 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
 	GetScheduler().Flush();
+	Common::StallWatchdog::NotifyFrameProgress();
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
+	m_renderer.GetRenderExecutor().FlushPendingIndirectDispatches(command);
 	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
@@ -1216,6 +1221,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
+	Common::StallWatchdog::NotifyFrameProgress();
 }
 
 bool GuestGpu::IsGpuThread() noexcept {
