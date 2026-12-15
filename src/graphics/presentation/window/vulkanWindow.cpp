@@ -403,6 +403,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
 	                   vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
 	                   vk::PhysicalDeviceRayQueryFeaturesKHR,
+	                   vk::PhysicalDeviceRayTracingPipelineFeaturesKHR,
 	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
 	                   vk::PhysicalDeviceFaultFeaturesEXT>
@@ -410,7 +411,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
-	       acceleration_structure, ray_query, cooperative_matrix, float8, device_fault] = supported;
+	       acceleration_structure, ray_query, ray_tracing_pipeline, cooperative_matrix, float8,
+	       device_fault] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
@@ -463,6 +465,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		supported.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		supported.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
+	const bool ray_tracing_pipeline_ext =
+	    ray_query_extensions &&
+	    HasExtension(available_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+	if (ray_tracing_pipeline_ext) {
+		add(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+	} else {
+		supported.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
+	}
 	// FSR's ML upscalers run on cooperative matrices.
 	const bool fsr = Fsr::Enabled();
 	if (!fsr || !add(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
@@ -481,6 +491,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
 	const bool ray_query_enabled =
 	    acceleration_structure.accelerationStructure && ray_query.rayQuery;
+	const bool ray_traversal_primitive_culling_enabled =
+	    ray_query_enabled && ray_tracing_pipeline_ext &&
+	    ray_tracing_pipeline.rayTraversalPrimitiveCulling == VK_TRUE;
 	if (!barycentric_supported) {
 		Log::WriteToConsoleAndLog(
 		    "WARNING: Your GPU is not fully supported (fragmentShaderBarycentric is unavailable). "
@@ -544,7 +557,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
 	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
 	graphics.maintenance8_enabled             = maintenance8.maintenance8;
-	graphics.ray_query_enabled                = ray_query_enabled;
+	graphics.ray_query_enabled                       = ray_query_enabled;
+	graphics.ray_traversal_primitive_culling_enabled = ray_traversal_primitive_culling_enabled;
 	// A coarser alignment rounds the range up past the guest's last byte.
 	graphics.robust_buffer_access_enabled =
 	    robustness2.robustBufferAccess2 &&
@@ -616,6 +630,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
+	LOGF("Vulkan ray traversal primitive culling: %s\n",
+	     ray_traversal_primitive_culling_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
@@ -664,7 +680,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    feedback_layout, feedback_dynamic, provoking_vertex, image_atomic_int64, maintenance8,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
-	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
+	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE},
+	    vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {.rayTraversalPrimitiveCulling = VK_TRUE},
+	    cooperative_matrix, float8,
 	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE},
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
@@ -716,6 +734,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
+	}
+	if (!ray_traversal_primitive_culling_enabled) {
+		create.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
 	}
 
 	Aftermath::InitializeBeforeDeviceCreate(graphics.physical_device_properties.vendorID);

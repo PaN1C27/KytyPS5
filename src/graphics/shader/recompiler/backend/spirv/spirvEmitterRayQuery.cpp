@@ -129,24 +129,59 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 			                           ConstantF32(s, 0x7f800000u));
 			traced            = Binary(s, spv::OpLogicalAnd, b, traced, finite);
 		}
-		// Normalize Trinity/Vulkan ray flags so mutually exclusive combinations never reach Vulkan.
-		const auto raw_flags = Binary(s, spv::OpBitwiseAnd, u, ctx.Arg(inst, 8), ConstantU32(s, 0xf7u));
-		const auto no_opaque = Binary(s, spv::OpINotEqual, b,
-		                              Binary(s, spv::OpBitwiseAnd, u, raw_flags, ConstantU32(s, 2u)),
-		                              ConstantU32(s, 0u));
-		const auto flags =
-		    Select(s, u, no_opaque, Binary(s, spv::OpBitwiseAnd, u, raw_flags, ConstantU32(s, ~1u)),
-		           raw_flags);
-		const auto both_bits = [&](uint32_t bits) {
-			return Binary(s, spv::OpIEqual, b,
-			              Binary(s, spv::OpBitwiseAnd, u, flags, ConstantU32(s, bits)),
-			              ConstantU32(s, bits));
-		};
-		const auto conflict = Binary(
-		    s, spv::OpLogicalOr, b,
-		    Binary(s, spv::OpLogicalOr, b, both_bits(0x30u), both_bits(0xc0u)),
-		    Binary(s, spv::OpLogicalOr, b, both_bits(0x41u), both_bits(0x82u)));
-		traced = Binary(s, spv::OpLogicalAnd, b, traced, Unary(s, spv::OpLogicalNot, b, conflict));
+		// All BLASes mirrored by RayTracing contain triangle geometry only (zero procedural AABBs).
+		// Setting RayFlagsSkipAABBsKHR (0x200) when supported lets RT hardware take the
+		// triangle-only traversal fast path.
+		const uint32_t skip_aabbs_mask =
+		    s.profile.ray_traversal_primitive_culling
+		        ? static_cast<uint32_t>(spv::RayFlagsSkipAABBsKHRMask)
+		        : 0u;
+		uint32_t   ray_flags_id = 0;
+		const auto flags_arg    = inst.Arg(8).Resolve();
+		if (flags_arg.IsImmediate() && flags_arg.GetType() == IR::Type::U32) {
+			// Normalize compile-time constant Trinity/Vulkan ray flags statically so
+			// OpRayQueryInitializeKHR receives a constant RayFlags operand for compiler/HW
+			// specialization. Invalid rays still cull all instances via cullMask = 0.
+			uint32_t norm_flags = flags_arg.U32() & 0xf7u;
+			if ((norm_flags & 2u) != 0u) {
+				norm_flags &= ~1u;
+			}
+			const bool has_conflict =
+			    ((norm_flags & 0x30u) == 0x30u) || ((norm_flags & 0xc0u) == 0xc0u) ||
+			    ((norm_flags & 0x41u) == 0x41u) || ((norm_flags & 0x82u) == 0x82u);
+			if (has_conflict) {
+				traced       = ConstantBool(s, false);
+				ray_flags_id = ConstantU32(s, skip_aabbs_mask);
+			} else {
+				ray_flags_id = ConstantU32(s, norm_flags | skip_aabbs_mask);
+			}
+		} else {
+			// Normalize dynamic Trinity/Vulkan ray flags so mutually exclusive combinations never
+			// reach Vulkan.
+			const auto raw_flags =
+			    Binary(s, spv::OpBitwiseAnd, u, ctx.Arg(inst, 8), ConstantU32(s, 0xf7u));
+			const auto no_opaque = Binary(
+			    s, spv::OpINotEqual, b,
+			    Binary(s, spv::OpBitwiseAnd, u, raw_flags, ConstantU32(s, 2u)), ConstantU32(s, 0u));
+			const auto flags = Select(
+			    s, u, no_opaque, Binary(s, spv::OpBitwiseAnd, u, raw_flags, ConstantU32(s, ~1u)),
+			    raw_flags);
+			const auto both_bits = [&](uint32_t bits) {
+				return Binary(s, spv::OpIEqual, b,
+				              Binary(s, spv::OpBitwiseAnd, u, flags, ConstantU32(s, bits)),
+				              ConstantU32(s, bits));
+			};
+			const auto conflict = Binary(
+			    s, spv::OpLogicalOr, b,
+			    Binary(s, spv::OpLogicalOr, b, both_bits(0x30u), both_bits(0xc0u)),
+			    Binary(s, spv::OpLogicalOr, b, both_bits(0x41u), both_bits(0x82u)));
+			traced = Binary(s, spv::OpLogicalAnd, b, traced, Unary(s, spv::OpLogicalNot, b, conflict));
+			const auto flags_with_skip =
+			    skip_aabbs_mask != 0u
+			        ? Binary(s, spv::OpBitwiseOr, u, flags, ConstantU32(s, skip_aabbs_mask))
+			        : flags;
+			ray_flags_id = Select(s, u, traced, flags_with_skip, ConstantU32(s, skip_aabbs_mask));
+		}
 		for (auto& value: ray) {
 			value = Select(s, f, traced, value, zero);
 		}
@@ -159,8 +194,7 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
 		                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
 		                             LoadContext(s, ContextAddress(s), 16, TypeU64(s), 8));
-		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
-		                      Select(s, u, traced, flags, ConstantU32(s, 0u)),
+		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure, ray_flags_id,
 		                      Select(s, u, traced, ctx.Arg(inst, 7), ConstantU32(s, 0u)),
 		                      vector(0), zero, vector(3), ray[6]);
 	});

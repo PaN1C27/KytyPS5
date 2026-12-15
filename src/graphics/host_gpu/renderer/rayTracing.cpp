@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 
 #include "common/alignment.h"
+#include "common/logging/log.h"
 #include "gpu_blit_shaders/gpu_bvh_mirror_spv.h"
 #include "gpu_blit_shaders/gpu_bvh_walk_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -13,9 +14,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <cinttypes>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <span>
+#include <string>
 
 namespace Libs::Graphics {
 namespace {
@@ -27,16 +31,28 @@ constexpr uint32_t PairUpdated  = 2;
 constexpr uint32_t PairRebuilt  = 4;
 constexpr uint32_t PairTrinity  = 8;  // Format 10 Trinity BVH8 pair.
 constexpr uint32_t PairEmpty    = 16; // Trinity BVH8 pair with zero triangles.
-constexpr uint32_t PairClean    = 32; // Trinity BVH8 pair unchanged since last verification.
+constexpr uint32_t PairClean      = 32; // Trinity BVH8 pair unchanged since last verification.
+constexpr uint32_t PairInlineWalk = 64; // Trinity BVH8 reshaped pair: same-call walk + build.
 // The base BLAS root link: node 4, the first after the header, as an FP16 or FP32 box (kind 4 or 5).
-constexpr uint32_t RootLink     = 4u << 3 | 4u;
-constexpr uint32_t StateAbsent  = 1; // The job met a page no buffer backs.
-constexpr uint32_t GroupSize    = 64;
-constexpr uint64_t TriangleSize = 36;
+constexpr uint32_t RootLink                  = 4u << 3 | 4u;
+constexpr uint32_t StateAbsent               = 1; // The job met a page no buffer backs.
+constexpr uint32_t GroupSize                 = 64;
+constexpr uint64_t TriangleSize              = 36;
+constexpr uint32_t InitialTrinityTriCapacity = 1024;
+constexpr uint32_t InitialTrinityBoxCapacity = 256;
 
 constexpr auto BuildInput = vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR;
 constexpr auto BlasFlags  = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
                             vk::BuildAccelerationStructureFlagBitsKHR::eAllowUpdate;
+constexpr auto ReshapedBlasFlags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild;
+
+uint32_t ReshapedCapacity(uint32_t count, uint32_t existing) {
+	if (existing >= count && existing >= 64u) {
+		return existing;
+	}
+	const uint32_t wanted = std::max<uint32_t>(count + (count >> 1) + 64u, 64u);
+	return static_cast<uint32_t>(std::bit_ceil(uint64_t {wanted}));
+}
 
 struct Parameters {
 	uint64_t          tlas;
@@ -92,7 +108,7 @@ struct GpuPair {
 	uint32_t          tri_capacity;
 	uint32_t          geometry;
 	uint32_t          flags;
-	uint32_t          _pad;
+	uint32_t          walk_index;
 };
 static_assert(sizeof(GpuPair) == 88);
 
@@ -237,10 +253,18 @@ RayTracing::RayTracing(RenderContext& context)
 	                                        "create BVH walk pipeline");
 	m_pipeline      = CreateComputePipeline(m_graphics.device, GPU_BVH_MIRROR_SPV, m_layout,
 	                                        "create BVH mirror pipeline");
+	if (const char* diag = std::getenv("KYTY_RT_DIAG");
+	    diag != nullptr && diag[0] != '\0' && std::strcmp(diag, "0") != 0) {
+		m_diag_enabled = true;
+		LOGF("KYTY_RT_DIAG: enabled\n");
+	}
 	m_context.RegisterRayTracing(this);
 }
 
 RayTracing::~RayTracing() {
+	if (m_diag_enabled) {
+		LogDiagSummary("shutdown");
+	}
 	m_context.UnregisterRayTracing(this);
 	const auto device = m_graphics.device;
 	for (const auto& pair: m_pairs) {
@@ -294,6 +318,7 @@ void RayTracing::Create(Structure& structure,
 	structure.address        = m_graphics.device.getAccelerationStructureAddressKHR(&address);
 	structure.build_scratch  = sizes.buildScratchSize;
 	structure.update_scratch = sizes.updateScratchSize;
+	structure.build_flags    = flags;
 	structure.capacity       = capacities.empty() ? 0u : capacities[0];
 	structure.capacity2      = capacities.size() > 1 ? capacities[1] : 0u;
 	structure.geometry_count = static_cast<uint32_t>(geometries.size());
@@ -314,6 +339,7 @@ void RayTracing::Retire(Structure& structure) {
 		});
 		structure.handle         = nullptr;
 		structure.address        = 0;
+		structure.build_flags    = {};
 		structure.capacity       = 0;
 		structure.capacity2      = 0;
 		structure.geometry_count = 0;
@@ -354,8 +380,42 @@ void RayTracing::OnUntrackedWrite() {
 	m_untracked_write.store(true, std::memory_order_release);
 }
 
+void RayTracing::LogDiagSummary(const char* tag) const {
+	LOGF("KYTY_RT_DIAG[%s]: prepare=%" PRIu64 " reuse=%" PRIu64 " full=%" PRIu64
+	     " skip_busy=%" PRIu64 " area_wait=%" PRIu64 " | valid=%" PRIu64 " invalid=%" PRIu64
+	     " max_streak=%" PRIu64 " | untracked=%" PRIu64 " tracked=%" PRIu64
+	     " dirtied_tlas=%" PRIu64 " dirtied_pair=%" PRIu64 " | builds=%" PRIu64
+	     " updates=%" PRIu64 " walks=%" PRIu64 " inline_walks=%" PRIu64
+	     " inline_overflows=%" PRIu64 " walk_resize=%" PRIu64 " walk_absent=%" PRIu64
+	     " walk_malformed=%" PRIu64 " | gc=%" PRIu64 " evict_tlas=%" PRIu64
+	     " evict_pair=%" PRIu64 " drop_area=%" PRIu64 " | tlases=%zu pairs=%zu\n",
+	     tag, m_diag.prepare_calls, m_diag.fast_reuse_hits, m_diag.full_mirror_runs,
+	     m_diag.readback_skipped_busy, m_diag.area_wait_stalls, m_diag.valid_readbacks,
+	     m_diag.invalid_readbacks, m_diag.max_invalid_streak, m_diag.untracked_writes_drained,
+	     m_diag.tracked_writes_drained, m_diag.tracked_tlases_dirtied,
+	     m_diag.tracked_pairs_dirtied, m_diag.blas_builds, m_diag.blas_updates,
+	     m_diag.walk_dispatches, m_diag.inline_walks, m_diag.inline_walk_overflows,
+	     m_diag.walk_resizes, m_diag.walk_absent, m_diag.walk_malformed, m_diag.gc_passes,
+	     m_diag.gc_tlases_evicted, m_diag.gc_pairs_evicted, m_diag.gc_areas_dropped,
+	     m_tlases.size(), m_pairs.size());
+	LOGF("KYTY_RT_DIAG[%s] inv_reasons: tlas_fail=%" PRIu64 " tlas_overflow=%" PRIu64
+	     " missing=%" PRIu64 " unready_walk=%" PRIu64 " unready_malformed=%" PRIu64
+	     " unready_unwalked=%" PRIu64 " unready_other=%" PRIu64 " ps_absent=%" PRIu64
+	     " ps_malformed=%" PRIu64 " links=%" PRIu64 " topo=%" PRIu64 " geom=%" PRIu64
+	     " geom_unk=%" PRIu64 " unmirrorable_or_absent=%" PRIu64 "\n",
+	     tag, m_diag.inv_tlas_walk_fail, m_diag.inv_tlas_slot_overflow, m_diag.inv_missing_pairs,
+	     m_diag.inv_used_unready_walking, m_diag.inv_used_unready_malformed,
+	     m_diag.inv_used_unready_not_walked, m_diag.inv_used_unready_other,
+	     m_diag.inv_used_ps_absent, m_diag.inv_used_ps_malformed, m_diag.inv_used_links_mismatch,
+	     m_diag.inv_used_topo_mismatch, m_diag.inv_used_geom_mismatch, m_diag.inv_used_geom_unknown,
+	     m_diag.inv_unmirrorable_or_tlas_absent);
+}
+
 void RayTracing::DrainMemoryWrites() {
 	if (m_untracked_write.exchange(false, std::memory_order_acq_rel)) {
+		if (m_diag_enabled) {
+			++m_diag.untracked_writes_drained;
+		}
 		{
 			std::lock_guard lock(m_dirty_mutex);
 			m_pending_writes = {};
@@ -387,12 +447,18 @@ void RayTracing::DrainMemoryWrites() {
 	if (pending.Empty()) {
 		return;
 	}
+	if (m_diag_enabled) {
+		++m_diag.tracked_writes_drained;
+	}
 	for (auto& [addr, top]: m_tlases) {
 		if (!top.trinity || top.dirty) {
 			continue;
 		}
 		if (top.byte_size == 0 || pending.Intersects(addr, top.byte_size)) {
 			top.dirty = true;
+			if (m_diag_enabled) {
+				++m_diag.tracked_tlases_dirtied;
+			}
 			if (addr == m_last_prepared_tlas) {
 				m_last_prepared_tlas = 0;
 			}
@@ -406,10 +472,16 @@ void RayTracing::DrainMemoryWrites() {
 			if (pending.Intersects(pair.blas_range_begin, pair.blas_range_size)) {
 				pair.dirty           = true;
 				m_last_prepared_tlas = 0;
+				if (m_diag_enabled) {
+					++m_diag.tracked_pairs_dirtied;
+				}
 			}
 		} else if (!(pair.walked && !pair.malformed && pair.opaque_count == 0 &&
 		             pair.nonopaque_count == 0 && pair.box_count == 0)) {
 			pair.dirty = true;
+			if (m_diag_enabled) {
+				++m_diag.tracked_pairs_dirtied;
+			}
 		}
 	}
 }
@@ -436,8 +508,165 @@ void RayTracing::Apply(Area& area) {
 	const auto* data = area.buffer->Mapped().data();
 	Context     context {};
 	std::memcpy(&context, data, sizeof(context));
+	if (m_diag_enabled) {
+		if (context.valid != 0) {
+			++m_diag.valid_readbacks;
+			m_diag.invalid_streak = 0;
+		} else {
+			++m_diag.invalid_readbacks;
+			++m_diag.invalid_streak;
+			if (m_diag.invalid_streak > m_diag.max_invalid_streak) {
+				m_diag.max_invalid_streak = m_diag.invalid_streak;
+			}
+			bool        classified = false;
+			std::string reasons;
+			std::string detail;
+			uint32_t    detail_count = 0;
+			const auto  add_reason   = [&](const char* r) {
+				if (!reasons.empty()) {
+					reasons += ',';
+				}
+				reasons += r;
+				classified = true;
+			};
+			if (context.instances == ~0u) {
+				++m_diag.inv_tlas_walk_fail;
+				add_reason("tlas_fail");
+			} else if (context.instances > area.instance_slots) {
+				++m_diag.inv_tlas_slot_overflow;
+				add_reason("tlas_overflow");
+			}
+			if (context.missing_count > 0) {
+				++m_diag.inv_missing_pairs;
+				add_reason("missing");
+			}
+			bool r_walk = false, r_malf = false, r_unw = false, r_oth = false;
+			bool r_abs = false, r_pmalf = false, r_lnk = false, r_topo = false;
+			bool r_geom = false, r_gunk = false;
+			for (size_t i = 0; i < area.diag_pairs.size(); ++i) {
+				PairState ps {};
+				std::memcpy(&ps, data + layout.pair_states + sizeof(ps) * i, sizeof(ps));
+				if (ps.used == 0) {
+					continue;
+				}
+				const auto& snap        = area.diag_pairs[i];
+				const bool  empty       = (snap.flags & PairEmpty) != 0;
+				const bool  clean       = (snap.flags & PairClean) != 0;
+				const bool  inline_walk = (snap.flags & PairInlineWalk) != 0;
+				const char* pwhy        = nullptr;
+				if (inline_walk) {
+					WalkResult wr {};
+					if (snap.walk_index < area.walks.size()) {
+						std::memcpy(&wr, data + layout.walk_results + sizeof(wr) * snap.walk_index,
+						            sizeof(wr));
+					}
+					if (!snap.has_structure) {
+						r_oth = true;
+						pwhy  = "inline_no_as";
+					} else if ((wr.fail & StateAbsent) != 0) {
+						r_abs = true;
+						pwhy  = "inline_walk_absent";
+					} else if (wr.fail != 0) {
+						r_malf = true;
+						pwhy   = "inline_walk_malf";
+					} else if (wr.count > snap.inline_cap0 || wr.nonopaque > snap.inline_cap2 ||
+					           wr.boxes > snap.box_capacity) {
+						r_oth = true;
+						pwhy  = "inline_overflow";
+					} else if ((ps.fail & StateAbsent) != 0) {
+						r_abs = true;
+						pwhy  = "ps_absent";
+					} else if (ps.fail != 0) {
+						r_pmalf = true;
+						pwhy    = "ps_malformed";
+					}
+				} else if (!empty && !snap.has_structure) {
+					if (snap.walking) {
+						r_walk = true;
+						pwhy   = "unready_walk";
+					} else if (snap.malformed) {
+						r_malf = true;
+						pwhy   = "unready_malformed";
+					} else if (!snap.walked) {
+						r_unw = true;
+						pwhy  = "unready_unwalked";
+					} else {
+						r_oth = true;
+						pwhy  = "unready_other";
+					}
+				} else if (!clean) {
+					if ((ps.fail & StateAbsent) != 0) {
+						r_abs = true;
+						pwhy  = "ps_absent";
+					} else if (ps.fail != 0) {
+						r_pmalf = true;
+						pwhy    = "ps_malformed";
+					} else if (ps.links != snap.links) {
+						r_lnk = true;
+						pwhy  = "links";
+					} else if (!empty && ps.topology != snap.topology) {
+						r_topo = true;
+						pwhy   = "topo";
+					} else if (!empty && (snap.flags & PairUpdated) == 0) {
+						if ((snap.flags & PairGeometry) != 0) {
+							if (ps.geometry != snap.geometry) {
+								r_geom = true;
+								pwhy   = "geom";
+							}
+						} else {
+							r_gunk = true;
+							pwhy   = "geom_unk";
+						}
+					}
+				}
+				if (pwhy != nullptr && detail_count < 4 && m_diag.invalid_samples_logged < 48) {
+					char buf[256];
+					std::snprintf(
+					    buf, sizeof(buf),
+					    " p[%zu]{addr=0x%" PRIx64 " root=0x%x o=%u no=%u box=%u cap=%u/%u f=0x%x "
+					    "dwmbad=%u%u%u%u%u%u psf=0x%x why=%s}",
+					    i, snap.blas_address, snap.root, snap.opaque_count, snap.nonopaque_count,
+					    snap.box_count, snap.tri_capacity, snap.box_capacity, snap.flags,
+					    snap.dynamic ? 1u : 0u, snap.walked ? 1u : 0u, snap.walking ? 1u : 0u,
+					    snap.built ? 1u : 0u, snap.active ? 1u : 0u, snap.dirty ? 1u : 0u,
+					    ps.fail, pwhy);
+					detail += buf;
+					++detail_count;
+				}
+			}
+			if (r_walk) { ++m_diag.inv_used_unready_walking; add_reason("unready_walk"); }
+			if (r_malf) { ++m_diag.inv_used_unready_malformed; add_reason("unready_malformed"); }
+			if (r_unw) { ++m_diag.inv_used_unready_not_walked; add_reason("unready_unwalked"); }
+			if (r_oth) { ++m_diag.inv_used_unready_other; add_reason("unready_other"); }
+			if (r_abs) { ++m_diag.inv_used_ps_absent; add_reason("ps_absent"); }
+			if (r_pmalf) { ++m_diag.inv_used_ps_malformed; add_reason("ps_malformed"); }
+			if (r_lnk) { ++m_diag.inv_used_links_mismatch; add_reason("links"); }
+			if (r_topo) { ++m_diag.inv_used_topo_mismatch; add_reason("topo"); }
+			if (r_geom) { ++m_diag.inv_used_geom_mismatch; add_reason("geom"); }
+			if (r_gunk) { ++m_diag.inv_used_geom_unknown; add_reason("geom_unk"); }
+			if (!classified) {
+				++m_diag.inv_unmirrorable_or_tlas_absent;
+				reasons = "unmirrorable_or_tlas_absent";
+			}
+			if (m_diag.invalid_samples_logged < 48) {
+				++m_diag.invalid_samples_logged;
+				LOGF("KYTY_RT_DIAG invalid #%" PRIu64 " serial=%" PRIu64 " streak=%" PRIu64
+				     " tlas=0x%" PRIx64 " inst=%u/%u miss=%u walks=%zu reasons=[%s]%s\n",
+				     m_diag.invalid_readbacks, area.serial, m_diag.invalid_streak, area.tlas,
+				     context.instances, area.instance_slots, context.missing_count,
+				     area.walks.size(), reasons.c_str(), detail.c_str());
+			}
+		}
+		if ((m_diag.valid_readbacks + m_diag.invalid_readbacks) % 64 == 0) {
+			LogDiagSummary("periodic");
+		}
+	}
+	area.diag_pairs.clear();
 	// Instance counts past the device limit keep the mirror invalid.
-	bool       any_change = context.valid == 0 || context.missing_count > 0 || !area.walks.empty();
+	const bool area_had_async_walks =
+	    std::ranges::any_of(area.walk_is_inline, [](uint8_t is_inline) { return is_inline == 0u; }) ||
+	    area.walk_is_inline.size() < area.walks.size();
+	bool       any_change = context.valid == 0 || context.missing_count > 0 || area_had_async_walks;
 	const auto it         = m_tlases.find(area.tlas);
 	if (it != m_tlases.end()) {
 		if (context.tlas_size != 0) {
@@ -507,6 +736,12 @@ void RayTracing::Apply(Area& area) {
 		const uint32_t total = pair.opaque_count + pair.nonopaque_count;
 		if (state.fail == 0) {
 			if (state.links != pair.links || (total > 0 && state.topology != pair.topology)) {
+				if (pair.rebuild_count < 255) {
+					++pair.rebuild_count;
+				}
+				if (pair.rebuild_count >= 2) {
+					pair.reshaped = true;
+				}
 				pair.walked         = false;
 				pair.built          = false;
 				pair.geometry_known = false;
@@ -521,6 +756,10 @@ void RayTracing::Apply(Area& area) {
 				any_change   = true;
 			}
 		} else if ((state.fail & StateAbsent) == 0) {
+			if (pair.rebuild_count < 255) {
+				++pair.rebuild_count;
+			}
+			pair.reshaped       = true;
 			pair.walked         = false;
 			pair.built          = false;
 			pair.geometry_known = false;
@@ -562,10 +801,13 @@ void RayTracing::Apply(Area& area) {
 	}
 	for (size_t walk = 0; walk < area.walks.size(); ++walk) {
 		const auto pair_index = area.walks[walk];
+		const bool is_inline  = walk < area.walk_is_inline.size() && area.walk_is_inline[walk] != 0u;
 		auto&      pair       = m_pairs[pair_index];
 		WalkResult result {};
 		std::memcpy(&result, data + layout.walk_results + sizeof(result) * walk, sizeof(result));
-		pair.walking = false;
+		if (!is_inline) {
+			pair.walking = false;
+		}
 		if (pair.trinity) {
 			bool state_used = true;
 			if (pair_index < area.pairs) {
@@ -573,13 +815,105 @@ void RayTracing::Apply(Area& area) {
 				std::memcpy(&ps, data + layout.pair_states + sizeof(ps) * pair_index, sizeof(ps));
 				state_used = ps.used != 0;
 			}
+			if (is_inline) {
+				const bool is_latest = area.serial == pair.update_serial;
+				if ((result.fail & StateAbsent) != 0) {
+					if (m_diag_enabled) {
+						++m_diag.walk_absent;
+					}
+					if (is_latest) {
+						pair.built = false;
+					}
+					pair.dirty = true;
+					any_change = true;
+					if (!state_used) {
+						pair.active = false;
+					}
+					continue;
+				}
+				if (result.fail != 0) {
+					if (m_diag_enabled) {
+						++m_diag.walk_malformed;
+					}
+					if (is_latest) {
+						pair.walked          = true;
+						pair.malformed       = true;
+						pair.built           = false;
+						pair.geometry_known  = false;
+						pair.opaque_count    = 0;
+						pair.nonopaque_count = 0;
+						pair.box_count       = 0;
+					}
+					if (!state_used) {
+						pair.active = false;
+					}
+					continue;
+				}
+				const bool fits = result.count <= pair.structure.capacity &&
+				                  result.nonopaque <= pair.structure.capacity2 &&
+				                  result.boxes <= pair.box_capacity;
+				if (!fits) {
+					if (m_diag_enabled) {
+						++m_diag.inline_walk_overflows;
+					}
+					pair.opaque_count    = std::max(pair.opaque_count, result.count);
+					pair.nonopaque_count = std::max(pair.nonopaque_count, result.nonopaque);
+					pair.box_count       = std::max(pair.box_count, result.boxes);
+					if (result.boxes > pair.box_capacity) {
+						pair.box_capacity = ReshapedCapacity(result.boxes, 0u);
+					}
+					pair.malformed = false;
+					pair.built     = false;
+					pair.dirty     = true;
+					any_change     = true;
+					continue;
+				}
+				uint64_t new_begin = pair.blas_address;
+				uint64_t new_size  = 0;
+				if (result.end_unit > result.first) {
+					new_begin = pair.blas_address + uint64_t {result.first} * 64ull;
+					new_size  = uint64_t {result.end_unit - result.first} * 64ull;
+				}
+				const bool range_grew =
+				    new_size != 0 &&
+				    (pair.blas_range_size == 0 || new_begin < pair.blas_range_begin ||
+				     new_begin + new_size > pair.blas_range_begin + pair.blas_range_size);
+				if (new_size != 0) {
+					m_context.ExpandRayTracingTrackedRange(new_begin, new_size);
+				}
+				if (is_latest) {
+					pair.walked           = true;
+					pair.malformed        = false;
+					pair.opaque_count     = result.count;
+					pair.nonopaque_count  = result.nonopaque;
+					pair.box_count        = result.boxes;
+					pair.links            = result.links;
+					pair.topology         = result.topology;
+					pair.blas_range_begin = new_begin;
+					pair.blas_range_size  = new_size;
+				}
+				if (range_grew) {
+					pair.dirty = true;
+					any_change = true;
+				}
+				continue;
+			}
+			if (pair.reshaped && area.serial < pair.update_serial) {
+				continue;
+			}
 			if ((result.fail & StateAbsent) != 0) {
+				if (m_diag_enabled) {
+					++m_diag.walk_absent;
+				}
 				if (!state_used) {
 					pair.active = false;
 				}
 				continue;
 			}
 			if (result.fail != 0) {
+				if (m_diag_enabled) {
+					++m_diag.walk_malformed;
+				}
 				pair.walked          = true;
 				pair.malformed       = true;
 				pair.built           = false;
@@ -594,6 +928,9 @@ void RayTracing::Apply(Area& area) {
 			}
 			const uint32_t total = result.count + result.nonopaque;
 			if (total > pair.tri_capacity || result.boxes > pair.box_capacity) {
+				if (m_diag_enabled) {
+					++m_diag.walk_resizes;
+				}
 				if (total > pair.tri_capacity) {
 					pair.tri_capacity =
 					    static_cast<uint32_t>(std::bit_ceil(std::max<uint64_t>(total, 64)));
@@ -654,6 +991,9 @@ void RayTracing::Apply(Area& area) {
 }
 
 vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
+	if (m_diag_enabled) {
+		++m_diag.prepare_calls;
+	}
 	if (m_scheduler.Active() && m_context.GetRenderExecutor().HasPendingIndirectDispatches()) {
 		m_context.GetRenderExecutor().FlushPendingIndirectDispatches(m_scheduler.Current());
 	}
@@ -675,18 +1015,30 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		});
 		if (!any_dirty_or_unready) {
 			top_it->second.used = true;
+			if (m_diag_enabled) {
+				++m_diag.fast_reuse_hits;
+			}
 			return m_last_prepared_state;
 		}
+	}
+	if (m_diag_enabled) {
+		++m_diag.full_mirror_runs;
 	}
 	// A TLAS with no readback in flight waits for an area, so calls over other TLASes cannot take
 	// every area from it.
 	const auto busy = [&](const Area& area) { return area.tick != 0 && area.tlas == tlas; };
 	if (m_areas[m_next_area].tick != 0 && std::ranges::none_of(m_areas, busy)) {
+		if (m_diag_enabled) {
+			++m_diag.area_wait_stalls;
+		}
 		m_scheduler.Wait(m_areas[m_next_area].tick);
 		Collect();
 	}
 	Area       unread;
 	const bool readback = m_areas[m_next_area].tick == 0;
+	if (m_diag_enabled && !readback) {
+		++m_diag.readback_skipped_busy;
+	}
 	auto&      area     = readback ? m_areas[m_next_area] : unread;
 	if (readback) {
 		m_next_area = (m_next_area + 1) % Areas;
@@ -737,7 +1089,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	std::vector<std::array<uint32_t, 2>> trinity_tri_chunks;
 	std::vector<std::array<uint32_t, 2>> box_chunks;
 	area.walks.clear();
+	area.walk_is_inline.clear();
 	area.verified.clear();
+	bool has_inline_walks = false;
+	bool has_async_walks  = false;
 	for (uint32_t index = 0; index < m_pairs.size(); ++index) {
 		auto& pair = m_pairs[index];
 		if (pair.trinity) {
@@ -748,6 +1103,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				    .blas         = ~0u,
 				    .root         = pair.root,
 				    .flags        = PairTrinity,
+				    .walk_index   = ~0u,
 				};
 				continue;
 			}
@@ -755,19 +1111,170 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				pair.malformed = false;
 				pair.walked    = false;
 			}
-			if (!pair.walked && !pair.walking) {
-				if (pair.tri_capacity != 0) {
-					Reserve(pair.tri_nodes, {}, 4ull * pair.tri_capacity);
-					Reserve(pair.triangles, BuildInput, TriangleSize * pair.tri_capacity);
+			if (pair.reshaped) {
+				const bool has_tracked_range =
+				    pair.blas_range_size != 0 ||
+				    (pair.walked && !pair.malformed && pair.opaque_count == 0 &&
+				     pair.nonopaque_count == 0 && pair.box_count == 0);
+				const bool clean_reshaped =
+				    !pair.malformed && !pair.dirty && pair.built && pair.walked &&
+				    has_tracked_range && pair.structure.handle != nullptr &&
+				    pair.structure.build_flags == ReshapedBlasFlags &&
+				    pair.tri_nodes != nullptr;
+				if (clean_reshaped) {
+					pairs[index] = {
+					    .structure    = pair.structure.address,
+					    .boxes        = pair.boxes ? pair.boxes->BufferDeviceAddress() : 0,
+					    .blas_address = pair.blas_address,
+					    .tri_nodes    = pair.tri_nodes->BufferDeviceAddress(),
+					    .triangles    = 0,
+					    .blas         = ~0u,
+					    .root         = pair.root,
+					    .first        = pair.structure.capacity,
+					    .count        = pair.structure.capacity2,
+					    .topology     = pair.topology,
+					    .links        = pair.links,
+					    .box_count    = pair.box_count,
+					    .box_capacity = pair.box_capacity,
+					    .tri_capacity = pair.tri_capacity,
+					    .geometry     = pair.geometry,
+					    .flags        = PairTrinity | PairClean,
+					    .walk_index   = ~0u,
+					};
+					continue;
 				}
-				if (pair.box_capacity != 0) {
-					Reserve(pair.boxes, {}, 4ull * pair.box_capacity);
+				if (pair.malformed) {
+					pairs[index] = {
+					    .structure    = 0,
+					    .boxes        = pair.boxes ? pair.boxes->BufferDeviceAddress() : 0,
+					    .blas_address = pair.blas_address,
+					    .tri_nodes    = pair.tri_nodes ? pair.tri_nodes->BufferDeviceAddress() : 0,
+					    .triangles    = 0,
+					    .blas         = ~0u,
+					    .root         = pair.root,
+					    .topology     = pair.topology,
+					    .links        = pair.links,
+					    .box_count    = pair.box_count,
+					    .box_capacity = pair.box_capacity,
+					    .tri_capacity = pair.tri_capacity,
+					    .geometry     = pair.geometry,
+					    .flags        = PairTrinity,
+					    .walk_index   = ~0u,
+					};
+					continue;
 				}
+				const bool has_reshaped_as = pair.structure.handle != nullptr &&
+				                             pair.structure.build_flags == ReshapedBlasFlags &&
+				                             pair.structure.geometry_count == 2u;
+				const uint32_t cap0 = ReshapedCapacity(
+				    pair.opaque_count, has_reshaped_as ? pair.structure.capacity : 0u);
+				const uint32_t cap2 = ReshapedCapacity(
+				    pair.nonopaque_count, has_reshaped_as ? pair.structure.capacity2 : 0u);
+				const uint32_t needed_tris = cap0 + cap2;
+				if (pair.tri_capacity < needed_tris) {
+					pair.tri_capacity =
+					    static_cast<uint32_t>(std::bit_ceil(std::max<uint64_t>(needed_tris, 64u)));
+				}
+				const uint32_t min_boxes = ReshapedCapacity(pair.box_count, pair.box_capacity);
+				if (pair.box_capacity < min_boxes) {
+					pair.box_capacity = min_boxes;
+				}
+				Reserve(pair.tri_nodes, {}, 4ull * pair.tri_capacity);
+				Reserve(pair.triangles, BuildInput, TriangleSize * pair.tri_capacity);
+				Reserve(pair.boxes, {}, 4ull * pair.box_capacity);
+				if (!has_reshaped_as || pair.structure.capacity < cap0 ||
+				    pair.structure.capacity2 < cap2) {
+					std::array<vk::AccelerationStructureGeometryKHR, 2> create_geos {
+					    TriangleGeometry(0, cap0, true),
+					    TriangleGeometry(0, cap2, false),
+					};
+					const std::array<uint32_t, 2> create_counts {cap0, cap2};
+					Create(pair.structure, create_geos,
+					       vk::AccelerationStructureTypeKHR::eBottomLevel, ReshapedBlasFlags,
+					       create_counts);
+				}
+				const uint32_t walk_idx = static_cast<uint32_t>(area.walks.size());
 				area.walks.push_back(index);
-				pair.walking = true;
+				area.walk_is_inline.push_back(1u);
+				has_inline_walks = true;
+
+				pair.built          = true;
+				pair.walked         = true;
+				pair.dirty          = false;
+				pair.update_serial  = serial;
+				pair.geometry_known = false;
+
+				const auto   tri_write_addr = pair.triangles->BufferDeviceAddress();
+				const size_t first_geo      = geometries.size();
+				const size_t first_range    = ranges.size();
+				geometries.push_back(TriangleGeometry(tri_write_addr, cap0, true));
+				ranges.push_back({cap0, 0, 0, 0});
+				const auto nonopaque_addr =
+				    tri_write_addr + TriangleSize * (pair.tri_capacity - cap2);
+				geometries.push_back(TriangleGeometry(nonopaque_addr, cap2, false));
+				ranges.push_back({cap2, 0, 0, 0});
+
+				vk::AccelerationStructureBuildGeometryInfoKHR info {};
+				info.type                      = vk::AccelerationStructureTypeKHR::eBottomLevel;
+				info.flags                     = ReshapedBlasFlags;
+				info.mode                      = vk::BuildAccelerationStructureModeKHR::eBuild;
+				info.srcAccelerationStructure  = nullptr;
+				info.dstAccelerationStructure  = pair.structure.handle;
+				info.geometryCount             = 2u;
+				info.pGeometries               = &geometries[first_geo];
+				info.scratchData.deviceAddress = scratch_size;
+				scratch_size +=
+				    Common::AlignUp(pair.structure.build_scratch, m_scratch_alignment);
+				builds.push_back(info);
+				range_pointers.push_back(&ranges[first_range]);
+				if (m_diag_enabled) {
+					++m_diag.blas_builds;
+					++m_diag.inline_walks;
+				}
+				for (uint32_t tri = 0; tri < cap0 + cap2; tri += GroupSize) {
+					trinity_tri_chunks.push_back({index, tri});
+				}
+				pairs[index] = {
+				    .structure    = pair.structure.address,
+				    .boxes        = pair.boxes->BufferDeviceAddress(),
+				    .blas_address = pair.blas_address,
+				    .tri_nodes    = pair.tri_nodes->BufferDeviceAddress(),
+				    .triangles    = tri_write_addr,
+				    .blas         = ~0u,
+				    .root         = pair.root,
+				    .first        = cap0,
+				    .count        = cap2,
+				    .topology     = pair.topology,
+				    .links        = pair.links,
+				    .box_count    = pair.box_count,
+				    .box_capacity = pair.box_capacity,
+				    .tri_capacity = pair.tri_capacity,
+				    .geometry     = pair.geometry,
+				    .flags        = PairTrinity | PairInlineWalk | PairUpdated,
+				    .walk_index   = walk_idx,
+				};
+				continue;
+			}
+			if (!pair.walked && !pair.walking) {
+				if (pair.tri_capacity == 0) {
+					pair.tri_capacity = InitialTrinityTriCapacity;
+				}
+				if (pair.box_capacity == 0) {
+					pair.box_capacity = InitialTrinityBoxCapacity;
+				}
+				Reserve(pair.tri_nodes, {}, 4ull * pair.tri_capacity);
+				Reserve(pair.boxes, {}, 4ull * pair.box_capacity);
+				area.walks.push_back(index);
+				area.walk_is_inline.push_back(0u);
+				has_async_walks = true;
+				pair.walking    = true;
 			}
 			const uint32_t total = pair.opaque_count + pair.nonopaque_count;
 			const bool     empty = pair.walked && !pair.malformed && total == 0;
+			if (pair.walked && !pair.malformed && total != 0 && total <= pair.tri_capacity &&
+			    pair.box_count <= pair.box_capacity) {
+				Reserve(pair.triangles, BuildInput, TriangleSize * pair.tri_capacity);
+			}
 			const bool     ready = pair.walked && !pair.malformed && total != 0 &&
 			                       total <= pair.tri_capacity &&
 			                       pair.box_count <= pair.box_capacity &&
@@ -786,7 +1293,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			    ready && !rebuild && !clean &&
 			    (pair.dynamic || (!pair.geometry_known && m_applied >= pair.update_serial));
 			const uint32_t geo_count = pair.nonopaque_count > 0 ? 2u : 1u;
-			if (rebuild && (pair.structure.geometry_count != geo_count ||
+			if (rebuild && (pair.structure.build_flags != BlasFlags ||
+			                pair.structure.geometry_count != geo_count ||
 			                pair.structure.capacity < pair.opaque_count ||
 			                pair.structure.capacity2 < pair.nonopaque_count)) {
 				std::array<vk::AccelerationStructureGeometryKHR, 2> create_geos {
@@ -819,7 +1327,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				}
 				vk::AccelerationStructureBuildGeometryInfoKHR info {};
 				info.type                      = vk::AccelerationStructureTypeKHR::eBottomLevel;
-				info.flags                     = BlasFlags;
+				info.flags                     = pair.structure.build_flags;
 				info.mode                      = update ? vk::BuildAccelerationStructureModeKHR::eUpdate
 				                                        : vk::BuildAccelerationStructureModeKHR::eBuild;
 				info.srcAccelerationStructure  = update ? pair.structure.handle : nullptr;
@@ -832,6 +1340,13 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				                                m_scratch_alignment);
 				builds.push_back(info);
 				range_pointers.push_back(&ranges[first_range]);
+				if (m_diag_enabled) {
+					if (update) {
+						++m_diag.blas_updates;
+					} else {
+						++m_diag.blas_builds;
+					}
+				}
 			}
 			if (!clean && (ready || empty)) {
 				area.verified.push_back(index);
@@ -864,6 +1379,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			                    (clean ? PairClean : 0) |
 			                    (pair.geometry_known ? PairGeometry : 0) |
 			                    ((rebuild || update) ? PairUpdated : 0),
+			    .walk_index   = ~0u,
 			};
 			continue;
 		}
@@ -880,7 +1396,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			Reserve(pair.boxes, {}, 4ull * std::max(blas.nodes, 1u));
 			pair.box_capacity = static_cast<uint32_t>(pair.boxes->Size() / 4);
 			area.walks.push_back(index);
-			pair.walking = true;
+			area.walk_is_inline.push_back(0u);
+			has_async_walks = true;
+			pair.walking    = true;
 		}
 		const bool ready   = current && pair.count != 0 && pair.first >= blas.begin &&
 		                     pair.first - blas.begin + uint64_t {pair.count} <= blas.capacity &&
@@ -941,6 +1459,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		    .flags        = (pair.geometry_known ? PairGeometry : 0) |
 		                    ((rebuild || update) ? PairUpdated : 0) |
 		                    ((whole && rebuild) ? PairRebuilt : 0),
+		    .walk_index   = ~0u,
 		};
 	}
 
@@ -1055,7 +1574,14 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
 	dispatch(WalkTlas, 1);
 	if (!area.walks.empty()) {
+		if (m_diag_enabled) {
+			m_diag.walk_dispatches += area.walks.size();
+		}
 		dispatch(Walk, area.walks.size());
+		if (has_inline_walks) {
+			StageBarrier(command, Stage::eComputeShader, Access::eShaderWrite,
+			             Stage::eComputeShader, Access::eShaderRead | Access::eShaderWrite);
+		}
 	}
 	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	if (!triangle_chunks.empty()) {
@@ -1139,8 +1665,40 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	area.tlas           = tlas;
 	area.instance_slots = top.instance_slots;
 	area.pairs          = m_pairs.size();
+	area.diag_pairs.clear();
+	if (m_diag_enabled && readback) {
+		area.diag_pairs.reserve(m_pairs.size());
+		for (size_t i = 0; i < m_pairs.size(); ++i) {
+			const auto& p  = m_pairs[i];
+			const auto& gp = pairs[i];
+			area.diag_pairs.push_back({
+			    .blas_address    = p.trinity ? p.blas_address : m_blases[p.blas].address,
+			    .root            = p.root,
+			    .links           = gp.links,
+			    .topology        = gp.topology,
+			    .geometry        = gp.geometry,
+			    .flags           = gp.flags,
+			    .opaque_count    = p.opaque_count,
+			    .nonopaque_count = p.nonopaque_count,
+			    .box_count       = p.box_count,
+			    .tri_capacity    = p.tri_capacity,
+			    .box_capacity    = p.box_capacity,
+			    .walk_index      = gp.walk_index,
+			    .inline_cap0     = (gp.flags & PairInlineWalk) != 0 ? gp.first : 0u,
+			    .inline_cap2     = (gp.flags & PairInlineWalk) != 0 ? gp.count : 0u,
+			    .has_structure   = gp.structure != 0,
+			    .walked          = p.walked,
+			    .walking         = p.walking,
+			    .built           = p.built,
+			    .dynamic         = p.dynamic,
+			    .malformed       = p.malformed,
+			    .active          = p.active,
+			    .dirty           = p.dirty,
+			});
+		}
+	}
 	if (top.trinity) {
-		const bool has_pending = !area.walks.empty() || std::ranges::any_of(m_pairs, [](const Pair& p) {
+		const bool has_pending = has_async_walks || std::ranges::any_of(m_pairs, [](const Pair& p) {
 			return p.trinity && p.active && (!p.walked || p.walking || p.malformed);
 		});
 		m_last_prepared_tlas  = tlas;
@@ -1156,13 +1714,22 @@ void RayTracing::RunGarbageCollector() {
 	if (++m_frame % EvictFrames != 0) {
 		return;
 	}
+	if (m_diag_enabled) {
+		++m_diag.gc_passes;
+	}
 	Collect();
-	m_last_prepared_tlas = 0;
+	bool evicted_last_tlas = false;
 	std::erase_if(m_tlases, [&](auto& entry) {
 		auto& top = entry.second;
 		if (top.used) {
 			top.used = false;
 			return false;
+		}
+		if (entry.first == m_last_prepared_tlas) {
+			evicted_last_tlas = true;
+		}
+		if (m_diag_enabled) {
+			++m_diag.gc_tlases_evicted;
 		}
 		Retire(top.structure);
 		Retire(top.instances);
@@ -1172,6 +1739,9 @@ void RayTracing::RunGarbageCollector() {
 	size_t live = 0;
 	for (auto& pair: m_pairs) {
 		if (!pair.used) {
+			if (m_diag_enabled) {
+				++m_diag.gc_pairs_evicted;
+			}
 			Retire(pair.structure);
 			Retire(pair.boxes);
 			Retire(pair.tri_nodes);
@@ -1182,8 +1752,12 @@ void RayTracing::RunGarbageCollector() {
 		m_pairs[live++] = std::move(pair);
 	}
 	if (live == m_pairs.size()) {
+		if (evicted_last_tlas) {
+			m_last_prepared_tlas = 0;
+		}
 		return;
 	}
+	m_last_prepared_tlas = 0;
 	m_pairs.resize(live);
 
 	// Base BLASes left without pairs go too. The readbacks in flight, with the walks they carry,
@@ -1219,10 +1793,17 @@ void RayTracing::RunGarbageCollector() {
 	}
 	m_keys.clear();
 	for (auto& area: m_areas) {
-		if (area.tick != 0 && !m_scheduler.IsFree(area.tick)) {
-			Retire(area.buffer);
+		if (area.tick != 0) {
+			if (m_diag_enabled) {
+				++m_diag.gc_areas_dropped;
+			}
+			if (!m_scheduler.IsFree(area.tick)) {
+				Retire(area.buffer);
+			}
 		}
 		area.tick = 0;
+		area.walk_is_inline.clear();
+		area.diag_pairs.clear();
 	}
 }
 

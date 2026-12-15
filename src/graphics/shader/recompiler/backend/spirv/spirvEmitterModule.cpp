@@ -869,6 +869,9 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.ray_query) {
 		state.builder.RequireCapability(spv::CapabilityRayQueryKHR);
 		state.builder.RequireExtension("SPV_KHR_ray_query");
+		if (state.profile.ray_traversal_primitive_culling) {
+			state.builder.RequireCapability(spv::CapabilityRayTraversalPrimitiveCullingKHR);
+		}
 	}
 	if (state.program.info.image_gather_extended) {
 		state.builder.RequireCapability(spv::CapabilityImageGatherExtended);

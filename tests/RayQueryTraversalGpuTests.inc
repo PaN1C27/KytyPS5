@@ -665,7 +665,10 @@
 
   void CheckRayQueryTraversalTrinity() {
     static constexpr ShaderProfile profile{.maintenance8 = true, .ray_query = true};
-    const auto compile_info = [&](std::span<const u32> code, ShaderType stage) {
+    static constexpr ShaderProfile profile_skip_aabbs{
+        .maintenance8 = true, .ray_query = true, .ray_traversal_primitive_culling = true};
+    const auto compile_program = [&](std::span<const u32> code, ShaderType stage,
+                                     const ShaderProfile &use_profile) {
       ShaderComputeInputInfo compute{};
       compute.wave_size = 32;
       compute.host_subgroup_size = 32;
@@ -678,7 +681,7 @@
       ShaderRecompiler::CompileOptions options;
       options.stage = stage;
       options.wave_size = 32;
-      options.profile = &profile;
+      options.profile = &use_profile;
       options.user_data = user_data;
       if (stage == ShaderType::Compute) {
         options.input_info.compute = &compute;
@@ -699,13 +702,49 @@
           Require("RayQueryTraversalTrinity", "spirv-val", false, "invalid Trinity ray-query SPIR-V");
         }
       }
-      return compiled.program.info;
+      return compiled;
+    };
+    const auto verify_ray_flags = [&](const char *step, const std::vector<u32> &spirv,
+                                      bool expect_cap, u32 expected_flags) {
+      bool has_cap = false;
+      std::unordered_map<u32, u32> u32_consts;
+      std::vector<u32> rq_flags_ids;
+      for (size_t i = 5; i < spirv.size();) {
+        const u32 wc = spirv[i] >> 16;
+        const u32 op = spirv[i] & 0xffffu;
+        if (wc == 0 || i + wc > spirv.size()) {
+          break;
+        }
+        if (op == static_cast<u32>(spv::OpCapability) && wc >= 2 &&
+            spirv[i + 1] == static_cast<u32>(spv::CapabilityRayTraversalPrimitiveCullingKHR)) {
+          has_cap = true;
+        } else if (op == static_cast<u32>(spv::OpConstant) && wc == 4) {
+          u32_consts[spirv[i + 2]] = spirv[i + 3];
+        } else if (op == static_cast<u32>(spv::OpRayQueryInitializeKHR) && wc >= 4) {
+          rq_flags_ids.push_back(spirv[i + 3]);
+        }
+        i += wc;
+      }
+      Require("RayQueryTraversalTrinity", step, has_cap == expect_cap,
+              "RayTraversalPrimitiveCullingKHR capability mismatch");
+      Require("RayQueryTraversalTrinity", step, !rq_flags_ids.empty(),
+              "missing OpRayQueryInitializeKHR in compiled SPIR-V");
+      for (const u32 id : rq_flags_ids) {
+        const auto it = u32_consts.find(id);
+        Require("RayQueryTraversalTrinity", step,
+                it != u32_consts.end() && it->second == expected_flags,
+                "OpRayQueryInitializeKHR did not receive expected constant RayFlags");
+      }
     };
     const auto closest = TrinityTraversalProgram(false);
     const auto any_hit = TrinityTraversalProgram(true);
-    const auto ci_closest = compile_info(closest, ShaderType::Compute);
-    const auto ci_any = compile_info(any_hit, ShaderType::Compute);
-    const auto ci_pixel = compile_info(closest, ShaderType::Pixel);
+    const auto c_closest = compile_program(closest, ShaderType::Compute, profile);
+    const auto c_any = compile_program(any_hit, ShaderType::Compute, profile);
+    const auto c_closest_skip = compile_program(closest, ShaderType::Compute, profile_skip_aabbs);
+    const auto c_any_skip = compile_program(any_hit, ShaderType::Compute, profile_skip_aabbs);
+    const auto ci_pixel = compile_program(closest, ShaderType::Pixel, profile).program.info;
+    const auto &ci_closest = c_closest.program.info;
+    const auto &ci_any = c_any.program.info;
     Require("RayQueryTraversalTrinity", "closest-hit match",
             ci_closest.ray_query && ci_closest.ray_query_tlas == std::array{0u, 1u},
             "closest-hit Trinity BVH8 loop was not rewritten to hardware ray query");
@@ -714,6 +753,10 @@
             "terminate-on-first-hit Trinity BVH8 loop was not rewritten to hardware ray query");
     Require("RayQueryTraversalTrinity", "pixel rejected", !ci_pixel.ray_query,
             "pixel shader Trinity BVH8 traversal should not use ray query");
+    verify_ray_flags("closest-flags-default", c_closest.spirv, false, 0x10u);
+    verify_ray_flags("any-hit-flags-default", c_any.spirv, false, 0x4u);
+    verify_ray_flags("closest-flags-skip-aabbs", c_closest_skip.spirv, true, 0x210u);
+    verify_ray_flags("any-hit-flags-skip-aabbs", c_any_skip.spirv, true, 0x204u);
 
     const auto run_case = [&](const char *name, const std::vector<u32> &program,
                               bool terminate_on_first_hit) {
@@ -800,6 +843,7 @@
                          .code_size_bytes = static_cast<uint32_t>(program.size() * sizeof(u32))});
 
       m_runtime_context.ray_query_enabled = true;
+      m_runtime_context.ray_traversal_primitive_culling_enabled = m_ray_traversal_primitive_culling;
       RenderContext context(m_runtime_context);
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
@@ -878,6 +922,7 @@
       LibKernel::Memory::InstallGpuResources(nullptr);
       context.ShutdownGpu();
       m_runtime_context.ray_query_enabled = false;
+      m_runtime_context.ray_traversal_primitive_culling_enabled = false;
       bool released = LibKernel::Memory::KernelMunmap(blas, 4 * page) == 0;
       if (released) {
         released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 4 * page) == 0;
@@ -979,6 +1024,7 @@
                        .code_size_bytes = static_cast<uint32_t>(program.size() * sizeof(u32))});
 
     m_runtime_context.ray_query_enabled = true;
+    m_runtime_context.ray_traversal_primitive_culling_enabled = m_ray_traversal_primitive_culling;
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
@@ -1063,6 +1109,7 @@
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     m_runtime_context.ray_query_enabled = false;
+    m_runtime_context.ray_traversal_primitive_culling_enabled = false;
     bool released = LibKernel::Memory::KernelMunmap(blas, 4 * page) == 0;
     if (released) {
       released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 4 * page) == 0;

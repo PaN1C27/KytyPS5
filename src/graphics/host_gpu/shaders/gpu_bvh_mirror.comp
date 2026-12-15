@@ -48,14 +48,15 @@ struct Pair {
 	uint     tri_capacity; // Trinity: capacity of tri_nodes and triangles.
 	uint     geometry;     // Geometry hash at the last build or update.
 	uint     flags;
-	uint     _pad;
+	uint     walk_index;
 };
-const uint PAIR_GEOMETRY = 1u;  // `geometry` is known.
-const uint PAIR_UPDATED  = 2u;  // Built or updated after this dispatch.
-const uint PAIR_REBUILT  = 4u;  // Built after this dispatch over the header's records.
-const uint PAIR_TRINITY  = 8u;  // Format 10 Trinity BVH8 pair.
-const uint PAIR_EMPTY    = 16u; // Trinity BVH8 pair with zero triangles.
-const uint PAIR_CLEAN    = 32u; // Trinity BVH8 pair unchanged since last verification.
+const uint PAIR_GEOMETRY    = 1u;  // `geometry` is known.
+const uint PAIR_UPDATED     = 2u;  // Built or updated after this dispatch.
+const uint PAIR_REBUILT     = 4u;  // Built after this dispatch over the header's records.
+const uint PAIR_TRINITY     = 8u;  // Format 10 Trinity BVH8 pair.
+const uint PAIR_EMPTY       = 16u; // Trinity BVH8 pair with zero triangles.
+const uint PAIR_CLEAN       = 32u; // Trinity BVH8 pair unchanged since last verification.
+const uint PAIR_INLINE_WALK = 64u; // Walked and built in the same Prepare() dispatch.
 
 const uint FORMAT_TRINITY_BVH8 = 11u;
 
@@ -108,7 +109,7 @@ layout(buffer_reference, std430) buffer Context {
 };
 layout(buffer_reference, std430) buffer BlasStates { BlasState states[]; };
 layout(buffer_reference, std430) buffer PairStates { PairState states[]; };
-layout(buffer_reference, std430) writeonly buffer WalkResults { WalkResult results[]; };
+layout(buffer_reference, std430) buffer WalkResults { WalkResult results[]; };
 // {BLAS low, BLAS high, root, trinity_flag} of visible instances without a pair.
 layout(buffer_reference, std430) writeonly buffer Missing { uvec4 keys[]; };
 
@@ -702,50 +703,74 @@ void WriteTriangles() {
 void WriteTrinityTriangles() {
 	const uvec2 chunk           = params.trinity_tri_chunks.chunks[gl_WorkGroupID.x];
 	const Pair  pair            = params.pairs.pairs[chunk.x];
-	const uint  opaque_count    = pair.first;
-	const uint  nonopaque_count = pair.count;
+	const bool  inline_walk     = (pair.flags & PAIR_INLINE_WALK) != 0u;
+	const uint  opaque_count    = pair.first; // Normal: opaque_count; InlineWalk: cap0.
+	const uint  nonopaque_count = pair.count; // Normal: nonopaque_count; InlineWalk: cap2.
 	const uint  total           = opaque_count + nonopaque_count;
 	const uint  idx             = chunk.y + gl_LocalInvocationID.x;
 	uint        tri_topology = 0u, geometry = 0u, fail = 0u;
 	if (idx < total) {
 		const uint buf_idx =
 		    idx < opaque_count ? idx : (pair.tri_capacity - nonopaque_count + (idx - opaque_count));
-		const uint     tri_node  = TriNodes(pair.tri_nodes).nodes[buf_idx];
-		const uint     unit      = tri_node >> 3;
-		const uint     slot      = tri_node & 1u;
-		const uint64_t host      = Host(pair.blas_address + uint64_t(unit) * 64ul);
-		const uint     shape     = Read(host, 56u);
-		const uint     flag_word = Read(host, 60u);
-		const uint     tf        = (flag_word >> (slot * 8u)) & 0xffu;
-		tri_topology             = TrinityTriHash(tri_node, shape, flag_word);
-		uint words[9]      = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-		uint hash_words[9] = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-		if (g_present) {
-			const uint u = (tf & 3u) % 3u;
-			const uint v = ((tf >> 2) & 3u) % 3u;
-			if (TrinityTriFlagsValid(tf)) {
-				const uvec3 local = FAN[slot];
-				const uvec3 order = uvec3(local[3u - u - v], local[u], local[v]);
-				for (uint i = 0u; i < 9u; ++i) {
-					words[i]      = Read(host, order[i / 3u] * 12u + (i % 3u) * 4u);
-					hash_words[i] = words[i];
-				}
-			} else if (u == v && (tf & 0x40u) == 0u && TrinityTriDegenerate(host, slot)) {
-				const uvec3 local = FAN[slot];
-				for (uint i = 0u; i < 9u; ++i) {
-					hash_words[i] = Read(host, local[i / 3u] * 12u + (i % 3u) * 4u);
-				}
+		bool active_tri = true;
+		if (inline_walk) {
+			const WalkResult wr = params.walk_results.results[pair.walk_index];
+			const bool ok_walk = wr.hi.z == 0u && wr.lo.x <= opaque_count &&
+			                     wr.hi.x <= nonopaque_count && wr.lo.z <= pair.box_capacity;
+			if (!ok_walk) {
+				active_tri = false;
+			} else if (idx < opaque_count) {
+				active_tri = idx < wr.lo.x;
 			} else {
-				fail = STATE_MALFORMED;
+				const uint p = idx - opaque_count;
+				active_tri   = p >= (nonopaque_count - wr.hi.x);
 			}
 		}
-		geometry = Mix(0u, buf_idx);
-		for (uint i = 0u; i < 9u; ++i) {
-			geometry = Mix(geometry, hash_words[i]);
-		}
-		if (pair.triangles != 0ul) {
+		if (active_tri) {
+			const uint     tri_node  = TriNodes(pair.tri_nodes).nodes[buf_idx];
+			const uint     unit      = tri_node >> 3;
+			const uint     slot      = tri_node & 1u;
+			const uint64_t host      = Host(pair.blas_address + uint64_t(unit) * 64ul);
+			const uint     shape     = Read(host, 56u);
+			const uint     flag_word = Read(host, 60u);
+			const uint     tf        = (flag_word >> (slot * 8u)) & 0xffu;
+			tri_topology             = TrinityTriHash(tri_node, shape, flag_word);
+			uint words[9]      = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+			uint hash_words[9] = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+			if (g_present) {
+				const uint u = (tf & 3u) % 3u;
+				const uint v = ((tf >> 2) & 3u) % 3u;
+				if (TrinityTriFlagsValid(tf)) {
+					const uvec3 local = FAN[slot];
+					const uvec3 order = uvec3(local[3u - u - v], local[u], local[v]);
+					for (uint i = 0u; i < 9u; ++i) {
+						words[i]      = Read(host, order[i / 3u] * 12u + (i % 3u) * 4u);
+						hash_words[i] = words[i];
+					}
+				} else if (u == v && (tf & 0x40u) == 0u && TrinityTriDegenerate(host, slot)) {
+					const uvec3 local = FAN[slot];
+					for (uint i = 0u; i < 9u; ++i) {
+						hash_words[i] = Read(host, local[i / 3u] * 12u + (i % 3u) * 4u);
+					}
+				} else {
+					fail = STATE_MALFORMED;
+				}
+			}
+			geometry = Mix(0u, buf_idx);
 			for (uint i = 0u; i < 9u; ++i) {
-				Words(pair.triangles).words[buf_idx * 9u + i] = words[i];
+				geometry = Mix(geometry, hash_words[i]);
+			}
+			if (pair.triangles != 0ul) {
+				for (uint i = 0u; i < 9u; ++i) {
+					Words(pair.triangles).words[buf_idx * 9u + i] = words[i];
+				}
+			}
+		} else if (pair.triangles != 0ul) {
+			// Vulkan spec inactive triangle: vertex 0 x = NaN (0x7fc00000) causes the BVH builder
+			// to ignore this padding slot completely with zero traversal cost.
+			Words(pair.triangles).words[buf_idx * 9u + 0u] = 0x7fc00000u;
+			for (uint i = 1u; i < 9u; ++i) {
+				Words(pair.triangles).words[buf_idx * 9u + i] = 0u;
 			}
 		}
 	}
@@ -849,10 +874,16 @@ void WriteInstance(uint slot) {
 					params.missing.keys[atomicAdd(context.missing_count, 1u)] = uvec4(key, 1u);
 				} else if (mirrored) {
 					params.pair_states.states[pair].used = 1u;
-					const Pair      known = params.pairs.pairs[pair];
-					const PairState ps    = params.pair_states.states[pair];
-					const bool      clean = (known.flags & PAIR_CLEAN) != 0u;
-					if ((known.flags & PAIR_EMPTY) != 0u) {
+					const Pair      known       = params.pairs.pairs[pair];
+					const PairState ps          = params.pair_states.states[pair];
+					const bool      clean       = (known.flags & PAIR_CLEAN) != 0u;
+					const bool      inline_walk = (known.flags & PAIR_INLINE_WALK) != 0u;
+					if (inline_walk) {
+						const WalkResult wr = params.walk_results.results[known.walk_index];
+						ok = known.structure != 0ul && wr.hi.z == 0u && wr.lo.x <= known.first &&
+						     wr.hi.x <= known.count && wr.lo.z <= known.box_capacity &&
+						     ps.fail == 0u;
+					} else if ((known.flags & PAIR_EMPTY) != 0u) {
 						ok = clean || (ps.fail == 0u && ps.links == known.links);
 					} else {
 						ok = known.structure != 0ul &&
@@ -861,23 +892,23 @@ void WriteInstance(uint slot) {
 						                ((known.flags & PAIR_UPDATED) != 0u ||
 						                 ((known.flags & PAIR_GEOMETRY) != 0u &&
 						                  ps.geometry == known.geometry))));
-						if (ok) {
-							for (uint i = 0u; i < 12u; ++i) {
-								words[i] = Load(record + 64ul + i * 4u);
-							}
-							const uint vk_flags = ((inst_flags & 4u) != 0u ? 1u : 0u) |
-							                      ((inst_flags & 8u) != 0u ? 2u : 0u) |
-							                      ((inst_flags & 2u) != 0u
-							                           ? 8u
-							                           : ((inst_flags & 1u) != 0u ? 4u : 0u));
-							words[12] = slot | (mask << 24);
-							words[13] = vk_flags << 24;
-							words[14] = uint(known.structure);
-							words[15] = uint(known.structure >> 32);
-							params.inst_meta.entries[slot].tri_nodes = known.tri_nodes;
-							params.inst_meta.entries[slot].nonopaque_offset =
-							    known.tri_capacity - known.count;
+					}
+					if (ok && (inline_walk || (known.flags & PAIR_EMPTY) == 0u)) {
+						for (uint i = 0u; i < 12u; ++i) {
+							words[i] = Load(record + 64ul + i * 4u);
 						}
+						const uint vk_flags = ((inst_flags & 4u) != 0u ? 1u : 0u) |
+						                      ((inst_flags & 8u) != 0u ? 2u : 0u) |
+						                      ((inst_flags & 2u) != 0u
+						                           ? 8u
+						                           : ((inst_flags & 1u) != 0u ? 4u : 0u));
+						words[12] = slot | (mask << 24);
+						words[13] = vk_flags << 24;
+						words[14] = uint(known.structure);
+						words[15] = uint(known.structure >> 32);
+						params.inst_meta.entries[slot].tri_nodes = known.tri_nodes;
+						params.inst_meta.entries[slot].nonopaque_offset =
+						    known.tri_capacity - known.count;
 					}
 				}
 				if (!ok) {
