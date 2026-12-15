@@ -141,11 +141,11 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	const auto destination_view  = destination.FindView(destination_view_info);
 
 	auto& command_buffer = m_scheduler.Current();
-	auto  command        = command_buffer.Handle();
 	source.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
-	               command);
+	               command_buffer);
 	destination.Transit(ColorToMsDepthLayout, vk::AccessFlagBits2::eDepthStencilAttachmentWrite, {},
-	                    command);
+	                    command_buffer);
+	auto command = command_buffer.Handle();
 
 	vk::RenderingAttachmentInfo depth_attachment {};
 	depth_attachment.imageView               = destination_view;

@@ -3,6 +3,8 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/lowLatency.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
 #include <optional>
@@ -333,6 +335,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
 	m_command.EndRendering();
+	m_command.FlushBarriers();
 	m_graphics.RecordDeviceCheckpoint(m_command.m_buffer,
 	                                  {
 	                                      .tick = m_master.CurrentTick(),
@@ -356,8 +359,19 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
 		timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
 
+		const bool     is_present_scheduler = (this != &m_context.GetCommandScheduler());
+		const uint64_t latency_present_id =
+		    LowLatency::OnQueueSubmit(graphics, is_present_scheduler);
+		vk::LatencySubmissionPresentIdNV latency_present {};
+		if (latency_present_id != 0) {
+			latency_present.pNext     = &timeline_info;
+			latency_present.presentID = latency_present_id;
+		}
+
 		vk::SubmitInfo submit_info {};
-		submit_info.pNext                = &timeline_info;
+		submit_info.pNext                = latency_present_id != 0
+		                                       ? static_cast<const void*>(&latency_present)
+		                                       : static_cast<const void*>(&timeline_info);
 		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
 		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
 		submit_info.pWaitDstStageMask    = submit.wait_stages.data();

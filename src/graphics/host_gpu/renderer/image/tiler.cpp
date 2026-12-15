@@ -279,7 +279,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                     target_capacity % 4 != 0);
 
 	m_scheduler.EndRendering();
-	auto                     command = m_scheduler.Current().Handle();
+	auto&                      command = m_scheduler.Current();
 	vk::BufferMemoryBarrier2 barriers[3] {};
 	barriers[0].srcStageMask =
 	    vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
@@ -315,10 +315,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	barriers[2].offset              = tiling.params_offset;
 	barriers[2].size                = tiling.params_size;
 
-	vk::DependencyInfo dep {};
-	dep.bufferMemoryBarrierCount = 3;
-	dep.pBufferMemoryBarriers    = barriers;
-	command.pipelineBarrier2(dep);
+	command.QueueBufferBarriers(barriers);
 
 	const vk::DescriptorBufferInfo source_info {source, source_descriptor_offset, source_range};
 	const vk::DescriptorBufferInfo target_info {target, target_descriptor_offset, target_range};
@@ -333,16 +330,16 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 		    index == 2 ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo = &infos[index];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute,
-	                                   GetPipeline(tiling.pipeline_slot));
+	command.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout,
+	                                           0, static_cast<uint32_t>(writes.size()),
+	                                           writes.data());
+	command.BindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
 	const uint64_t groups   = (uint64_t {tiling.num_texels} + 255u) / 256u;
 	const uint32_t groups_y = static_cast<uint32_t>(
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
-	command.dispatch(groups_x, groups_y, 1);
+	command.Handle().dispatch(groups_x, groups_y, 1);
 
 	vk::BufferMemoryBarrier2 post {};
 	post.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
@@ -362,9 +359,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	post.buffer              = target;
 	post.offset              = target_offset;
 	post.size                = target_capacity;
-	dep.bufferMemoryBarrierCount = 1;
-	dep.pBufferMemoryBarriers    = &post;
-	command.pipelineBarrier2(dep);
+	command.QueueBufferBarrier(post);
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
@@ -490,31 +485,37 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	EXIT_IF(source.size < source_barrier_size || target.size < target_barrier_size);
 
 	m_scheduler.EndRendering();
-	auto                    command = m_scheduler.Current().Handle();
-	vk::BufferMemoryBarrier barriers[2] {};
+	auto&                    command = m_scheduler.Current();
+	vk::BufferMemoryBarrier2 barriers[2] {};
+	barriers[0].srcStageMask =
+	    vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite |
+	                            vk::AccessFlagBits2::eHostWrite |
+	                            vk::AccessFlagBits2::eTransferWrite |
+	                            vk::AccessFlagBits2::eShaderWrite;
+	barriers[0].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[0].dstAccessMask       = vk::AccessFlagBits2::eShaderRead;
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].buffer              = source.buffer;
 	barriers[0].offset              = source.offset;
 	barriers[0].size                = source_barrier_size;
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eTransferWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
+	barriers[1].srcStageMask =
+	    vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+	barriers[1].srcAccessMask = vk::AccessFlagBits2::eMemoryRead |
+	                            vk::AccessFlagBits2::eMemoryWrite |
+	                            vk::AccessFlagBits2::eHostWrite |
+	                            vk::AccessFlagBits2::eTransferWrite |
+	                            vk::AccessFlagBits2::eShaderWrite;
+	barriers[1].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[1].dstAccessMask       = vk::AccessFlagBits2::eShaderWrite;
 	barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[1].buffer              = target.buffer;
 	barriers[1].offset              = target.offset;
 	barriers[1].size                = target_barrier_size;
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-	                            vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eTransferWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderWrite;
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+	command.QueueBufferBarriers(barriers);
+	command.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 	const auto& limits              = m_graphics.GetPhysicalDeviceProperties().limits;
 	const auto descriptor_alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
 	const auto rows_for = [&](Result buffer, uint64_t relative, uint64_t stride, uint64_t active,
@@ -559,26 +560,30 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 				writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 				writes[index].pBufferInfo     = &infos[index];
 			}
-			command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-			                             static_cast<uint32_t>(writes.size()), writes.data());
+			command.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+			                                           m_pipeline_layout, 0,
+			                                           static_cast<uint32_t>(writes.size()),
+			                                           writes.data());
 			Conversion push {};
-			push.src_base    = source_binding.base;
-			push.dst_base    = target_binding.base;
-			push.width       = layout.width;
-			push.height      = rows;
+			push.src_base     = source_binding.base;
+			push.dst_base     = target_binding.base;
+			push.width        = layout.width;
+			push.height       = rows;
 			push.source_pitch = static_cast<uint32_t>(layout.source_row_stride);
 			push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
-			command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-			                      sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(groups_x), rows, 1);
+			command.StateHandle().pushConstants(m_pipeline_layout,
+			                                    vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
+			                                    &push);
+			command.Handle().dispatch(static_cast<uint32_t>(groups_x), rows, 1);
 			row += rows;
 		}
 	}
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
+	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barriers[1].dstAccessMask =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eMemoryRead;
+	command.QueueBufferBarrier(barriers[1]);
 }
 
 void TileManager::TransformColor(Result input, Result output, ColorTransform transform,
@@ -611,41 +616,44 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
-	vk::BufferMemoryBarrier barriers[2] {};
+	vk::BufferMemoryBarrier2 barriers[2] {};
 	for (uint32_t index = 0; index < 2; index++) {
+		barriers[index].srcStageMask =
+		    vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+		barriers[index].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
 		barriers[index].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barriers[index].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barriers[index].buffer              = infos[index].buffer;
 		barriers[index].offset              = infos[index].offset;
 		barriers[index].size                = infos[index].range;
 	}
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderWrite;
+	barriers[0].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite |
+	                            vk::AccessFlagBits2::eHostWrite |
+	                            vk::AccessFlagBits2::eShaderWrite;
+	barriers[0].dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+	barriers[1].srcAccessMask = vk::AccessFlagBits2::eMemoryRead;
+	barriers[1].dstAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	m_scheduler.EndRendering();
-	auto command = m_scheduler.Current().Handle();
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	auto& command = m_scheduler.Current();
+	command.QueueBufferBarriers(barriers);
+	command.BindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
+	command.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout,
+	                                           0, static_cast<uint32_t>(writes.size()),
+	                                           writes.data());
 	Conversion push {};
 	push.src_base        = input_binding.base;
 	push.dst_base        = output_binding.base;
 	push.width           = pixels;
 	push.color_transform = static_cast<uint32_t>(transform);
 	push.to_host         = to_host;
-	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-	                      &push);
-	command.dispatch((pixels + 63u) / 64u, 1, 1);
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &barriers[1],
-	                        0, nullptr);
+	command.StateHandle().pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+	                                    sizeof(push), &push);
+	command.Handle().dispatch((pixels + 63u) / 64u, 1, 1);
+	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barriers[1].dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+	command.QueueBufferBarrier(barriers[1]);
 }
 
 TileManager::Result TileManager::TransformColor(Result input, ColorTransform transform,
@@ -688,28 +696,30 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 		writes[index].pBufferInfo     = &infos[index];
 	}
 	// Orders the metadata writers and the previous check's predicate reads before this check.
-	vk::MemoryBarrier barrier {
-	    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
+	vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
 	m_scheduler.EndRendering();
-	auto command = m_scheduler.Current().Handle();
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
-	                        0, nullptr);
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_color_clear);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	auto& command = m_scheduler.Current();
+	command.QueueMemoryBarrier(barrier);
+	command.BindPipeline(vk::PipelineBindPoint::eCompute, m_color_clear);
+	command.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout,
+	                                           0, static_cast<uint32_t>(writes.size()),
+	                                           writes.data());
 	const Check push {source.base,
 	                  static_cast<uint32_t>((metadata.size - stride * (slices - 1)) / 4),
 	                  static_cast<uint32_t>(stride / 4), keys, expand};
-	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-	                      &push);
-	command.dispatch(slices, 1, 1);
-	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr,
-	                        0, nullptr);
+	command.StateHandle().pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+	                                    sizeof(push), &push);
+	command.Handle().dispatch(slices, 1, 1);
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.dstAccessMask =
+	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	command.QueueMemoryBarrier(barrier);
 	return m_clear_predicates->Handle();
 }
 

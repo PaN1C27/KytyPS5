@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/barrierBatch.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -111,7 +112,7 @@ public:
 			return;
 		}
 		bound = pipeline;
-		Handle().bindPipeline(point, pipeline);
+		m_buffer.bindPipeline(point, pipeline);
 	}
 	void InvalidateBoundPipeline(vk::PipelineBindPoint point) const noexcept {
 		if (point == vk::PipelineBindPoint::eCompute) {
@@ -121,7 +122,55 @@ public:
 		}
 	}
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	void QueueMemoryBarrier(const vk::MemoryBarrier2& barrier) const {
+		if (barrier.srcStageMask == vk::PipelineStageFlags2 {} &&
+		    barrier.dstStageMask == vk::PipelineStageFlags2 {}) {
+			return;
+		}
+		EndRendering();
+		m_barrier_batch.QueueMemoryBarrier(barrier);
+	}
+	void QueueBufferBarrier(const vk::BufferMemoryBarrier2& barrier) const {
+		if (barrier.size == 0) {
+			return;
+		}
+		EndRendering();
+		m_barrier_batch.QueueBufferBarrier(barrier);
+	}
+	void QueueBufferBarriers(std::span<const vk::BufferMemoryBarrier2> barriers) const {
+		if (barriers.empty()) {
+			return;
+		}
+		EndRendering();
+		for (const auto& barrier: barriers) {
+			m_barrier_batch.QueueBufferBarrier(barrier);
+		}
+	}
+	void QueueImageBarriers(std::span<const vk::ImageMemoryBarrier2> barriers) const {
+		if (barriers.empty()) {
+			return;
+		}
+		EndRendering();
+		(void)m_barrier_batch.QueueImageBarriers(barriers, m_buffer);
+	}
+	void FlushBarriers() const {
+		if (m_barrier_batch.Empty()) {
+			return;
+		}
+		EndRendering();
+		m_barrier_batch.Flush(m_buffer);
+	}
+	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_barrier_batch.Empty(); }
+
+	// Automatically flushes pending barriers before returning the native command buffer so no GPU
+	// action command can run ahead of queued barriers.
+	[[nodiscard]] vk::CommandBuffer Handle() const {
+		FlushBarriers();
+		return m_buffer;
+	}
+	// Non-flushing accessor strictly for state-setting commands (descriptors, push constants,
+	// vertex/index bindings, dynamic state) that do not read/write GPU memory or start a pass.
+	[[nodiscard]] vk::CommandBuffer StateHandle() const noexcept { return m_buffer; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -146,6 +195,7 @@ private:
 	mutable bool         m_rendering               = false;
 	mutable vk::Pipeline m_bound_graphics_pipeline = nullptr;
 	mutable vk::Pipeline m_bound_compute_pipeline  = nullptr;
+	mutable BarrierBatch m_barrier_batch;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -177,7 +227,7 @@ public:
 	}
 	void FlushPendingIndirectDispatches(const CommandBuffer& buffer);
 	void SyncCompute(CommandBuffer& buffer);
-	void FlushPendingCompute(vk::CommandBuffer vk_buffer, bool require_all = true);
+	void FlushPendingCompute(const CommandBuffer& buffer, bool require_all = true);
 	void ResetComputeSyncState() noexcept { m_compute_sync.ResetAll(); }
 	void NoteNonComputeWork() noexcept { m_compute_sync.non_compute_active = true; }
 
@@ -271,12 +321,12 @@ private:
 	[[nodiscard]] bool TryConsumeComputeCopy(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
-	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
+	[[nodiscard]] bool        Upscale(CommandBuffer& buffer, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
-	void                      EmitComputePreBarrier(vk::CommandBuffer            vk_buffer,
+	void                      EmitComputePreBarrier(const CommandBuffer&          buffer,
 	                                                const ShaderComputeInputInfo& input_info,
 	                                                const PreparedBindings&       bindings);
-	void                      RecordComputeDispatch(vk::CommandBuffer            vk_buffer,
+	void                      RecordComputeDispatch(const CommandBuffer&          buffer,
 	                                                const ShaderComputeInputInfo& input_info,
 	                                                const PreparedBindings&       bindings,
 	                                                bool                          indirect_dispatch);

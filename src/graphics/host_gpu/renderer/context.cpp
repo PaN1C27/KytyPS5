@@ -20,13 +20,12 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
 
 void CommandBuffer::Begin() {
-	EXIT_IF(m_rendering || IsInvalid());
-	auto buffer = Handle();
+	EXIT_IF(m_rendering || IsInvalid() || !m_barrier_batch.Empty());
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-	auto result = buffer.begin(&begin_info);
+	auto result = m_buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	m_bound_graphics_pipeline = nullptr;
@@ -37,11 +36,11 @@ void CommandBuffer::Begin() {
 void CommandBuffer::End() const {
 	EndRendering();
 	m_context.GetRenderExecutor().FlushPendingIndirectDispatches(*this);
-	m_context.GetRenderExecutor().FlushPendingCompute(Handle(), true);
+	m_context.GetRenderExecutor().FlushPendingCompute(*this, true);
 	m_context.GetRenderExecutor().ResetComputeSyncState();
-	auto buffer = Handle();
+	FlushBarriers();
 
-	auto result = buffer.end();
+	auto result = m_buffer.end();
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
@@ -86,7 +85,8 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	Handle().beginRendering(rendering);
+	FlushBarriers();
+	m_buffer.beginRendering(rendering);
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
@@ -98,7 +98,7 @@ void CommandBuffer::EndRendering() const {
 	if (!m_rendering) {
 		return;
 	}
-	Handle().endRendering();
+	m_buffer.endRendering();
 	m_rendering = false;
 }
 

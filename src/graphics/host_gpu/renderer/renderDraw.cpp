@@ -466,7 +466,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.Transit(layout, image.binding.attachment_access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
-		              buffer.Handle());
+		              buffer);
 		const auto extent       = target.Extent();
 		state.width             = std::min(state.width, extent.width);
 		state.height            = std::min(state.height, extent.height);
@@ -540,7 +540,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.Transit(layout, access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
-		              buffer.Handle());
+		              buffer);
 		state.width               = std::min(state.width, depth.desc.info.extent.width);
 		state.height              = std::min(state.height, depth.desc.info.extent.height);
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
@@ -1047,14 +1047,13 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		    {static_cast<uint32_t>(rect.right - rect.left),
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
 		buffer.EndRendering();
-		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
-		               {}, command);
+		               {}, buffer);
 		destination.Transit(vk::ImageLayout::eTransferDstOptimal,
-		                    vk::AccessFlagBits2::eTransferWrite, {}, command);
-		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
-		                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
-		                  1, &region);
+		                    vk::AccessFlagBits2::eTransferWrite, {}, buffer);
+		buffer.Handle().copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                          1, &region);
 	}
 	NoteNonComputeWork();
 	return true;
@@ -1221,14 +1220,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
 	FlushPendingIndirectDispatches(buffer);
-	auto vk_buffer = buffer.Handle();
-	FlushPendingCompute(vk_buffer, false);
+	FlushPendingCompute(buffer, false);
+	const auto state_cmd = buffer.StateHandle();
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(state_cmd, vertex_bindings);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {
-		CommitIndexBuffer(vk_buffer, index_binding);
+		CommitIndexBuffer(state_cmd, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
 	if (mesh_active) {
@@ -1243,16 +1242,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			             static_cast<uint32_t>(mesh_indices),
 			             static_cast<uint32_t>(mesh_indices >> 32u)};
 		}
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		state_cmd.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 		                        sizeof(draw_data), draw_data.data());
 	}
 	if (state.ps_input_info.object_primitive_id) {
 		const auto object_id = buffer.GetUserConfig().GetObjectId();
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		state_cmd.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
 		                        PushData::ObjectIdDword * sizeof(uint32_t), sizeof(object_id), &object_id);
 	}
 	if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		state_cmd.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
 		                        PushData::UserClipPlaneDword * sizeof(uint32_t),
 		                        std::bit_width(planes) * 4u * sizeof(uint32_t),
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
@@ -1262,16 +1261,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
 	                           rendering);
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
-	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
+	dynamic_state.Commit(m_context.GetGraphics(), state_cmd);
 
-	vk::PipelineStageFlags shader_write_stages = {};
-	bool                   has_address_writes  = false;
+	vk::PipelineStageFlags2 shader_write_stages = {};
+	bool                    has_address_writes  = false;
 	for (const auto& stage: vertex_stages) {
 		if (stage.stage.module->info.has_address_writes) {
 			has_address_writes = true;
 		}
 		if (HasShaderBufferWrites(stage.stage)) {
-			shader_write_stages |= ShaderPipelineStages(NativeShaderStage(stage.logical_stage));
+			shader_write_stages |= ShaderPipelineStages2(NativeShaderStage(stage.logical_stage));
 		}
 	}
 	if (state.ps_active) {
@@ -1279,7 +1278,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			has_address_writes = true;
 		}
 		if (HasShaderBufferWrites(state.ps_input_info.stage)) {
-			shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+			shader_write_stages |= vk::PipelineStageFlagBits2::eFragmentShader;
 		}
 	}
 	if (has_address_writes) {
@@ -1287,11 +1286,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
-		buffer.EndRendering();
-		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
+		ShaderWriteHazardBarrier(buffer, shader_write_stages);
 	}
 	buffer.BeginRendering(rendering);
 	buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+	const auto vk_buffer = buffer.Handle();
 	const uint64_t vs_hash = state.vertex_info[0].stage.module->info.shader_hash;
 	const uint64_t ps_hash =
 	    state.ps_active && state.ps_input_info.stage.module != nullptr
@@ -1339,8 +1338,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
 	if (shader_write_stages) {
-		buffer.EndRendering();
-		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+		ShaderWriteBarrier(buffer, shader_write_stages);
 	}
 	NoteNonComputeWork();
 }

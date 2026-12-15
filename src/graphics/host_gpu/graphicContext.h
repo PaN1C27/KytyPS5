@@ -49,6 +49,7 @@ struct GraphicContext {
 	bool                               draw_indirect_count_enabled           = false;
 	bool                               device_fault_enabled                  = false;
 	bool                               device_checkpoints_enabled            = false;
+	bool                               low_latency2_enabled                  = false;
 
 	enum class DeviceCheckpointKind : uint32_t {
 		None = 0,

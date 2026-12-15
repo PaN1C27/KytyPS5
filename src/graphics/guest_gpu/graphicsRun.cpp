@@ -1200,7 +1200,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingIndirectDispatches(command);
-	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
+	m_renderer.GetRenderExecutor().FlushPendingCompute(command, true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();
@@ -1214,7 +1214,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushPendingIndirectDispatches(command);
-	m_renderer.GetRenderExecutor().FlushPendingCompute(command.Handle(), true);
+	m_renderer.GetRenderExecutor().FlushPendingCompute(command, true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	(void)m_renderer.GetTextureCache().ProcessDownloadImages();
 	m_renderer.GetBufferCache().AdvanceWriteBackEpoch();

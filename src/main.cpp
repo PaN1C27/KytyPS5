@@ -46,6 +46,10 @@ static void PrintUsage() {
 	::printf(
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
 	::printf(
+	    "  --low-latency <value>                Off, On, or Boost (VK_NV_low_latency2). Default: On.\n");
+	::printf(
+	    "  --no-nv-profile                      Skip configuring the NVIDIA shader-heap DRS profile.\n");
+	::printf(
 	    "  --gpu <index>                        Vulkan physical device index. Default: auto.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
@@ -216,6 +220,7 @@ static constexpr Flag FLAGS[] = {
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--no-native-rt", &ConfigOptions::native_rt, false},
+    {"--no-nv-profile", &ConfigOptions::nv_profile_enabled, false},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
     {"--graphics-debug-dump", &ConfigOptions::graphics_debug_dump_enabled},
@@ -391,6 +396,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--present-mode") {
 			if (!ParseEnum(value, options.config.present_mode)) {
 				::printf("invalid present mode: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--low-latency") {
+			if (!ParseEnum(value, options.config.low_latency_mode)) {
+				::printf("invalid low-latency mode: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--pssr-upscaler") {

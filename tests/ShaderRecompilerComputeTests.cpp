@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/barrierBatch.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -36,8 +37,11 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/lowLatency.h"
+#include "graphics/host_gpu/renderer/nvprofile.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -8505,9 +8509,11 @@ public:
     const auto snapshot = [&](uint64_t offset, uint32_t index) {
       snapshot_of(buffer, offset, index);
     };
+    scheduler.Current().FlushBarriers();
     {
       const RecordedCommandCounter counter;
       context.PrepareBda();
+      scheduler.Current().FlushBarriers();
       Require(name, "one post-upload barrier",
               RecordedCommandCounter::barriers == 1 && RecordedCommandCounter::copies == 1,
               "two ranges of one fresh buffer did not upload in one copy behind one post-upload barrier");
@@ -8568,9 +8574,11 @@ public:
             "garbage collection kept the clean buffer");
     const auto low = cache.FindBuffer(base, page);
     const auto high = cache.FindBuffer(base + page, 2 * page);
+    scheduler.Current().FlushBarriers();
     {
       const RecordedCommandCounter counter;
       context.PrepareBda();
+      scheduler.Current().FlushBarriers();
       Require(name, "shared post-upload barrier",
               RecordedCommandCounter::barriers == 1 && RecordedCommandCounter::copies == 2,
               "two fresh buffers did not upload behind one shared post-upload barrier");
@@ -8589,8 +8597,10 @@ public:
       cache.InvalidateMemory(base + 8, 1);
       words[2] = interval;
       if (interval == 0) {
+        scheduler.Current().FlushBarriers();
         const RecordedCommandCounter counter;
         context.PrepareBda();
+        scheduler.Current().FlushBarriers();
         Require(name, "bda-active barrier pair",
                 RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 1,
                 "an upload with un-waited BDA access did not emit a before/after barrier pair");
@@ -61295,6 +61305,333 @@ void CheckImageTransitionState(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
+  constexpr const char *name = "VodkaBarrierAndLatency";
+  auto &context = renderer.GetGraphics();
+  CommandScheduler scheduler(renderer, context);
+
+  // 1. NvProfile pure helper tests.
+  {
+    const auto fresh = NvProfile::PlanShaderHeapSetting(false, 0u);
+    const auto merge = NvProfile::PlanShaderHeapSetting(true, 0x00001234u);
+    const auto noop = NvProfile::PlanShaderHeapSetting(
+        true, 0x00001234u | NvProfile::SHADER_HEAP_ENABLE_BIT);
+    Require(name, "nvprofile setting plan",
+            fresh.should_write &&
+                fresh.desired_value == NvProfile::SHADER_HEAP_ENABLE_BIT &&
+                merge.should_write &&
+                merge.desired_value ==
+                    (0x00001234u | NvProfile::SHADER_HEAP_ENABLE_BIT) &&
+                !noop.should_write &&
+                noop.desired_value ==
+                    (0x00001234u | NvProfile::SHADER_HEAP_ENABLE_BIT),
+            "NvProfile::PlanShaderHeapSetting produced wrong write plan");
+
+    const auto encoded = NvProfile::EncodeUnicodeString("KytyPS5");
+    Require(name, "nvprofile utf16 encoding",
+            encoded[0] == 'K' && encoded[1] == 'y' && encoded[2] == 't' &&
+                encoded[3] == 'y' && encoded[4] == 'P' && encoded[5] == 'S' &&
+                encoded[6] == '5' && encoded[7] == 0,
+            "NvProfile::EncodeUnicodeString did not null-terminate UTF-16LE text");
+
+    const std::string oversized(NvProfile::UNICODE_STRING_MAX + 32, 'A');
+    const auto clamped = NvProfile::EncodeUnicodeString(oversized);
+    Require(name, "nvprofile utf16 truncation",
+            clamped[NvProfile::UNICODE_STRING_MAX - 2] == 'A' &&
+                clamped[NvProfile::UNICODE_STRING_MAX - 1] == 0,
+            "NvProfile::EncodeUnicodeString did not clamp and null-terminate");
+  }
+
+  // 2. LowLatency::FrameTracker pure state-machine tests.
+  {
+    LowLatency::FrameTracker tracker;
+    const auto s1 = tracker.BeginSimulation();
+    Require(name, "latency sim start",
+            s1.ended_sim_id == 0 && s1.started_sim_id == 1 &&
+                tracker.MarkInputSample() == 1,
+            "BeginSimulation did not allocate presentID 1");
+    const uint64_t flip1 = tracker.OnFlipReserved();
+    Require(name, "latency flip reserve",
+            flip1 == 1 && tracker.ActiveSimId() == 0 &&
+                tracker.PendingSimCount() == 1,
+            "OnFlipReserved did not hand off simulation frame to submit queue");
+    const auto sub1a = tracker.OnQueueSubmit(false);
+    const auto sub1b = tracker.OnQueueSubmit(false);
+    Require(name, "latency submit pairing",
+            sub1a.present_id == 1 && sub1a.emit_render_start &&
+                sub1b.present_id == 1 && !sub1b.emit_render_start &&
+                tracker.ActiveSubmitId() == 1,
+            "OnQueueSubmit did not preserve presentID and single render_start");
+    const auto done1 = tracker.OnFlipCompleted();
+    Require(name, "latency flip complete",
+            done1.present_id == 1 && done1.emit_render_end &&
+                tracker.ActiveSubmitId() == 0 &&
+                tracker.PendingPresentCount() == 1,
+            "OnFlipCompleted did not end render submit and queue for present");
+    const auto present_sub = tracker.OnQueueSubmit(true);
+    const auto pres1 = tracker.OnPresentStart();
+    Require(name, "latency present handoff",
+            present_sub.present_id == 1 && !present_sub.emit_render_start &&
+                pres1.present_id == 1 && !pres1.emit_render_end &&
+                tracker.PendingPresentCount() == 0,
+            "Present scheduler and OnPresentStart did not track frame 1");
+
+    // Queue cap enforcement and monotonic IDs across ResetInFlight.
+    for (size_t i = 0; i < LowLatency::FrameTracker::MAX_SIM_QUEUE + 3; ++i) {
+      (void)tracker.BeginSimulation();
+      (void)tracker.OnFlipReserved();
+    }
+    Require(name, "latency sim queue cap",
+            tracker.PendingSimCount() == LowLatency::FrameTracker::MAX_SIM_QUEUE,
+            "FrameTracker did not bound pending simulation queue");
+    for (size_t i = 0; i < LowLatency::FrameTracker::MAX_PRESENT_QUEUE + 4; ++i) {
+      (void)tracker.OnQueueSubmit(false);
+      (void)tracker.OnFlipCompleted();
+    }
+    Require(name, "latency present queue cap",
+            tracker.PendingPresentCount() ==
+                LowLatency::FrameTracker::MAX_PRESENT_QUEUE,
+            "FrameTracker did not bound pending present queue");
+    const uint64_t before_reset = tracker.OnPresentStart().present_id;
+    tracker.ResetInFlight();
+    const auto after_reset = tracker.BeginSimulation();
+    Require(name, "latency reset monotonicity",
+            tracker.PendingSimCount() == 0 &&
+                tracker.PendingPresentCount() == 0 &&
+                after_reset.started_sim_id > before_reset,
+            "ResetInFlight did not clear queues while preserving monotonic IDs");
+  }
+
+  // 3. BarrierBatch pure + Image::AppendBarriers + live CommandBuffer coalescing tests.
+  const auto MakeInfo = [](uint32_t levels, uint32_t layers) {
+    ImageInfo info{};
+    info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+    info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+    info.type = Prospero::ImageType::kColor2D;
+    info.extent = {8, 8, 1};
+    info.resources = {levels, layers};
+    info.pitch = 8;
+    info.bytes_per_block = 4;
+    info.samples = 1;
+    info.tile_mode = Prospero::TileMode::kLinear;
+    return info;
+  };
+  Image img_a(context, scheduler, MakeInfo(2, 3));
+  Image img_b(context, scheduler, MakeInfo(1, 1));
+  Buffer buf_a(context, scheduler, MemoryUsage::DeviceLocal, 0,
+               vk::BufferUsageFlagBits::eStorageBuffer |
+                   vk::BufferUsageFlagBits::eTransferSrc |
+                   vk::BufferUsageFlagBits::eTransferDst,
+               4096);
+  Buffer buf_b(context, scheduler, MemoryUsage::DeviceLocal, 0,
+               vk::BufferUsageFlagBits::eStorageBuffer |
+                   vk::BufferUsageFlagBits::eTransferSrc |
+                   vk::BufferUsageFlagBits::eTransferDst,
+               4096);
+
+  // Image::AppendBarriers adjacent layer/mip coalescing & uniform collapse on partial transition.
+  {
+    const auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
+                        vk::PipelineStageFlagBits2::eComputeShader;
+    (void)img_a.GetBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::AccessFlagBits2::eShaderRead, stages, {});
+    // Transition mip 0 layers 0..2 and mip 1 layers 0..2 partially -> leaves split state.
+    const auto b_partial1 = img_a.GetBarriers(
+        vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        ImageSubresourceRange{0, 2, 0, 2});
+    Require(name, "image append mip+layer coalesce",
+            b_partial1.size() == 1 &&
+                b_partial1[0].subresourceRange.baseMipLevel == 0 &&
+                b_partial1[0].subresourceRange.levelCount == 2 &&
+                b_partial1[0].subresourceRange.baseArrayLayer == 0 &&
+                b_partial1[0].subresourceRange.layerCount == 2 &&
+                !img_a.backing.subresource_states.empty(),
+            "Image::AppendBarriers did not coalesce 2x2 subresources into 1 barrier");
+    // Transition remaining layer 2 across both mips -> all subresources now match, must collapse!
+    const auto b_partial2 = img_a.GetBarriers(
+        vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        ImageSubresourceRange{0, 2, 2, 1});
+    Require(name, "image partial uniform collapse",
+            b_partial2.size() == 1 &&
+                b_partial2[0].subresourceRange.levelCount == 2 &&
+                b_partial2[0].subresourceRange.baseArrayLayer == 2 &&
+                b_partial2[0].subresourceRange.layerCount == 1 &&
+                img_a.backing.subresource_states.empty() &&
+                img_a.backing.state.layout == vk::ImageLayout::eGeneral,
+            "Partial transition reaching uniform state did not collapse subresource_states");
+  }
+
+  HW::Context registers{};
+  HW::UserConfig user_config{};
+  HW::Shader shaders{};
+  scheduler.Begin(registers, user_config, shaders);
+
+  // BarrierBatch pure unit tests using a valid recording command buffer for flush checks.
+  {
+    BarrierBatch batch;
+    // Memory barrier stage/access unioning.
+    batch.QueueMemoryBarrier({
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+    });
+    batch.QueueMemoryBarrier({
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+    });
+    Require(name, "batch memory union",
+            batch.HasMemoryBarrier() &&
+                batch.MemoryBarrier().srcStageMask ==
+                    (vk::PipelineStageFlagBits2::eComputeShader |
+                     vk::PipelineStageFlagBits2::eTransfer) &&
+                batch.MemoryBarrier().dstAccessMask ==
+                    (vk::AccessFlagBits2::eTransferRead |
+                     vk::AccessFlagBits2::eShaderRead),
+            "BarrierBatch did not union global MemoryBarrier2 masks");
+
+    // Buffer barrier transitive merging (touching + bridging) vs disjoint preservation.
+    auto make_buf_barrier = [](vk::Buffer buf, uint64_t offset, uint64_t size,
+                               vk::PipelineStageFlags2 dst_stage) {
+      vk::BufferMemoryBarrier2 b{};
+      b.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      b.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+      b.dstStageMask = dst_stage;
+      b.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.buffer = buf;
+      b.offset = offset;
+      b.size = size;
+      return b;
+    };
+    batch.QueueBufferBarrier(make_buf_barrier(
+        buf_a.Handle(), 0, 256, vk::PipelineStageFlagBits2::eComputeShader));
+    batch.QueueBufferBarrier(make_buf_barrier(
+        buf_a.Handle(), 512, 256, vk::PipelineStageFlagBits2::eFragmentShader));
+    batch.QueueBufferBarrier(make_buf_barrier(
+        buf_b.Handle(), 0, 128, vk::PipelineStageFlagBits2::eComputeShader));
+    Require(name, "batch disjoint buffers kept",
+            batch.BufferBarriers().size() == 3,
+            "Disjoint buffer barriers were unexpectedly merged");
+    // Bridge [0..256) and [512..768) with [256..512) -> transitive single range [0..768)!
+    batch.QueueBufferBarrier(make_buf_barrier(
+        buf_a.Handle(), 256, 256, vk::PipelineStageFlagBits2::eVertexShader));
+    Require(name, "batch buffer transitive merge",
+            batch.BufferBarriers().size() == 2 &&
+                batch.BufferBarriers()[0].buffer == buf_a.Handle() &&
+                batch.BufferBarriers()[0].offset == 0 &&
+                batch.BufferBarriers()[0].size == 768 &&
+                batch.BufferBarriers()[0].dstStageMask ==
+                    (vk::PipelineStageFlagBits2::eComputeShader |
+                     vk::PipelineStageFlagBits2::eFragmentShader |
+                     vk::PipelineStageFlagBits2::eVertexShader),
+            "Bridging buffer barrier did not transitively merge ranges and stages");
+    // VK_WHOLE_SIZE merge on buf_b.
+    batch.QueueBufferBarrier(make_buf_barrier(
+        buf_b.Handle(), 64, VK_WHOLE_SIZE,
+        vk::PipelineStageFlagBits2::eFragmentShader));
+    Require(name, "batch buffer whole size merge",
+            batch.BufferBarriers().size() == 2 &&
+                batch.BufferBarriers()[1].offset == 0 &&
+                batch.BufferBarriers()[1].size == VK_WHOLE_SIZE,
+            "VK_WHOLE_SIZE buffer barrier did not merge cleanly");
+
+    batch.Clear();
+
+    // Out-of-order adjacent layer merging on same image + overlap early flush.
+    auto make_img_barrier = [](vk::Image img, uint32_t mip, uint32_t layer,
+                               vk::ImageLayout old_l, vk::ImageLayout new_l) {
+      vk::ImageMemoryBarrier2 b{};
+      b.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      b.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+      b.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+      b.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+      b.oldLayout = old_l;
+      b.newLayout = new_l;
+      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.image = img;
+      b.subresourceRange = {vk::ImageAspectFlagBits::eColor, mip, 1, layer, 1};
+      return b;
+    };
+    const auto raw_cmd = scheduler.Current().StateHandle();
+    const RecordedCommandCounter counter;
+    const auto b_l0 = make_img_barrier(img_a.backing.image, 0, 0,
+                                       vk::ImageLayout::eUndefined,
+                                       vk::ImageLayout::eGeneral);
+    const auto b_l2 = make_img_barrier(img_a.backing.image, 0, 2,
+                                       vk::ImageLayout::eUndefined,
+                                       vk::ImageLayout::eGeneral);
+    const auto b_l1 = make_img_barrier(img_a.backing.image, 0, 1,
+                                       vk::ImageLayout::eUndefined,
+                                       vk::ImageLayout::eGeneral);
+    const auto b_other = make_img_barrier(img_b.backing.image, 0, 0,
+                                          vk::ImageLayout::eUndefined,
+                                          vk::ImageLayout::eGeneral);
+    Require(name, "batch out-of-order layer coalesce",
+            !batch.QueueImageBarriers(std::span{&b_l0, 1}, raw_cmd) &&
+                !batch.QueueImageBarriers(std::span{&b_l2, 1}, raw_cmd) &&
+                !batch.QueueImageBarriers(std::span{&b_l1, 1}, raw_cmd) &&
+                !batch.QueueImageBarriers(std::span{&b_other, 1}, raw_cmd) &&
+                batch.ImageBarriers().size() == 2 &&
+                batch.ImageBarriers()[0].subresourceRange.baseArrayLayer == 0 &&
+                batch.ImageBarriers()[0].subresourceRange.layerCount == 3 &&
+                RecordedCommandCounter::barriers == 0,
+            "Out-of-order adjacent image layers did not coalesce without flushing");
+
+    // Overlapping subresource on img_a must flush the previous batch first.
+    const auto b_overlap = make_img_barrier(
+        img_a.backing.image, 0, 1, vk::ImageLayout::eGeneral,
+        vk::ImageLayout::eShaderReadOnlyOptimal);
+    const bool flushed_on_overlap =
+        batch.QueueImageBarriers(std::span{&b_overlap, 1}, raw_cmd);
+    Require(name, "batch overlap early flush",
+            flushed_on_overlap && RecordedCommandCounter::barriers == 1 &&
+                batch.ImageBarriers().size() == 1 &&
+                batch.ImageBarriers()[0].newLayout ==
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+            "Overlapping image transition did not flush pending batch first");
+    batch.Flush(raw_cmd);
+    Require(name, "batch final flush",
+            batch.Empty() && RecordedCommandCounter::barriers == 2 &&
+                batch.FlushCount() == 2,
+            "Final BarrierBatch::Flush did not emit expected barrier");
+  }
+
+  // 4. Live CommandBuffer integration: multiple Transits + ComputeSync + ShaderWriteHazard -> 1 vkCmdPipelineBarrier2.
+  {
+    img_a.backing.state = {};
+    img_a.backing.subresource_states.clear();
+    img_b.backing.state = {};
+    img_b.backing.subresource_states.clear();
+
+    auto &cmd = scheduler.Current();
+    cmd.FlushBarriers();
+    const RecordedCommandCounter counter;
+    img_a.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
+                  vk::AccessFlagBits2::eShaderRead, {}, cmd);
+    img_b.Transit(vk::ImageLayout::eGeneral,
+                  vk::AccessFlagBits2::eShaderWrite, {}, cmd);
+    ComputeSyncBarrier(cmd, false);
+    ShaderWriteHazardBarrier(cmd, vk::PipelineStageFlagBits2::eComputeShader);
+    Require(name, "cmdbuf deferred queueing",
+            cmd.HasPendingBarriers() && RecordedCommandCounter::barriers == 0,
+            "CommandBuffer flushed barriers prematurely before GPU action");
+    (void)cmd.Handle();
+    Require(name, "cmdbuf single coalesced flush",
+            !cmd.HasPendingBarriers() && RecordedCommandCounter::barriers == 1,
+            "CommandBuffer::Handle did not coalesce 4 queued barriers into 1 vkCmdPipelineBarrier2");
+  }
+
+  scheduler.Finish();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckDepthTextureEncoding() {
   const ShaderTextureResource disabled_sampler_tweaks{{
       0x05135600u,
@@ -67608,6 +67945,11 @@ int main(int argc, char **argv) {
     CheckImageTransitionState(vulkan.RuntimeRenderer());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vodka-barrier-latency-only") == 0) {
+    VulkanHarness vulkan;
+    CheckVodkaBarrierAndLatency(vulkan.RuntimeRenderer());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
@@ -67796,6 +68138,7 @@ int main(int argc, char **argv) {
   CheckWave64UniformDeduplication(vulkan);
   CheckWave64WorkgroupMode(vulkan);
   CheckVodkaShaderOptPasses(vulkan);
+  CheckVodkaBarrierAndLatency(vulkan.RuntimeRenderer());
   CheckBranchlessRobustBufferLoads(vulkan);
   CheckNonCoherentBufferStoreOmitsVolatile(vulkan);
   CheckAlignedLoadBdaFastPath(vulkan);
