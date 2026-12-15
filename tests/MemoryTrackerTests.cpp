@@ -1467,6 +1467,327 @@ void TestBatchedCpuUploadSlices() {
   Release(memory);
 }
 
+struct ScopedHotWatchConfig {
+  explicit ScopedHotWatchConfig(Libs::Graphics::HotWatchConfig cfg)
+      : prev(Libs::Graphics::HotWatchConfig::SetForTests(cfg)) {}
+  ~ScopedHotWatchConfig() { (void)Libs::Graphics::HotWatchConfig::SetForTests(prev); }
+  Libs::Graphics::HotWatchConfig prev;
+};
+
+void TestHotPageTemporaryUnguardingAndCooldown() {
+  ScopedHotWatchConfig hot_cfg(
+      {.rest_ms = 250, .fault_window_ms = 150, .fault_threshold = 3, .max_pages = 128});
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(4);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto total = page_size * 4;
+
+  // Initial arm of cold pages -> PAGE_READONLY, no hot pages.
+  tracker.ForEachUploadRange(address, total, false,
+                             [](uint64_t, uint64_t) noexcept {},
+                             []() noexcept {});
+  Check(!tracker.HasHotCpuPages() && Protection(memory) == PAGE_READONLY,
+        "initial arm did not protect cold pages");
+
+  // Rapid faults before threshold must still re-arm PAGE_READONLY.
+  const uint32_t threshold = Libs::Graphics::HotWatchConfig::Get().fault_threshold;
+  uint32_t cold_hits = 0;
+  uint32_t hot_hits = 0;
+  for (uint32_t f = 1; f < threshold; ++f) {
+    tracker.MarkRegionAsCpuModified(address, page_size);
+    ResetProtectionLog();
+    cold_hits = 0;
+    hot_hits = 0;
+    const uint64_t t0 = Libs::Graphics::TrackerNowMs();
+    tracker.ForEachReadUploadRange(
+        address, page_size, t0,
+        [&](uint64_t start, uint64_t bytes, bool is_hot) noexcept {
+          Check(start == address && bytes == page_size, "pre-threshold fault range mismatch");
+          if (is_hot) {
+            ++hot_hits;
+          } else {
+            ++cold_hits;
+          }
+        },
+        []() noexcept {});
+    Check(g_protection_calls == 1 && cold_hits == 1 && hot_hits == 0 &&
+              !tracker.HasHotCpuPages() && Protection(memory) == PAGE_READONLY,
+          "pre-threshold rapid fault must still re-arm PAGE_READONLY");
+  }
+
+  // Threshold-th rapid fault within window -> next read upload promotes page 0 to hot-rest with 0 VirtualProtect!
+  tracker.MarkRegionAsCpuModified(address, page_size);
+  ResetProtectionLog();
+  cold_hits = 0;
+  hot_hits = 0;
+  const uint64_t t1 = Libs::Graphics::TrackerNowMs();
+  tracker.ForEachReadUploadRange(
+      address, page_size, t1,
+      [&](uint64_t start, uint64_t bytes, bool is_hot) noexcept {
+        Check(start == address && bytes == page_size, "threshold fault range mismatch");
+        if (is_hot) {
+          ++hot_hits;
+        } else {
+          ++cold_hits;
+        }
+      },
+      []() noexcept {});
+  Check(g_protection_calls == 0 && cold_hits == 0 && hot_hits == 1 &&
+            tracker.HasHotCpuPages() && tracker.HotCpuPageCount() == 1 &&
+            tracker.IsRegionCpuModified(address, page_size) &&
+            IsWritable(memory),
+        "threshold rapid fault did not promote page to hot-rest without VirtualProtect");
+
+  // 64-bit hash dedup & batched slice check + sync_epoch skip.
+  Check(tracker.CompareAndUpdateHotHash(address, 0x1111222233334444ull, t1, 10u),
+        "first hot hash must report changed");
+  Check(!tracker.CompareAndUpdateHotHash(address, 0x1111222233334444ull, t1 + 1, 10u),
+        "identical hot hash must report unchanged");
+
+  // Same sync_epoch skips already-verified hot page in ForEachReadUploadRange.
+  hot_hits = 0;
+  tracker.ForEachReadUploadRange(
+      address, page_size, t1 + 1,
+      [&](uint64_t, uint64_t, bool is_hot) noexcept {
+        if (is_hot) {
+          ++hot_hits;
+        }
+      },
+      []() noexcept {}, 10u);
+  Check(hot_hits == 0, "same sync_epoch did not skip already-verified hot page");
+
+  // Next sync_epoch re-emits hot page; batched slice filter detects changed hash.
+  hot_hits = 0;
+  tracker.ForEachReadUploadRange(
+      address, page_size, t1 + 2,
+      [&](uint64_t, uint64_t, bool is_hot) noexcept {
+        if (is_hot) {
+          ++hot_hits;
+        }
+      },
+      []() noexcept {}, 11u);
+  Check(hot_hits == 1, "new sync_epoch did not re-emit hot page");
+
+  std::vector<uint32_t> changed;
+  const std::array<uint64_t, 2> slice_hashes{0x5555666677778888ull, 0x9999aaaabbbbccccull};
+  tracker.FilterAndUpdateHotSliceHashes(address, slice_hashes, t1 + 2, 11u, changed);
+  Check(changed.size() == 2 && changed[0] == 0 && changed[1] == 1,
+        "batched hot slice filter did not report changed hot + non-hot pages");
+  tracker.FilterAndUpdateHotSliceHashes(address, slice_hashes, t1 + 2, 11u, changed);
+  Check(changed.size() == 1 && changed[0] == 1,
+        "batched hot slice filter re-reported unchanged hot page");
+
+  tracker.InvalidateHotHashes(address, page_size);
+  hot_hits = 0;
+  tracker.ForEachReadUploadRange(
+      address, page_size, t1 + 3,
+      [&](uint64_t, uint64_t, bool is_hot) noexcept {
+        if (is_hot) {
+          ++hot_hits;
+        }
+      },
+      []() noexcept {}, 11u);
+  Check(hot_hits == 1, "InvalidateHotHashes did not force re-check within same sync_epoch");
+  Check(tracker.CompareAndUpdateHotHash(address, 0x5555666677778888ull, t1 + 3, 11u),
+        "invalidated hot hash must report changed");
+
+  // GPU write immediately evicts hot status and arms PAGE_NOACCESS with balanced refcounts.
+  ResetProtectionLog();
+  uint32_t gpu_upload_ranges = 0;
+  tracker.ForEachGpuWriteUploadRange(
+      address, page_size,
+      [&](uint64_t start, uint64_t bytes) noexcept {
+        Check(start == address && bytes == page_size, "gpu write hot eviction range mismatch");
+        ++gpu_upload_ranges;
+      },
+      []() noexcept {});
+  Check(gpu_upload_ranges == 1 && g_protection_calls == 1 &&
+            !tracker.HasHotCpuPages() && tracker.HotCpuPageCount() == 0 &&
+            tracker.IsRegionGpuModified(address, page_size) &&
+            !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_NOACCESS,
+        "GPU write did not evict hot page and arm PAGE_NOACCESS");
+
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  Check(Protection(memory) == PAGE_READONLY, "unmarking evicted hot GPU page did not restore RO");
+  tracker.MarkRegionAsCpuModified(address, total);
+  Check(IsWritable(memory), "final cleanup did not restore RW");
+  Release(memory);
+}
+
+void TestHotPageCooldownRearmsProtection() {
+  ScopedHotWatchConfig hot_cfg(
+      {.rest_ms = 250, .fault_window_ms = 150, .fault_threshold = 3, .max_pages = 128});
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(2);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto total = page_size * 2;
+
+  tracker.ForEachUploadRange(address, total, false,
+                             [](uint64_t, uint64_t) noexcept {},
+                             []() noexcept {});
+  // Trigger threshold rapid faults on page 0 and promote to hot-rest.
+  const uint32_t threshold = Libs::Graphics::HotWatchConfig::Get().fault_threshold;
+  for (uint32_t f = 1; f < threshold; ++f) {
+    tracker.MarkRegionAsCpuModified(address, page_size);
+    tracker.ForEachUploadRange(address, page_size, false,
+                               [](uint64_t, uint64_t) noexcept {},
+                               []() noexcept {});
+  }
+  tracker.MarkRegionAsCpuModified(address, page_size);
+  const uint64_t t_promote = Libs::Graphics::TrackerNowMs();
+  tracker.ForEachReadUploadRange(
+      address, page_size, t_promote,
+      [](uint64_t, uint64_t, bool) noexcept {}, []() noexcept {});
+  Check(tracker.HasHotCpuPages() && IsWritable(memory),
+        "cooldown test did not promote page 0 to hot-rest");
+
+  // Sweep before expiry keeps page hot with 0 protection calls.
+  ResetProtectionLog();
+  uint32_t active_hits = 0;
+  uint32_t cooled_hits = 0;
+  tracker.ForEachHotCpuPage(
+      t_promote + 10,
+      [&](uint64_t start, uint64_t bytes) {
+        Check(start == address && bytes == page_size, "active hot sweep range mismatch");
+        ++active_hits;
+      },
+      [&](uint64_t, uint64_t) { ++cooled_hits; });
+  Check(active_hits == 1 && cooled_hits == 0 && g_protection_calls == 0 &&
+            tracker.HasHotCpuPages() && IsWritable(memory),
+        "pre-expiry hot sweep unexpectedly cooled page");
+
+  // Sweep past expiry cools page, re-arms PAGE_READONLY, and emits final cooled range.
+  ResetProtectionLog();
+  active_hits = 0;
+  cooled_hits = 0;
+  const uint64_t t_expired = t_promote + Libs::Graphics::HotWatchConfig::Get().rest_ms + 50;
+  tracker.ForEachHotCpuPage(
+      t_expired,
+      [&](uint64_t, uint64_t) { ++active_hits; },
+      [&](uint64_t start, uint64_t bytes) {
+        Check(start == address && bytes == page_size, "cooled hot sweep range mismatch");
+        ++cooled_hits;
+      });
+  Check(active_hits == 0 && cooled_hits == 1 && g_protection_calls == 1 &&
+            !tracker.HasHotCpuPages() && !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_READONLY,
+        "expired hot sweep did not cool page and re-arm PAGE_READONLY");
+
+  tracker.MarkRegionAsCpuModified(address, total);
+  Release(memory);
+}
+
+void TestHotPageBatchedBdaSlicesSkipProtect() {
+  ScopedHotWatchConfig hot_cfg(
+      {.rest_ms = 250, .fault_window_ms = 150, .fault_threshold = 3, .max_pages = 128});
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(6);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto total = page_size * 6;
+
+  tracker.ForEachUploadRange(address, total, false,
+                             [](uint64_t, uint64_t) noexcept {},
+                             []() noexcept {});
+  // Fault pages 0 and 2 threshold times so they become hot; fault page 4 only once (cold).
+  const uint32_t threshold = Libs::Graphics::HotWatchConfig::Get().fault_threshold;
+  for (uint32_t f = 1; f < threshold; ++f) {
+    tracker.MarkRegionAsCpuModified(address + page_size * 0, page_size);
+    tracker.MarkRegionAsCpuModified(address + page_size * 2, page_size);
+    tracker.ForEachUploadRange(address, total, false,
+                               [](uint64_t, uint64_t) noexcept {},
+                               []() noexcept {});
+  }
+  tracker.MarkRegionAsCpuModified(address + page_size * 0, page_size);
+  tracker.MarkRegionAsCpuModified(address + page_size * 2, page_size);
+  tracker.MarkRegionAsCpuModified(address + page_size * 4, page_size);
+
+  const std::array<std::pair<uint64_t, uint64_t>, 3> slices{{
+      {address + page_size * 0, page_size},
+      {address + page_size * 2, page_size},
+      {address + page_size * 4, page_size},
+  }};
+  uint32_t hot_count = 0;
+  uint32_t cold_count = 0;
+  ResetProtectionLog();
+  tracker.ForEachCpuUploadSlicesHot(
+      slices, Libs::Graphics::TrackerNowMs(),
+      [&](size_t tag, uint64_t start, uint64_t bytes, bool is_hot) noexcept {
+        Check(bytes == page_size, "batched hot slice size mismatch");
+        if (tag == 0 || tag == 1) {
+          Check(is_hot && start == slices[tag].first, "pages 0 and 2 must be emitted hot");
+          ++hot_count;
+        } else {
+          Check(!is_hot && start == slices[2].first, "page 4 must be emitted cold");
+          ++cold_count;
+        }
+      });
+  Check(hot_count == 2 && cold_count == 1 && g_protection_calls == 1 &&
+            g_protection_log[0].address == address + page_size * 4 &&
+            g_protection_log[0].size == page_size &&
+            IsWritable(memory) && IsWritable(memory + page_size * 2) &&
+            Protection(memory + page_size * 4) == PAGE_READONLY,
+        "batched BDA slices protected hot pages instead of skipping them");
+
+  tracker.EvictHotPages(address, total);
+  Check(!tracker.HasHotCpuPages(), "EvictHotPages did not clear hot page count");
+  tracker.MarkRegionAsCpuModified(address, total);
+  Release(memory);
+}
+
+void TestRegionChunkSummaryColdSkip() {
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr auto chunk_size = page_size * 64; // 256 KiB per summary bit
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = AllocateFixedGuestRange(chunk_size * 3, 0x200000);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto total = chunk_size * 3;
+
+  // Arm all 3 chunks clean.
+  tracker.ForEachUploadRange(address, total, false,
+                             [](uint64_t, uint64_t) noexcept {},
+                             []() noexcept {});
+  Check(!tracker.IsRegionCpuModified(address, total) &&
+            !tracker.IsRegionGpuModified(address, total) &&
+            !tracker.IsRegionGpuWriteBack(address, total),
+        "clean 3-chunk span must report all false via cold-skip summary");
+
+  // Dirty one page in chunk 1 (middle chunk); chunks 0 and 2 must remain clean.
+  const uint64_t mid_page = address + chunk_size + page_size * 5;
+  tracker.MarkRegionAsCpuModified(mid_page, page_size);
+  Check(!tracker.IsRegionCpuModified(address, chunk_size) &&
+            tracker.IsRegionCpuModified(address + chunk_size, chunk_size) &&
+            !tracker.IsRegionCpuModified(address + chunk_size * 2, chunk_size),
+        "chunk summary did not isolate CPU-dirty page to chunk 1");
+
+  // Mark one page in chunk 2 GPU-dirty, then move to async writeback, then finish.
+  const uint64_t hi_page = address + chunk_size * 2 + page_size * 3;
+  MarkGpuModified(tracker, hi_page, page_size);
+  Check(!tracker.IsRegionGpuModified(address, chunk_size * 2) &&
+            tracker.IsRegionGpuModified(address + chunk_size * 2, chunk_size),
+        "chunk summary did not isolate GPU-dirty page to chunk 2");
+
+  tracker.BeginAsyncDownload(hi_page, page_size);
+  Check(!tracker.IsRegionGpuModified(address, total) &&
+            !tracker.IsRegionGpuWriteBack(address, chunk_size * 2) &&
+            tracker.IsRegionGpuWriteBack(address + chunk_size * 2, chunk_size),
+        "chunk summary did not track BeginAsyncDownload transition");
+
+  tracker.FinishAsyncDownload(hi_page, page_size);
+  Check(!tracker.IsRegionGpuWriteBack(address, total),
+        "chunk summary did not clear after FinishAsyncDownload");
+
+  tracker.MarkRegionAsCpuModified(address, total);
+  Release(memory);
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1509,6 +1830,10 @@ int main(int argc, char **argv) {
   TestQueryRegionDirtyState();
   TestFusedGpuWriteUploadRange();
   TestBatchedCpuUploadSlices();
+  TestHotPageTemporaryUnguardingAndCooldown();
+  TestHotPageCooldownRearmsProtection();
+  TestHotPageBatchedBdaSlicesSkipProtect();
+  TestRegionChunkSummaryColdSkip();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

@@ -8596,7 +8596,8 @@ public:
       }
       Require(
           name, "repeated writes",
-          !cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+          !cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE) ||
+              cache.IsRegionHotCpuTracked(base, TRACKER_PAGE_SIZE),
           "a write fault on a page the CPU keeps rewriting was not uploaded");
     }
     snapshot_of(cache.GetBuffer(low), 8, 8);

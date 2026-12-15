@@ -112,10 +112,19 @@ public:
 	void               FlushPendingSubpageWrites(uint64_t vaddr, uint64_t size);
 	void               DiscardPendingSubpageWrites(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasPendingBdaSync() const noexcept {
-		return m_bda_sync_pending.load(std::memory_order_acquire) || m_has_pending_subpage_writes;
+		return m_bda_sync_pending.load(std::memory_order_acquire) || m_has_pending_subpage_writes ||
+		       (m_last_hot_bda_synced_epoch != m_hot_bda_sync_epoch &&
+		        m_memory_tracker.HasHotCpuPages());
 	}
+	void MarkHotBdaSyncNeeded() noexcept {
+		if (++m_hot_bda_sync_epoch == 0u) {
+			m_hot_bda_sync_epoch = 1u;
+		}
+	}
+	void               OnUnmapMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool IsRegionHotCpuTracked(uint64_t vaddr, uint64_t size);
 	// The tick of the latest async buffer write-back pending over the range's pages, or 0.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size) const;
 	bool                   WaitWriteBack(uint64_t address, uint64_t size);
@@ -210,7 +219,14 @@ private:
 	                                     bool is_written, bool is_texel_buffer,
 	                                     bool known_cpu_clean = false);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
-	                  uint64_t total_size, bool from_backing = false);
+	                  uint64_t total_size, bool from_backing = false,
+	                  std::span<const uint64_t> snapshot_offsets = {},
+	                  std::span<const uint8_t>  snapshot_bytes   = {});
+	[[nodiscard]] bool ShouldSweepHotBdaPages() const noexcept;
+	void ProcessHotSliceWithDedup(Buffer* buffer, uint64_t address, uint64_t bytes,
+	                              uint64_t now_ms, uint32_t sync_epoch, RangeSet* pending_subpage,
+	                              std::vector<BufferUpload>&   uploads,
+	                              std::vector<vk::BufferCopy>& copies, uint64_t& total_size);
 	void UploadSubpageWrites(const RangeSet& pending);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
@@ -256,6 +272,21 @@ private:
 	std::vector<vk::BufferMemoryBarrier2>             m_upload_after_barriers_scratch;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_bda_sync_ranges_scratch;
 	std::vector<Buffer*>                              m_bda_sync_buffers_scratch;
+	struct PendingHotSlice {
+		Buffer*  buffer  = nullptr;
+		uint64_t address = 0;
+		uint64_t bytes   = 0;
+	};
+	std::vector<PendingHotSlice>                      m_pending_hot_slices_scratch;
+	std::vector<uint8_t>                              m_hot_snapshot_scratch;
+	std::vector<uint64_t>                             m_upload_snapshot_offsets_scratch;
+	std::vector<uint64_t>                             m_hot_hashes_scratch;
+	std::vector<const uint8_t*>                       m_hot_direct_ptrs_scratch;
+	std::vector<uint32_t>                             m_hot_changed_indices_scratch;
+	std::vector<uint8_t>                              m_hot_fallback_scratch;
+	std::vector<uint32_t>                             m_hot_fallback_offsets_scratch;
+	uint32_t                                          m_hot_bda_sync_epoch        = 1u;
+	uint32_t                                          m_last_hot_bda_synced_epoch = 0u;
 	uint64_t                                          m_bda_access_tick = 0;
 	vk::PipelineStageFlags2                           m_bda_access_stages {};
 	MemoryTracker                                     m_memory_tracker;
