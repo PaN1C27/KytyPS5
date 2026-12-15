@@ -210,6 +210,20 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	}
 }
 
+bool File::CanReadAt() const {
+	return m_p->archive == nullptr && m_p->f != nullptr && SysFileCanReadAt(*m_p->f);
+}
+
+bool File::ReadAt(void* data, uint32_t size, uint64_t offset, uint32_t* bytes_read) const {
+	EXIT_IF(IsInvalid());
+
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
+		return false;
+	}
+
+	return SysFileReadAt(data, size, offset, *m_p->f, bytes_read);
+}
+
 void File::Write(const void* data, uint32_t size, uint32_t* bytes_written) {
 	EXIT_IF(IsInvalid());
 

@@ -48,6 +48,32 @@ function(clang_tidy_check target config headers dirs)
   endif()
 endfunction()
 
+function(kyty_apply_thin_lto target)
+	if(NOT KYTY_ENABLE_LTO)
+		return()
+	endif()
+	set(_kyty_lto_cfg "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
+	get_target_property(_kyty_target_type ${target} TYPE)
+	if(_kyty_target_type STREQUAL "EXECUTABLE")
+		set(_kyty_link_scope PRIVATE)
+	else()
+		set(_kyty_link_scope INTERFACE)
+	endif()
+	if(KYTY_CLANG_CL)
+		target_compile_options(${target} PRIVATE "$<${_kyty_lto_cfg}:/clang:-flto=thin>")
+		target_link_options(${target} ${_kyty_link_scope}
+			"$<${_kyty_lto_cfg}:/opt:lldltojobs=all>"
+			"$<${_kyty_lto_cfg}:/lldltocache:${CMAKE_BINARY_DIR}/thinlto_cache>"
+		)
+	elseif(CLANG AND (KYTY_LINKER STREQUAL LLD))
+		target_compile_options(${target} PRIVATE "$<${_kyty_lto_cfg}:-flto=thin>")
+		target_link_options(${target} ${_kyty_link_scope}
+			"$<${_kyty_lto_cfg}:-flto=thin>"
+			"$<${_kyty_lto_cfg}:-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto_cache>"
+		)
+	endif()
+endfunction()
+
 macro(config_compiler_and_linker)
 
 set(KYTY_WARNINGS_ARE_ERRORS OFF)

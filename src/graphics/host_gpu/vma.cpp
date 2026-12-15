@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/aftermath.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -251,6 +252,8 @@ void GraphicContext::LogDeviceFaultInfo() {
 			Log::WriteToConsoleAndLog(fmt::format("    {}\n", format_checkpoint(seq)));
 		}
 	}
+
+	Aftermath::WaitForCrashDump();
 }
 
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {

@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <magic_enum.hpp>
 #include <vector>
@@ -543,6 +544,13 @@ bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking) {
 	EXIT_NOT_IMPLEMENTED(num == 0 || num > OUT_PORTS_MAX);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
+
+	static const bool enable_audio_mmcss = [] {
+		const char* env = std::getenv("KYTY_AUDIO_MMCSS");
+		return env == nullptr || std::strcmp(env, "0") != 0;
+	}();
+	thread_local Common::Thread::MmcssGuard audio_mmcss(
+	    enable_audio_mmcss ? "Pro Audio" : nullptr, true);
 
 	const auto&                     first_port = m_out_ports[params[0].handle.GetId()];
 	std::array<bool, OUT_PORTS_MAX> paced {};

@@ -54,6 +54,7 @@ include("${KYTY_SOURCE_DIR}/utils.cmake")
 include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
+option(KYTY_ENABLE_LTO "Enable ThinLTO on Kyty targets in Release builds" ON)
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -463,6 +464,7 @@ add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
 target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
 configure_macos_guest_address_space(kyty_emulator_core)
+kyty_apply_thin_lto(kyty_emulator_core)
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
@@ -1043,6 +1045,7 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp")
+kyty_apply_thin_lto(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

@@ -6,22 +6,27 @@
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
+#include "common/stallWatchdog.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #ifdef __linux__
 #include <sched.h>
@@ -201,6 +206,122 @@ TEST(File, GetTimesReportsExactNanoseconds) {
 	EXPECT_EQ(open_times->write_ns, WRITE_NS);
 	in.Close();
 	std::filesystem::remove(path);
+}
+
+TEST(File, ReadAtConcurrentRandomOffsetsPreserveCursorAndVerifyEof) {
+	const auto path = std::filesystem::temp_directory_path() / "kyty_common_readat_test.bin";
+	std::filesystem::remove(path);
+
+	constexpr uint32_t   kFileSize = 256u * 1024u;
+	std::vector<uint8_t> expected(kFileSize);
+	for (uint32_t i = 0; i < kFileSize; ++i) {
+		expected[i] = static_cast<uint8_t>(((i * 131u) + 17u) ^ (i >> 8u));
+	}
+	{
+		Common::File out;
+		ASSERT_TRUE(out.Create(path));
+		out.Write(expected.data(), kFileSize);
+		ASSERT_EQ(out.Size(), kFileSize);
+	}
+
+	{
+		Common::File rw;
+		ASSERT_TRUE(rw.Open(path, Common::File::Mode::ReadWrite));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		EXPECT_FALSE(rw.CanReadAt());
+#endif
+	}
+
+	Common::File in;
+	ASSERT_TRUE(in.Open(path, Common::File::Mode::Read));
+	ASSERT_TRUE(in.CanReadAt());
+	ASSERT_TRUE(in.Seek(123));
+	ASSERT_EQ(in.Tell(), 123u);
+
+	constexpr int            kThreads    = 8;
+	constexpr int            kReadsPerTh = 500;
+	std::atomic<uint32_t>    failures {0};
+	std::vector<std::thread> workers;
+	workers.reserve(kThreads);
+	for (int t = 0; t < kThreads; ++t) {
+		workers.emplace_back([&, t] {
+			std::mt19937                      rng(0x9e3779b9u + static_cast<uint32_t>(t) * 101u);
+			std::uniform_int_distribution<uint32_t> off_dist(0, kFileSize + 256u);
+			std::uniform_int_distribution<uint32_t> len_dist(1, 4096u);
+			std::vector<uint8_t>              buf(4096u);
+			for (int i = 0; i < kReadsPerTh; ++i) {
+				const uint32_t off = off_dist(rng);
+				const uint32_t len = len_dist(rng);
+				uint32_t       got = 0xdeadbeefu;
+				if (!in.ReadAt(buf.data(), len, off, &got)) {
+					failures.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				const uint32_t want =
+				    off < kFileSize ? std::min<uint32_t>(len, kFileSize - off) : 0u;
+				if (got != want ||
+				    (want != 0 && std::memcmp(buf.data(), expected.data() + off, want) != 0)) {
+					failures.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		});
+	}
+	for (auto& w: workers) {
+		w.join();
+	}
+
+	EXPECT_EQ(failures.load(), 0u);
+	EXPECT_EQ(in.Tell(), 123u);
+
+	// Verify reading sequentially from the preserved cursor still works.
+	uint8_t seq[16] {};
+	uint32_t seq_read = 0;
+	in.Read(seq, sizeof(seq), &seq_read);
+	EXPECT_EQ(seq_read, sizeof(seq));
+	EXPECT_EQ(std::memcmp(seq, expected.data() + 123, sizeof(seq)), 0);
+
+	in.Close();
+	std::filesystem::remove(path);
+}
+
+TEST(StallWatchdog, ScopedWaitNestsRestoresAndFormatsState) {
+	{
+		Common::StallWatchdog::ScopedWait outer(Common::StallWatchdog::WaitKind::GpuSemaphore,
+		                                        0x1234ull);
+		const auto                        s_outer = Common::StallWatchdog::FormatStallState("outer");
+		EXPECT_NE(s_outer.find("GpuSemaphore"), std::string::npos);
+		EXPECT_NE(s_outer.find("0x1234"), std::string::npos);
+		{
+			Common::StallWatchdog::ScopedWait inner(Common::StallWatchdog::WaitKind::FileIo,
+			                                        0x5678ull);
+			const auto s_inner = Common::StallWatchdog::FormatStallState("inner");
+			EXPECT_NE(s_inner.find("FileIo"), std::string::npos);
+			EXPECT_NE(s_inner.find("0x5678"), std::string::npos);
+			EXPECT_EQ(s_inner.find("0x1234"), std::string::npos);
+		}
+		const auto s_restored = Common::StallWatchdog::FormatStallState("restored");
+		EXPECT_NE(s_restored.find("GpuSemaphore"), std::string::npos);
+		EXPECT_NE(s_restored.find("0x1234"), std::string::npos);
+	}
+	const auto s_cleared = Common::StallWatchdog::FormatStallState("cleared");
+	EXPECT_EQ(s_cleared.find("0x1234"), std::string::npos);
+	EXPECT_EQ(s_cleared.find("0x5678"), std::string::npos);
+
+	Common::StallWatchdog::NotifyFrameProgress();
+	const auto s_frame = Common::StallWatchdog::FormatStallState("frame");
+	EXPECT_EQ(s_frame.find("frames=0 "), std::string::npos);
+}
+
+TEST(Thread, MmcssGuardAndEfficiencyCoreHintSmoke) {
+	Common::InitializeThreads();
+	std::thread([] {
+		Common::Thread::BindBackgroundToEfficiencyCores();
+		Common::Thread::MmcssGuard noop_guard(nullptr);
+		Common::Thread::MmcssGuard games_guard("Games");
+		(void)noop_guard;
+		(void)games_guard;
+	}).join();
+	SUCCEED();
 }
 
 std::string ReadAll(const std::filesystem::path& path) {

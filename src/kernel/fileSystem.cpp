@@ -23,8 +23,10 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <shared_mutex>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -80,6 +82,7 @@ struct File {
 	std::atomic_bool                    close_on_exec;
 	SpecialFile                         special;
 	Common::Mutex                       mutex;
+	std::shared_mutex                   io_rw_mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
 };
@@ -625,11 +628,13 @@ int KYTY_SYSV_ABI KernelClose(int d) {
 
 	EXIT_IF(!file->opened);
 
-	if (!file->directory && file->special == SpecialFile::None) {
-		file->f.Close();
+	{
+		std::unique_lock io_lock(file->io_rw_mutex);
+		if (!file->directory && file->special == SpecialFile::None) {
+			file->f.Close();
+		}
+		file->opened = false;
 	}
-
-	file->opened = false;
 
 	LOGF("\tClose: %s\n", Common::PathToString(file->real_name).c_str());
 
@@ -829,6 +834,39 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		return static_cast<int64_t>(nbytes);
 	}
 
+	if (!file->writable.load(std::memory_order_relaxed) &&
+	    file->readable.load(std::memory_order_relaxed) &&
+	    !file->directory.load(std::memory_order_relaxed)) {
+		std::shared_lock io_lock(file->io_rw_mutex);
+		if (!file->opened.load(std::memory_order_acquire)) {
+			return KERNEL_ERROR_EBADF;
+		}
+		if (file->f.IsInvalid()) {
+			return KERNEL_ERROR_EIO;
+		}
+		if (file->f.CanReadAt()) {
+			const auto file_size = file->f.Size();
+			const auto remaining = static_cast<uint64_t>(offset) < file_size
+			                           ? file_size - static_cast<uint64_t>(offset)
+			                           : 0;
+			const auto to_read = static_cast<uint32_t>(std::min<uint64_t>(nbytes, remaining));
+			if (to_read == 0) {
+				LOGF("\tRead 0 bytes (pos = %" PRId64 ") from: %s\n", offset,
+				     Common::PathToString(file->real_name).c_str());
+				return 0;
+			}
+			Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf), to_read);
+			uint32_t bytes_read = 0;
+			if (file->f.ReadAt(buf, to_read, static_cast<uint64_t>(offset), &bytes_read)) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes,
+				                           bytes_read);
+				LOGF("\tRead %u bytes (pos = %" PRId64 ") from: %s\n", bytes_read, offset,
+				     Common::PathToString(file->real_name).c_str());
+				return bytes_read;
+			}
+		}
+	}
+
 	file->mutex.Lock();
 
 	bool       is_invalid = file->f.IsInvalid();
@@ -902,6 +940,56 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	auto* file = g_files->GetFile(d);
 	if (file == nullptr || !file->opened || !file->readable) {
 		return KERNEL_ERROR_EBADF;
+	}
+
+	if (!file->writable.load(std::memory_order_relaxed) &&
+	    file->special == SpecialFile::None &&
+	    !file->directory.load(std::memory_order_relaxed) && total != 0) {
+		std::shared_lock io_lock(file->io_rw_mutex);
+		if (!file->opened.load(std::memory_order_acquire)) {
+			return KERNEL_ERROR_EBADF;
+		}
+		if (file->f.IsInvalid()) {
+			return KERNEL_ERROR_EIO;
+		}
+		if (file->f.CanReadAt()) {
+			const auto file_size = file->f.Size();
+			auto       remaining =
+			    static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
+			uint64_t cur_offset = static_cast<uint64_t>(offset);
+			int64_t  bytes_read = 0;
+			bool     used_fast  = true;
+			for (const auto& buffer: buffers) {
+				if (remaining == 0) {
+					break;
+				}
+				if (buffer.iov_len == 0) {
+					continue;
+				}
+				const auto count =
+				    static_cast<uint32_t>(std::min<uint64_t>(buffer.iov_len, remaining));
+				Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
+				uint32_t bytes = 0;
+				if (!file->f.ReadAt(buffer.iov_base, count, cur_offset, &bytes)) {
+					if (bytes_read == 0) {
+						used_fast = false;
+						break;
+					}
+					return KERNEL_ERROR_EIO;
+				}
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes,
+				                           bytes);
+				bytes_read += bytes;
+				cur_offset += bytes;
+				remaining -= bytes;
+				if (bytes < count) {
+					break;
+				}
+			}
+			if (used_fast) {
+				return bytes_read;
+			}
+		}
 	}
 
 	Common::LockGuard lock(file->mutex);

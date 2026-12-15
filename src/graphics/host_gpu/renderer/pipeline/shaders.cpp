@@ -4,8 +4,10 @@
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/driverCacheTrim.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCompilerGuard.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -412,9 +414,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
-	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
-	                                                            nullptr, &pipeline.pipeline);
+	const auto result = CreateGraphicsPipelineGuarded(
+	    graphics.device, driver_cache, pipeline_info, &pipeline.pipeline,
+	    PipelineGuardContext {.kind = "graphics", .stage_ids = key.stage_ids});
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	DriverCacheTrimmer::NotifyPipelineCompiled();
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -448,9 +452,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
-	const auto result =
-	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+	const auto result = CreateComputePipelineGuarded(
+	    graphics.device, driver_cache, info, &pipeline.pipeline,
+	    PipelineGuardContext {.kind = "compute", .stage_ids = {module.id, 0, 0, 0}});
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	DriverCacheTrimmer::NotifyPipelineCompiled();
 }
 
 } // namespace Libs::Graphics

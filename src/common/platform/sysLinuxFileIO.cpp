@@ -38,6 +38,35 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+bool SysFileCanReadAt(const sys_file_t& /*f*/) {
+	return true;
+}
+
+bool SysFileReadAt(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
+                   uint32_t* bytes_read) {
+	auto*    out   = static_cast<uint8_t*>(data);
+	uint32_t total = 0;
+	const int fd   = fileno(f.f);
+	while (total < size) {
+		const ssize_t r =
+		    ::pread(fd, out + total, size - total, static_cast<off_t>(offset + total));
+		if (r < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return false;
+		}
+		if (r == 0) {
+			break;
+		}
+		total += static_cast<uint32_t>(r);
+	}
+	if (bytes_read != nullptr) {
+		*bytes_read = total;
+	}
+	return true;
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	size_t w = fwrite(data, 1, size, f.f);
 	if (bytes_written != nullptr) {
@@ -81,6 +110,11 @@ void SysFileClose(sys_file_t* f) {
 }
 
 uint64_t SysFileSize(sys_file_t& f) {
+	// fstat avoids mutating the stream cursor, making Size() safe alongside concurrent pread().
+	struct stat st {};
+	if (fstat(fileno(f.f), &st) == 0 && st.st_size >= 0) {
+		return static_cast<uint64_t>(st.st_size);
+	}
 	// Preserve sizes above 4 GiB.
 	const off_t pos = ftello(f.f);
 	if (pos < 0) {
