@@ -22,6 +22,7 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -1062,49 +1063,202 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
 	Register(id);
+	m_memory_tracker.InvalidateHotHashes(overlap.begin, overlap.end - overlap.begin);
 	return id;
+}
+
+bool BufferCache::ShouldSweepHotBdaPages() const noexcept {
+	return m_last_hot_bda_synced_epoch != m_hot_bda_sync_epoch &&
+	       m_memory_tracker.HasHotCpuPages();
+}
+
+void BufferCache::OnUnmapMemory(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.EvictHotPages(vaddr, size);
+}
+
+void BufferCache::ProcessHotSliceWithDedup(Buffer* buffer, uint64_t address, uint64_t bytes,
+                                           uint64_t now_ms, uint32_t sync_epoch,
+                                           RangeSet*                    pending_subpage,
+                                           std::vector<BufferUpload>&   uploads,
+                                           std::vector<vk::BufferCopy>& copies,
+                                           uint64_t&                    total_size) {
+	if (bytes == 0) {
+		return;
+	}
+	static constexpr uint32_t kFallbackNone = UINT32_MAX;
+	static constexpr uint32_t kFallbackSkip = UINT32_MAX - 1u;
+
+	const uint64_t end        = address + bytes;
+	const size_t   page_count = static_cast<size_t>((bytes + TRACKER_PAGE_SIZE - 1u) /
+	                                                TRACKER_PAGE_SIZE);
+	m_hot_hashes_scratch.clear();
+	m_hot_direct_ptrs_scratch.clear();
+	m_hot_fallback_scratch.clear();
+	m_hot_fallback_offsets_scratch.clear();
+	m_hot_changed_indices_scratch.clear();
+	m_hot_hashes_scratch.reserve(page_count);
+	m_hot_direct_ptrs_scratch.reserve(page_count);
+	m_hot_fallback_offsets_scratch.reserve(page_count);
+
+	// Pass 1: zero-copy XXH3_64bits directly from permanent RW guest backing store (16 KiB cached).
+	uint64_t cached_lo      = 0;
+	uint64_t cached_hi      = 0;
+	uint64_t cached_backing = 0;
+	for (uint64_t p = address; p < end; p += TRACKER_PAGE_SIZE) {
+		const uint64_t chunk = std::min<uint64_t>(TRACKER_PAGE_SIZE, end - p);
+		if (chunk == TRACKER_PAGE_SIZE &&
+		    ((p >= cached_lo && p + TRACKER_PAGE_SIZE <= cached_hi) ||
+		     (LibKernel::Memory::TryGetBackingPage(p, cached_lo, cached_hi, cached_backing) &&
+		      p >= cached_lo && p + TRACKER_PAGE_SIZE <= cached_hi))) {
+			const auto* ptr = reinterpret_cast<const uint8_t*>(cached_backing + (p - cached_lo));
+			m_hot_hashes_scratch.push_back(XXH3_64bits(ptr, TRACKER_PAGE_SIZE));
+			m_hot_direct_ptrs_scratch.push_back(ptr);
+			m_hot_fallback_offsets_scratch.push_back(kFallbackNone);
+			continue;
+		}
+		const uint32_t fb_off = static_cast<uint32_t>(m_hot_fallback_scratch.size());
+		m_hot_fallback_scratch.resize(static_cast<size_t>(fb_off) + TRACKER_PAGE_SIZE);
+		uint8_t* dst = m_hot_fallback_scratch.data() + fb_off;
+		if (!LibKernel::Memory::CopySparseMemory(p, dst, chunk)) {
+			m_hot_fallback_scratch.resize(fb_off);
+			m_hot_hashes_scratch.push_back(0);
+			m_hot_direct_ptrs_scratch.push_back(nullptr);
+			m_hot_fallback_offsets_scratch.push_back(kFallbackSkip);
+			continue;
+		}
+		if (chunk < TRACKER_PAGE_SIZE) {
+			std::memset(dst + chunk, 0, TRACKER_PAGE_SIZE - chunk);
+		}
+		m_hot_hashes_scratch.push_back(XXH3_64bits(dst, TRACKER_PAGE_SIZE));
+		m_hot_direct_ptrs_scratch.push_back(nullptr);
+		m_hot_fallback_offsets_scratch.push_back(fb_off);
+	}
+
+	// Pass 2: single batched region-lock check/update for the entire contiguous slice.
+	m_memory_tracker.FilterAndUpdateHotSliceHashes(address, m_hot_hashes_scratch, now_ms,
+	                                               sync_epoch, m_hot_changed_indices_scratch);
+
+	// Pass 3: snapshot + coalesce ONLY pages whose content actually changed.
+	for (const uint32_t idx: m_hot_changed_indices_scratch) {
+		const uint32_t fb_off = m_hot_fallback_offsets_scratch[idx];
+		if (fb_off == kFallbackSkip) {
+			continue;
+		}
+		const uint64_t p     = address + static_cast<uint64_t>(idx) * TRACKER_PAGE_SIZE;
+		const uint64_t chunk = std::min<uint64_t>(TRACKER_PAGE_SIZE, end - p);
+		const uint64_t snap_offset = m_hot_snapshot_scratch.size();
+		m_hot_snapshot_scratch.resize(static_cast<size_t>(snap_offset + chunk));
+		uint8_t* snap_dst = m_hot_snapshot_scratch.data() + snap_offset;
+		if (const uint8_t* direct_ptr = m_hot_direct_ptrs_scratch[idx]; direct_ptr != nullptr) {
+			std::memcpy(snap_dst, direct_ptr, static_cast<size_t>(chunk));
+			const uint64_t snap_h = XXH3_64bits(snap_dst, TRACKER_PAGE_SIZE);
+			if (snap_h != m_hot_hashes_scratch[idx]) {
+				m_memory_tracker.UpdateHotHashIfHot(p, snap_h, now_ms, sync_epoch);
+			}
+		} else {
+			std::memcpy(snap_dst, m_hot_fallback_scratch.data() + fb_off,
+			            static_cast<size_t>(chunk));
+		}
+		if (pending_subpage != nullptr && !pending_subpage->Empty() &&
+		    pending_subpage->Intersects(p, chunk)) {
+			ForgetColorMetadataChecks(p, chunk);
+			pending_subpage->Subtract(p, chunk);
+		}
+		const uint64_t dst_offset = buffer->Offset(p);
+		if (!uploads.empty() && uploads.back().buffer == buffer && !copies.empty() &&
+		    !m_upload_snapshot_offsets_scratch.empty() &&
+		    m_upload_snapshot_offsets_scratch.back() != UINT64_MAX &&
+		    copies.back().dstOffset + copies.back().size == dst_offset &&
+		    m_upload_snapshot_offsets_scratch.back() + copies.back().size == snap_offset) {
+			copies.back().size += chunk;
+			total_size += chunk;
+			continue;
+		}
+		if (uploads.empty() || uploads.back().buffer != buffer) {
+			uploads.push_back({buffer, 0});
+		}
+		copies.emplace_back(total_size, dst_offset, chunk);
+		m_upload_snapshot_offsets_scratch.push_back(snap_offset);
+		uploads.back().end = copies.size();
+		total_size += chunk;
+	}
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, bool known_cpu_clean) {
 	if (!is_written && known_cpu_clean) {
 		if (is_texel_buffer) {
-			return SynchronizeBufferFromImage(buffer, vaddr, size);
+			const bool synced = SynchronizeBufferFromImage(buffer, vaddr, size);
+			if (synced) {
+				m_memory_tracker.InvalidateHotHashes(vaddr, size);
+			}
+			return synced;
 		}
 		return false;
 	}
 	auto&    copies     = m_upload_copies_scratch;
 	uint64_t total_size = 0;
 	copies.clear();
-	const auto on_range = [&](uint64_t address, uint64_t bytes) noexcept {
-		copies.emplace_back(total_size, buffer.Offset(address), bytes);
-		total_size += bytes;
-	};
 	if (is_written) {
+		const auto on_range = [&](uint64_t address, uint64_t bytes) noexcept {
+			copies.emplace_back(total_size, buffer.Offset(address), bytes);
+			total_size += bytes;
+		};
 		m_memory_tracker.ForEachGpuWriteUploadRange(
 		    vaddr, size, on_range, [&]() noexcept {
 			    const BufferUpload upload {&buffer, copies.size()};
 			    UploadCopies({&upload, 1}, copies, total_size, true);
 		    });
 	} else {
-		m_memory_tracker.ForEachUploadRange(
-		    vaddr, size, false, on_range, [&]() noexcept {
-			    const BufferUpload upload {&buffer, copies.size()};
-			    UploadCopies({&upload, 1}, copies, total_size, false);
-		    });
+		auto& uploads = m_uploads_scratch;
+		uploads.clear();
+		m_pending_hot_slices_scratch.clear();
+		m_hot_snapshot_scratch.clear();
+		m_upload_snapshot_offsets_scratch.clear();
+		const uint64_t now_ms     = HotWatchConfig::Get().Enabled() ? TrackerNowMs() : 0u;
+		const uint32_t sync_epoch = m_hot_bda_sync_epoch;
+		m_memory_tracker.ForEachReadUploadRange(
+		    vaddr, size, now_ms,
+		    [&](uint64_t address, uint64_t bytes, bool is_hot) noexcept {
+			    if (is_hot) {
+				    m_pending_hot_slices_scratch.push_back({&buffer, address, bytes});
+				    return;
+			    }
+			    if (uploads.empty() || uploads.back().buffer != &buffer) {
+				    uploads.push_back({&buffer, 0});
+			    }
+			    copies.emplace_back(total_size, buffer.Offset(address), bytes);
+			    m_upload_snapshot_offsets_scratch.push_back(UINT64_MAX);
+			    uploads.back().end = copies.size();
+			    total_size += bytes;
+		    },
+		    [&]() noexcept {
+			    for (const auto& slice: m_pending_hot_slices_scratch) {
+				    ProcessHotSliceWithDedup(slice.buffer, slice.address, slice.bytes, now_ms,
+				                             sync_epoch, nullptr, uploads, copies, total_size);
+			    }
+			    UploadCopies(uploads, copies, total_size, false, m_upload_snapshot_offsets_scratch,
+			                 m_hot_snapshot_scratch);
+		    },
+		    sync_epoch);
 	}
 	if (is_written && total_size != 0) {
 		TouchHotReadbackRange(vaddr, size);
 	}
 	if (is_texel_buffer && !is_written) {
-		return SynchronizeBufferFromImage(buffer, vaddr, size);
+		const bool synced = SynchronizeBufferFromImage(buffer, vaddr, size);
+		if (synced) {
+			m_memory_tracker.InvalidateHotHashes(vaddr, size);
+		}
+		return synced;
 	}
 	return false;
 }
 
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                std::span<vk::BufferCopy> copies, uint64_t total_size,
-                               bool from_backing) {
+                               bool from_backing, std::span<const uint64_t> snapshot_offsets,
+                               std::span<const uint8_t> snapshot_bytes) {
 	if (copies.empty()) {
 		return;
 	}
@@ -1115,16 +1269,22 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
 		    size_t first = 0;
 		    for (const auto& upload: uploads) {
-			    for (auto& copy: copies.subspan(first, upload.end - first)) {
-				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
-				    const bool copied =
-				        from_backing
-				            ? LibKernel::Memory::TryReadSparseBacking(
-				                  address, mapped + copy.srcOffset, copy.size)
-				            : LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-				                                                  copy.size);
-				    if (!copied) {
-					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+			    for (size_t i = first; i < upload.end; ++i) {
+				    auto& copy = copies[i];
+				    if (i < snapshot_offsets.size() && snapshot_offsets[i] != UINT64_MAX) {
+					    std::memcpy(mapped + copy.srcOffset,
+					                snapshot_bytes.data() + snapshot_offsets[i], copy.size);
+				    } else {
+					    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
+					    const bool copied =
+					        from_backing
+					            ? LibKernel::Memory::TryReadSparseBacking(
+					                  address, mapped + copy.srcOffset, copy.size)
+					            : LibKernel::Memory::CopySparseMemory(
+					                  address, mapped + copy.srcOffset, copy.size);
+					    if (!copied) {
+						    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+					    }
 				    }
 				    copy.srcOffset += base_offset;
 			    }
@@ -1399,6 +1559,7 @@ void BufferCache::WriteRegisteredBuffers(uint64_t vaddr, const void* source, uin
 		const auto seg_end   = std::min(end, buf_end);
 		TouchBuffer(buffer);
 		WriteDataBuffer(buffer, seg_begin, bytes + (seg_begin - vaddr), seg_end - seg_begin);
+		m_memory_tracker.InvalidateHotHashes(seg_begin, seg_end - seg_begin);
 		m_scheduler.Context().NotifyRayTracingMemoryWrite(seg_begin, seg_end - seg_begin);
 	}
 }
@@ -1503,6 +1664,10 @@ void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
+}
+
+bool BufferCache::IsRegionHotCpuTracked(uint64_t vaddr, uint64_t size) {
+	return m_memory_tracker.IsRegionHotCpuTracked(vaddr, size);
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
@@ -1667,6 +1832,7 @@ void BufferCache::RunGarbageCollector() {
 			dirty_buffers.push_back(id);
 		} else {
 			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+			m_memory_tracker.EvictHotPages(buffer.CpuAddress(), buffer.Size());
 			DeleteBuffer(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
 		}
@@ -1684,6 +1850,7 @@ void BufferCache::RunGarbageCollector() {
 		auto& buffer = m_slot_buffers[id];
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+		m_memory_tracker.EvictHotPages(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
 		m_slot_buffers.erase(id);
 	}
@@ -1719,62 +1886,119 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		m_pending_subpage_max        = 0;
 		pending                      = std::exchange(m_pending_subpage_writes, {});
 	}
-	if (queued.Empty() && pending.Empty()) {
+	const bool do_hot_sweep = ShouldSweepHotBdaPages();
+	if (queued.Empty() && pending.Empty() && !do_hot_sweep) {
 		return;
 	}
-	auto&    copies     = m_upload_copies_scratch;
-	auto&    uploads    = m_uploads_scratch;
-	uint64_t total_size = 0;
+	auto&          copies     = m_upload_copies_scratch;
+	auto&          uploads    = m_uploads_scratch;
+	uint64_t       total_size = 0;
+	const uint64_t now_ms     = HotWatchConfig::Get().Enabled() ? TrackerNowMs() : 0u;
 	copies.clear();
 	uploads.clear();
+	m_pending_hot_slices_scratch.clear();
+	m_hot_snapshot_scratch.clear();
+	m_upload_snapshot_offsets_scratch.clear();
+
+	const auto append_cold_range = [&](Buffer* buffer, uint64_t address, uint64_t bytes) noexcept {
+		if (!pending.Empty() && pending.Intersects(address, bytes)) {
+			ForgetColorMetadataChecks(address, bytes);
+			pending.Subtract(address, bytes);
+		}
+		if (uploads.empty() || uploads.back().buffer != buffer) {
+			uploads.push_back({buffer, 0});
+		}
+		copies.emplace_back(total_size, buffer->Offset(address), bytes);
+		m_upload_snapshot_offsets_scratch.push_back(UINT64_MAX);
+		uploads.back().end = copies.size();
+		total_size += bytes;
+	};
+
+	Buffer*    cached_buffer = nullptr;
+	const auto for_each_mapped_buffer = [&](uint64_t begin, uint64_t bytes, const auto& fn) {
+		mapped.ForEachInRange(begin, bytes, [&](uint64_t start, uint64_t finish) {
+			const uint64_t len = finish - start;
+			if (cached_buffer != nullptr && cached_buffer->IsInBounds(start, len)) {
+				fn(cached_buffer, start, len);
+				return;
+			}
+			if (const auto* owner = m_page_table.Find(start >> PageTable::kPageBits);
+			    owner != nullptr && *owner) {
+				auto& buffer = m_slot_buffers[*owner];
+				if (buffer.IsInBounds(start, len)) {
+					cached_buffer = &buffer;
+					fn(&buffer, start, len);
+					return;
+				}
+			}
+			auto it = m_buffers.upper_bound(start);
+			if (it != m_buffers.begin()) {
+				--it;
+			}
+			for (; it != m_buffers.end() && it->first < finish; ++it) {
+				auto&      buffer = m_slot_buffers[it->second];
+				const auto first  = std::max(buffer.CpuAddress(), start);
+				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
+				if (first < last) {
+					cached_buffer = &buffer;
+					fn(&buffer, first, last - first);
+				}
+			}
+		});
+	};
+
 	if (!queued.Empty()) {
 		auto& sync_ranges  = m_bda_sync_ranges_scratch;
 		auto& sync_buffers = m_bda_sync_buffers_scratch;
 		sync_ranges.clear();
 		sync_buffers.clear();
 		queued.ForEach([&](uint64_t begin, uint64_t end) {
-			mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
-				if (const auto* owner = m_page_table.Find(start >> PageTable::kPageBits);
-				    owner != nullptr && *owner) {
-					auto& buffer = m_slot_buffers[*owner];
-					if (buffer.IsInBounds(start, finish - start)) {
-						sync_ranges.emplace_back(start, finish - start);
-						sync_buffers.push_back(&buffer);
-						return;
-					}
-				}
-				auto it = m_buffers.upper_bound(start);
-				if (it != m_buffers.begin()) {
-					--it;
-				}
-				for (; it != m_buffers.end() && it->first < finish; ++it) {
-					auto&      buffer = m_slot_buffers[it->second];
-					const auto first  = std::max(buffer.CpuAddress(), start);
-					const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
-					if (first < last) {
-						sync_ranges.emplace_back(first, last - first);
-						sync_buffers.push_back(&buffer);
-					}
-				}
-			});
+			for_each_mapped_buffer(begin, end - begin,
+			                       [&](Buffer* buffer, uint64_t start, uint64_t len) {
+				                       sync_ranges.emplace_back(start, len);
+				                       sync_buffers.push_back(buffer);
+			                       });
 		});
 		if (!sync_ranges.empty()) {
 			// Reads follow every range's protection; a write in between re-queues its page.
-			m_memory_tracker.ForEachCpuUploadSlices(
-			    sync_ranges, [&](size_t slice_index, uint64_t address, uint64_t bytes) noexcept {
+			m_memory_tracker.ForEachCpuUploadSlicesHot(
+			    sync_ranges, now_ms,
+			    [&](size_t slice_index, uint64_t address, uint64_t bytes, bool is_hot) noexcept {
 				    auto* buffer = sync_buffers[slice_index];
-				    if (!pending.Empty() && pending.Intersects(address, bytes)) {
-					    ForgetColorMetadataChecks(address, bytes);
-					    pending.Subtract(address, bytes);
+				    if (is_hot) {
+					    // If do_hot_sweep is true, ForEachHotCpuPage below visits all hot pages.
+					    if (!do_hot_sweep) {
+						    m_pending_hot_slices_scratch.push_back({buffer, address, bytes});
+					    }
+					    return;
 				    }
-				    if (uploads.empty() || uploads.back().buffer != buffer) {
-					    uploads.push_back({buffer, 0});
-				    }
-				    copies.emplace_back(total_size, buffer->Offset(address), bytes);
-				    uploads.back().end = copies.size();
-				    total_size += bytes;
+				    append_cold_range(buffer, address, bytes);
 			    });
 		}
+	}
+	const uint32_t sync_epoch = m_hot_bda_sync_epoch;
+	for (const auto& slice: m_pending_hot_slices_scratch) {
+		ProcessHotSliceWithDedup(slice.buffer, slice.address, slice.bytes, now_ms, sync_epoch,
+		                         &pending, uploads, copies, total_size);
+	}
+	if (do_hot_sweep) {
+		m_last_hot_bda_synced_epoch = sync_epoch;
+		m_memory_tracker.ForEachHotCpuPage(
+		    now_ms, sync_epoch,
+		    [&](uint64_t address, uint64_t bytes) {
+			    for_each_mapped_buffer(address, bytes,
+			                           [&](Buffer* buffer, uint64_t start, uint64_t len) {
+				                           ProcessHotSliceWithDedup(buffer, start, len, now_ms,
+				                                                    sync_epoch, &pending, uploads,
+				                                                    copies, total_size);
+			                           });
+		    },
+		    [&](uint64_t address, uint64_t bytes) {
+			    for_each_mapped_buffer(address, bytes,
+			                           [&](Buffer* buffer, uint64_t start, uint64_t len) {
+				                           append_cold_range(buffer, start, len);
+			                           });
+		    });
 	}
 	if (!pending.Empty()) {
 		pending.ForEach([&](uint64_t start, uint64_t finish) {
@@ -1793,13 +2017,15 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						uploads.push_back({&buffer, 0});
 					}
 					copies.emplace_back(total_size, buffer.Offset(first), last - first);
+					m_upload_snapshot_offsets_scratch.push_back(UINT64_MAX);
 					uploads.back().end = copies.size();
 					total_size += last - first;
 				}
 			}
 		});
 	}
-	UploadCopies(uploads, copies, total_size);
+	UploadCopies(uploads, copies, total_size, false, m_upload_snapshot_offsets_scratch,
+	             m_hot_snapshot_scratch);
 }
 
 } // namespace Libs::Graphics

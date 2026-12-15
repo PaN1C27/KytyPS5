@@ -35,10 +35,26 @@ public:
 	[[nodiscard]] bool             IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuWriteBack(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool IsRegionHotCpuTracked(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	void               BeginAsyncDownload(uint64_t vaddr, uint64_t size);
 	void               FinishAsyncDownload(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasHotCpuPages() const noexcept {
+		return m_hot_registry.total_hot_pages.load(std::memory_order_acquire) != 0;
+	}
+	[[nodiscard]] uint32_t HotCpuPageCount() const noexcept {
+		return m_hot_registry.total_hot_pages.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool CompareAndUpdateHotHash(uint64_t page_addr, uint64_t hash64, uint64_t now_ms,
+	                                           uint32_t sync_epoch = 0);
+	void FilterAndUpdateHotSliceHashes(uint64_t slice_addr, std::span<const uint64_t> hashes,
+	                                   uint64_t now_ms, uint32_t sync_epoch,
+	                                   std::vector<uint32_t>& out_changed_indices);
+	void UpdateHotHashIfHot(uint64_t page_addr, uint64_t hash64, uint64_t now_ms,
+	                        uint32_t sync_epoch = 0);
+	void InvalidateHotHashes(uint64_t vaddr, uint64_t size);
+	void EvictHotPages(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush, typename WaitWriteBack>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
@@ -126,13 +142,21 @@ public:
 	                        UploadFunc&& upload_func) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		const uint64_t now_ms =
+		    (!is_written && HotWatchConfig::Get().Enabled()) ? TrackerNowMs() : 0u;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
 			manager->lock.lock();
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
-			if (!is_written) {
+			if (is_written) {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+			} else {
+				manager->ForEachReadModifiedRange(
+				    offset, bytes, now_ms,
+				    [&](uint64_t addr, uint64_t len, bool /*is_hot*/) noexcept {
+					    range_func(addr, len);
+				    });
 				manager->lock.unlock();
 			}
 		});
@@ -144,6 +168,25 @@ public:
 				               manager->lock.unlock();
 			               });
 		}
+	}
+
+	// Hot-aware read-only upload path: emits (address, bytes, is_hot) so callers can snapshot +
+	// hash-dedup hot pages after RegionManager::lock is released. When sync_epoch != 0, active hot
+	// pages already verified in this submission epoch are skipped.
+	template <typename RangeFunc, typename UploadFunc>
+	void ForEachReadUploadRange(uint64_t vaddr, uint64_t size, uint64_t now_ms,
+	                            RangeFunc&& range_func, UploadFunc&& upload_func,
+	                            uint32_t sync_epoch = 0) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t, bool>);
+		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			if (!manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+				return;
+			}
+			std::scoped_lock lock(manager->lock);
+			manager->ForEachReadModifiedRange(offset, bytes, now_ms, range_func, sync_epoch);
+		});
+		upload_func();
 	}
 
 	// Fused CPU->GPU write upload path: transitions CPU-dirty pages directly to NoAccess
@@ -163,12 +206,12 @@ public:
 		               [](RegionManager* manager, uint64_t, uint64_t) { manager->lock.unlock(); });
 	}
 
-	// Batched read-only CPU-dirty upload path for ascending ranges: coalesces region locks
-	// and PageManager::UpdatePageWatchersForRegion calls per TRACKER_REGION_SIZE region.
+	// Hot-aware batched read-only CPU-dirty upload path for ascending ranges: coalesces region
+	// locks and PageManager::UpdatePageWatchersForRegion calls per TRACKER_REGION_SIZE region.
 	template <typename EmitRange>
-	void ForEachCpuUploadSlices(std::span<const std::pair<uint64_t, uint64_t>> ranges,
-	                            EmitRange&&                                    emit_range) {
-		static_assert(std::is_nothrow_invocable_v<EmitRange&, size_t, uint64_t, uint64_t>);
+	void ForEachCpuUploadSlicesHot(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+	                               uint64_t now_ms, EmitRange&& emit_range) {
+		static_assert(std::is_nothrow_invocable_v<EmitRange&, size_t, uint64_t, uint64_t, bool>);
 		if (ranges.empty()) {
 			return;
 		}
@@ -183,7 +226,8 @@ public:
 			if (manager == nullptr) {
 				manager = GetOrCreateRegion(batch_region);
 			}
-			manager->ForEachCpuModifiedRanges(std::span(batch.data(), batch_count), emit_range);
+			manager->ForEachCpuModifiedRangesHot(std::span(batch.data(), batch_count), now_ms,
+			                                     emit_range);
 			batch_count = 0;
 		};
 		for (size_t i = 0; i < ranges.size(); ++i) {
@@ -205,6 +249,43 @@ public:
 			}
 		}
 		flush_batch();
+	}
+
+	template <typename EmitRange>
+	void ForEachCpuUploadSlices(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+	                            EmitRange&&                                    emit_range) {
+		static_assert(std::is_nothrow_invocable_v<EmitRange&, size_t, uint64_t, uint64_t>);
+		ForEachCpuUploadSlicesHot(
+		    ranges, TrackerNowMs(),
+		    [&](size_t tag, uint64_t addr, uint64_t bytes, bool /*is_hot*/) noexcept {
+			    emit_range(tag, addr, bytes);
+		    });
+	}
+
+	// Sweeps all regions currently holding hot CPU pages: cools expired pages (re-arming
+	// PAGE_READONLY and emitting to emit_cooled) and emits active hot ranges to emit_hot.
+	// GPU-thread-only: reuses m_hot_regions_scratch to avoid per-sweep heap allocation.
+	template <typename EmitHot, typename EmitCooled>
+	void ForEachHotCpuPage(uint64_t now_ms, uint32_t sync_epoch, EmitHot&& emit_hot,
+	                       EmitCooled&& emit_cooled) {
+		if (!HasHotCpuPages()) {
+			return;
+		}
+		m_hot_regions_scratch.clear();
+		{
+			std::lock_guard lock(m_hot_registry.regions_mutex);
+			m_hot_regions_scratch.assign(m_hot_registry.regions.begin(),
+			                             m_hot_registry.regions.end());
+		}
+		for (auto* manager: m_hot_regions_scratch) {
+			manager->SweepHotPages(now_ms, emit_hot, emit_cooled, sync_epoch);
+		}
+	}
+
+	template <typename EmitHot, typename EmitCooled>
+	void ForEachHotCpuPage(uint64_t now_ms, EmitHot&& emit_hot, EmitCooled&& emit_cooled) {
+		ForEachHotCpuPage(now_ms, 0u, std::forward<EmitHot>(emit_hot),
+		                  std::forward<EmitCooled>(emit_cooled));
 	}
 
 private:
@@ -243,6 +324,9 @@ private:
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
 	RegionManager* GetOrCreateRegion(uint64_t index);
 
+	// Declared before m_region_storage so it outlives all RegionManager destructors.
+	HotRegionRegistry                              m_hot_registry;
+	std::vector<RegionManager*>                    m_hot_regions_scratch;
 	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -51,14 +52,34 @@ constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 class SpinGuard final {
 public:
 	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
+		uint32_t spins = 0;
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
+			while (m_lock.test(std::memory_order_relaxed)) {
+				if (spins < 2048) {
 #if defined(__x86_64__) || defined(_M_X64)
-			_mm_pause();
+					_mm_pause();
 #elif defined(_M_ARM64)
-			__yield();
+					__yield();
 #elif defined(__aarch64__)
-			asm volatile("yield");
+					asm volatile("yield");
 #endif
+				} else if (spins < 4096) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+					SwitchToThread();
+#else
+					std::this_thread::yield();
+#endif
+				} else {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+					Sleep(0);
+#else
+					std::this_thread::yield();
+#endif
+				}
+				if (spins < 4096) {
+					++spins;
+				}
+			}
 		}
 	}
 	~SpinGuard() { m_lock.clear(std::memory_order_release); }

@@ -3,9 +3,79 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <utility>
+
 namespace Libs::Graphics {
 
 static_assert(std::atomic<void*>::is_always_lock_free);
+
+namespace {
+
+uint32_t ParseEnvU32(const char* name, uint32_t fallback) noexcept {
+	const char* env = std::getenv(name);
+	if (env == nullptr || env[0] == '\0') {
+		return fallback;
+	}
+	char*               end = nullptr;
+	const unsigned long val = std::strtoul(env, &end, 10);
+	if (end == env) {
+		return fallback;
+	}
+	return static_cast<uint32_t>(val);
+}
+
+uint32_t DefaultHotUnguardMs() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	    ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr) {
+		return 20u;
+	}
+	return 0u;
+#else
+	return 20u;
+#endif
+}
+
+HotWatchConfig& HotWatchConfigStorage() noexcept {
+	static HotWatchConfig cfg = [] {
+		HotWatchConfig out {};
+		out.rest_ms         = ParseEnvU32("KYTY_HOT_UNGUARD_MS", DefaultHotUnguardMs());
+		out.fault_window_ms = ParseEnvU32("KYTY_HOT_FAULT_WINDOW_MS", 25u);
+		out.fault_threshold = std::max<uint32_t>(1u, ParseEnvU32("KYTY_HOT_FAULT_THRESHOLD", 3u));
+		out.max_pages       = ParseEnvU32("KYTY_HOT_MAX_PAGES", 128u);
+		return out;
+	}();
+	return cfg;
+}
+
+} // namespace
+
+const HotWatchConfig& HotWatchConfig::Get() noexcept {
+	return HotWatchConfigStorage();
+}
+
+HotWatchConfig HotWatchConfig::SetForTests(HotWatchConfig next) noexcept {
+	return std::exchange(HotWatchConfigStorage(), next);
+}
+
+uint64_t TrackerNowMs() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return static_cast<uint64_t>(GetTickCount64());
+#elif defined(__linux__)
+	timespec ts {};
+	clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+	       static_cast<uint64_t>(ts.tv_nsec) / 1'000'000ull;
+#else
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+#endif
+}
 
 MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_manager) {
 	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
@@ -59,7 +129,8 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	if (auto* manager = m_regions[index].load(std::memory_order_acquire); manager != nullptr) {
 		return manager;
 	}
-	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
+	auto  manager =
+	    std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE, &m_hot_registry);
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
 	m_regions[index].store(ptr, std::memory_order_release);
@@ -119,6 +190,15 @@ bool MemoryTracker::IsRegionGpuWriteBack(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+bool MemoryTracker::IsRegionHotCpuTracked(uint64_t vaddr, uint64_t size) {
+	if (!HasHotCpuPages()) {
+		return false;
+	}
+	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		return manager->HasHotPagesInRange(offset, bytes);
+	});
+}
+
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
@@ -144,6 +224,79 @@ void MemoryTracker::FinishAsyncDownload(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
 		manager->FinishAsyncDownload(offset, bytes);
+	});
+}
+
+bool MemoryTracker::CompareAndUpdateHotHash(uint64_t page_addr, uint64_t hash64, uint64_t now_ms,
+                                            uint32_t sync_epoch) {
+	ValidateRange(page_addr, TRACKER_PAGE_SIZE);
+	const uint64_t index   = page_addr / TRACKER_REGION_SIZE;
+	const uint64_t offset  = page_addr % TRACKER_REGION_SIZE;
+	auto*          manager = m_regions[index].load(std::memory_order_acquire);
+	if (manager == nullptr) {
+		return true;
+	}
+	return manager->CompareAndUpdateHotHash(offset, hash64, now_ms, sync_epoch);
+}
+
+void MemoryTracker::FilterAndUpdateHotSliceHashes(uint64_t                  slice_addr,
+                                                  std::span<const uint64_t> hashes, uint64_t now_ms,
+                                                  uint32_t               sync_epoch,
+                                                  std::vector<uint32_t>& out_changed_indices) {
+	out_changed_indices.clear();
+	if (hashes.empty()) {
+		return;
+	}
+	const uint64_t total_bytes = static_cast<uint64_t>(hashes.size()) * TRACKER_PAGE_SIZE;
+	ValidateRange(slice_addr, total_bytes);
+	size_t   done      = 0;
+	uint64_t cur_addr  = slice_addr;
+	while (done < hashes.size()) {
+		const uint64_t index      = cur_addr / TRACKER_REGION_SIZE;
+		const uint64_t offset     = cur_addr % TRACKER_REGION_SIZE;
+		const size_t   reg_pages  = static_cast<size_t>((TRACKER_REGION_SIZE - offset) / TRACKER_PAGE_SIZE);
+		const size_t   chunk_cnt  = std::min(hashes.size() - done, reg_pages);
+		auto*          manager    = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			for (size_t i = 0; i < chunk_cnt; ++i) {
+				out_changed_indices.push_back(static_cast<uint32_t>(done + i));
+			}
+		} else {
+			manager->FilterAndUpdateHotSliceHashes(offset, hashes.subspan(done, chunk_cnt), now_ms,
+			                                       sync_epoch, static_cast<uint32_t>(done),
+			                                       out_changed_indices);
+		}
+		done += chunk_cnt;
+		cur_addr += static_cast<uint64_t>(chunk_cnt) * TRACKER_PAGE_SIZE;
+	}
+}
+
+void MemoryTracker::UpdateHotHashIfHot(uint64_t page_addr, uint64_t hash64, uint64_t now_ms,
+                                       uint32_t sync_epoch) {
+	ValidateRange(page_addr, TRACKER_PAGE_SIZE);
+	const uint64_t index   = page_addr / TRACKER_REGION_SIZE;
+	const uint64_t offset  = page_addr % TRACKER_REGION_SIZE;
+	auto*          manager = m_regions[index].load(std::memory_order_acquire);
+	if (manager != nullptr) {
+		manager->UpdateHotHashIfHot(offset, hash64, now_ms, sync_epoch);
+	}
+}
+
+void MemoryTracker::InvalidateHotHashes(uint64_t vaddr, uint64_t size) {
+	if (!HasHotCpuPages() || size == 0) {
+		return;
+	}
+	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		manager->InvalidateHotHashes(offset, bytes);
+	});
+}
+
+void MemoryTracker::EvictHotPages(uint64_t vaddr, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		manager->EvictHotPages(offset, bytes);
 	});
 }
 

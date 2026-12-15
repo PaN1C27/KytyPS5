@@ -810,6 +810,13 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool TryGetBackingPage(uint64_t vaddr, uint64_t& out_page_lo, uint64_t& out_page_hi,
+                       uint64_t& out_backing_base) noexcept {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryGetBackingPage(vaddr, out_page_lo, out_page_hi,
+	                                                out_backing_base);
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
