@@ -100,21 +100,16 @@ void FaultManager::ProcessFaultBuffer() {
 		writes[index].pBufferInfo     = &infos[index];
 	}
 
-	m_scheduler.EndRendering();
-	auto command = m_scheduler.Current().Handle();
-	vk::DependencyInfo dependency {};
-	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
-	dependency.bufferMemoryBarrierCount = 1;
-	dependency.pBufferMemoryBarriers    = &pre_barrier;
-	command.pipelineBarrier2(dependency);
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
-	                             m_fault_process_pipeline_layout, 0, writes);
+	auto& command_buffer = m_scheduler.Current();
+	command_buffer.EndRendering();
+	command_buffer.QueueBufferBarrier(pre_barrier);
+	command_buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
+	command_buffer.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+	                                                  m_fault_process_pipeline_layout, 0, writes);
 	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
 	const auto num_workgroups = (num_threads + 63) / 64;
-	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
-	dependency.pBufferMemoryBarriers = &post_barrier;
-	command.pipelineBarrier2(dependency);
+	command_buffer.Handle().dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+	command_buffer.QueueBufferBarrier(post_barrier);
 
 	const auto area = m_current_area;
 	m_scheduler.DeferOperation([this, mapped, offset, area] {

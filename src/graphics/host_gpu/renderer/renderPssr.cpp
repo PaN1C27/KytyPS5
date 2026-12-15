@@ -28,14 +28,13 @@ struct PssrParameters {
 static_assert(sizeof(PssrParameters) == 48);
 
 // Upscalers read and write with stages and accesses of their own.
-void MemoryBarrier(vk::CommandBuffer command) {
+void MemoryBarrier(const CommandBuffer& command) {
 	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
 	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
 	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
 	                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
 	                                                   vk::AccessFlagBits2::eMemoryWrite};
-	command.pipelineBarrier2(
-	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	command.QueueMemoryBarrier(barrier);
 }
 
 } // namespace
@@ -51,7 +50,7 @@ RenderExecutor::~RenderExecutor() {
 	device.destroyDescriptorSetLayout(m_pssr_descriptor_layout, nullptr);
 }
 
-bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& request,
+bool RenderExecutor::Upscale(CommandBuffer& buffer, const Pssr::Request& request,
                              Dlss::Inputs& inputs) {
 	const auto release = [&](std::unique_ptr<Upscaler::Feature>& feature) {
 		if (feature != nullptr) {
@@ -80,18 +79,18 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 			                                     {request.context, {}, nullptr});
 		}
 		context->creation = *creation;
-		context->feature  = Upscaler::Create(command, *creation);
+		context->feature  = Upscaler::Create(buffer.Handle(), *creation);
 		reset             = true;
 	}
 	if (context->feature == nullptr) {
 		return false;
 	}
-	MemoryBarrier(command);
-	if (!context->feature->Evaluate(command, request, inputs, reset)) {
+	MemoryBarrier(buffer);
+	if (!context->feature->Evaluate(buffer.Handle(), request, inputs, reset)) {
 		release(context->feature);
 		return false;
 	}
-	MemoryBarrier(command);
+	MemoryBarrier(buffer);
 	return true;
 }
 
@@ -217,15 +216,14 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 
 	buffer.EndRendering();
 	FlushPendingIndirectDispatches(buffer);
-	const auto command = buffer.Handle();
-	FlushPendingCompute(command, true);
+	FlushPendingCompute(buffer, true);
 	const auto range   = [](const ImageViewInfo& view) {
 		return ImageSubresourceRange {view.base_level, 1, view.base_layer, 1};
 	};
 	source.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(source_view),
-	               command);
+	               buffer);
 	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
-	                    range(destination_view), command);
+	                    range(destination_view), buffer);
 	if (dlss_bindings[0]) {
 		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
 		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
@@ -265,7 +263,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			if (binding) {
 				cache.GetImage(binding->image_id)
 				    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
-					         range(binding->desc.view_info), command);
+					         range(binding->desc.view_info), buffer);
 			}
 		}
 		auto exposure = dlss_bindings[2] ? resource(*dlss_bindings[2], false) : Dlss::Resource {};
@@ -276,7 +274,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    !Fsr::Enabled() || (Fsr::Reads(request, inputs) && raw(input, 3) &&
 		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
-		if (readable && Upscale(command, request, inputs)) {
+		if (readable && Upscale(buffer, request, inputs)) {
 			buffer.InvalidateBoundPipeline(vk::PipelineBindPoint::eCompute);
 			buffer.InvalidateBoundPipeline(vk::PipelineBindPoint::eGraphics);
 			ResetBindings();
@@ -322,14 +320,15 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                                 : vk::DescriptorType::eStorageImage;
 		writes[i].pImageInfo = &images[i];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
-	                             0, writes.size(), writes.data());
+	const auto state_cmd = buffer.StateHandle();
+	state_cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
+	                               0, writes.size(), writes.data());
 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
-	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
-	                      0, sizeof(parameters), &parameters);
-	command.dispatch((parameters.output_size[0] + 7) / 8,
-	                 (parameters.output_size[1] + 7) / 8, 1);
-	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+	state_cmd.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
+	                        0, sizeof(parameters), &parameters);
+	buffer.Handle().dispatch((parameters.output_size[0] + 7) / 8,
+	                         (parameters.output_size[1] + 7) / 8, 1);
+	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits2::eComputeShader);
 	ResetBindings();
 }
 

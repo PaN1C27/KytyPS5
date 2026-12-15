@@ -158,24 +158,60 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
-	const vk::BufferMemoryBarrier before[] = {
-	    source.Barrier(source_offset, size, vk::AccessFlagBits::eMemoryWrite,
-	                   vk::AccessFlagBits::eTransferRead),
-	    Barrier(destination_offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite),
+	constexpr vk::AccessFlags2 memory_access =
+	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	const vk::BufferMemoryBarrier2 before[] = {
+	    {
+	        .srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+	        .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
+	        .dstStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+	        .dstAccessMask       = vk::AccessFlagBits2::eTransferRead,
+	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .buffer              = source.Handle(),
+	        .offset              = source_offset,
+	        .size                = size,
+	    },
+	    {
+	        .srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+	        .srcAccessMask       = memory_access,
+	        .dstStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+	        .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .buffer              = Handle(),
+	        .offset              = destination_offset,
+	        .size                = size,
+	    },
 	};
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 2, before, 0, nullptr);
+	command.QueueBufferBarriers(before);
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
-	native.copyBuffer(source.Handle(), Handle(), 1, &copy);
-	const vk::BufferMemoryBarrier after[] = {
-	    source.Barrier(source_offset, size, vk::AccessFlagBits::eTransferRead, MEMORY_ACCESS),
-	    Barrier(destination_offset, size, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS),
+	command.Handle().copyBuffer(source.Handle(), Handle(), 1, &copy);
+	const vk::BufferMemoryBarrier2 after[] = {
+	    {
+	        .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+	        .srcAccessMask       = vk::AccessFlagBits2::eTransferRead,
+	        .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+	        .dstAccessMask       = memory_access,
+	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .buffer              = source.Handle(),
+	        .offset              = source_offset,
+	        .size                = size,
+	    },
+	    {
+	        .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+	        .srcAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+	        .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+	        .dstAccessMask       = memory_access,
+	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	        .buffer              = Handle(),
+	        .offset              = destination_offset,
+	        .size                = size,
+	    },
 	};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
+	command.QueueBufferBarriers(after);
 	const uint64_t tick = Scheduler().CurrentTick();
 	source.SetGpuTransferAccess(tick);
 	SetGpuTransferAccess(tick);
@@ -187,16 +223,26 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	}
 	auto& command = Scheduler().Current();
 	command.EndRendering();
-	const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 1, &before, 0, nullptr);
-	native.fillBuffer(Handle(), offset, size, value);
-	const auto after = Barrier(offset, size, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS);
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
+	constexpr vk::AccessFlags2 memory_access =
+	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	vk::BufferMemoryBarrier2 before {};
+	before.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	before.srcAccessMask       = memory_access;
+	before.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	before.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
+	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.buffer              = Handle();
+	before.offset              = offset;
+	before.size                = size;
+	command.QueueBufferBarrier(before);
+	command.Handle().fillBuffer(Handle(), offset, size, value);
+	vk::BufferMemoryBarrier2 after = before;
+	after.srcStageMask             = vk::PipelineStageFlagBits2::eTransfer;
+	after.srcAccessMask            = vk::AccessFlagBits2::eTransferWrite;
+	after.dstStageMask             = vk::PipelineStageFlagBits2::eAllCommands;
+	after.dstAccessMask            = memory_access;
+	command.QueueBufferBarrier(after);
 	SetGpuTransferAccess(Scheduler().CurrentTick());
 }
 

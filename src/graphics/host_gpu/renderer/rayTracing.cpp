@@ -182,15 +182,14 @@ StateLayout Layout(size_t blases, size_t pairs, size_t walks, uint32_t instance_
 	return {pair_states, walk_results, missing, missing + 16ull * instance_slots};
 }
 
-void StageBarrier(vk::CommandBuffer command, vk::PipelineStageFlags2 src_stage,
+void StageBarrier(const CommandBuffer& command, vk::PipelineStageFlags2 src_stage,
                   vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
                   vk::AccessFlags2 dst_access) {
 	const vk::MemoryBarrier2 barrier {.srcStageMask  = src_stage,
 	                                  .srcAccessMask = src_access,
 	                                  .dstStageMask  = dst_stage,
 	                                  .dstAccessMask = dst_access};
-	command.pipelineBarrier2(
-	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	command.QueueMemoryBarrier(barrier);
 }
 
 vk::AccelerationStructureGeometryKHR TriangleGeometry(vk::DeviceAddress vertices, uint32_t count,
@@ -1526,10 +1525,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	stream.Commit();
 
 	m_scheduler.EndRendering();
-	const auto command = m_scheduler.Current().Handle();
+	auto& command_buffer = m_scheduler.Current();
 	using Stage  = vk::PipelineStageFlagBits2;
 	using Access = vk::AccessFlagBits2;
-	StageBarrier(command, Stage::eAllCommands, Access::eMemoryWrite,
+	StageBarrier(command_buffer, Stage::eAllCommands, Access::eMemoryWrite,
 	             Stage::eTransfer | Stage::eComputeShader | Stage::eAccelerationStructureBuildKHR,
 	             Access::eMemoryRead | Access::eMemoryWrite);
 	const Context header {
@@ -1537,9 +1536,12 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	    .structure = top.structure.address,
 	    .inst_meta = inst_meta_bda,
 	};
-	command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);
-	command.fillBuffer(m_state->Handle(), sizeof(header), layout.size - sizeof(header), 0);
-	StageBarrier(command, Stage::eTransfer, Access::eTransferWrite, Stage::eComputeShader,
+	{
+		const auto command = command_buffer.Handle();
+		command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);
+		command.fillBuffer(m_state->Handle(), sizeof(header), layout.size - sizeof(header), 0);
+	}
+	StageBarrier(command_buffer, Stage::eTransfer, Access::eTransferWrite, Stage::eComputeShader,
 	             Access::eShaderRead | Access::eShaderWrite);
 
 	const auto*                    page_table = m_buffer_cache.GetBdaPageTableBuffer();
@@ -1555,10 +1557,13 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0, writes);
+	command_buffer.StateHandle().pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0,
+	                                                  writes);
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
-		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		command_buffer.StateHandle().pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0,
+		                                           sizeof(push), &push);
+		const auto command = command_buffer.Handle();
 		m_graphics.RecordDeviceCheckpoint(
 		    command, {
 		                 .tick           = m_scheduler.CurrentTick(),
@@ -1571,7 +1576,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		             });
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
+	command_buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
 	dispatch(WalkTlas, 1);
 	if (!area.walks.empty()) {
 		if (m_diag_enabled) {
@@ -1579,11 +1584,11 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		}
 		dispatch(Walk, area.walks.size());
 		if (has_inline_walks) {
-			StageBarrier(command, Stage::eComputeShader, Access::eShaderWrite,
+			StageBarrier(command_buffer, Stage::eComputeShader, Access::eShaderWrite,
 			             Stage::eComputeShader, Access::eShaderRead | Access::eShaderWrite);
 		}
 	}
-	m_scheduler.Current().BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+	command_buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	if (!triangle_chunks.empty()) {
 		dispatch(Triangles, triangle_chunks.size());
 	}
@@ -1593,7 +1598,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	if (!box_chunks.empty()) {
 		dispatch(Boxes, box_chunks.size());
 	}
-	StageBarrier(command, Stage::eComputeShader, Access::eShaderWrite,
+	StageBarrier(command_buffer, Stage::eComputeShader, Access::eShaderWrite,
 	             Stage::eComputeShader | Stage::eAccelerationStructureBuildKHR,
 	             Access::eShaderRead | Access::eShaderWrite | Access::eAccelerationStructureReadKHR);
 	dispatch(Instances, (top.instance_slots + GroupSize - 1) / GroupSize);
@@ -1606,6 +1611,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		info.scratchData.deviceAddress += scratch;
 	}
 	if (!builds.empty()) {
+		const auto command = command_buffer.Handle();
 		m_graphics.RecordDeviceCheckpoint(
 		    command, {
 		                 .tick           = m_scheduler.CurrentTick(),
@@ -1619,7 +1625,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
 	}
-	StageBarrier(command, Stage::eComputeShader | Stage::eAccelerationStructureBuildKHR,
+	StageBarrier(command_buffer, Stage::eComputeShader | Stage::eAccelerationStructureBuildKHR,
 	             Access::eShaderWrite | Access::eAccelerationStructureWriteKHR,
 	             Stage::eAccelerationStructureBuildKHR,
 	             Access::eAccelerationStructureReadKHR | Access::eAccelerationStructureWriteKHR |
@@ -1635,18 +1641,21 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.scratchData.deviceAddress = scratch;
 	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
-	m_graphics.RecordDeviceCheckpoint(
-	    command, {
-	                 .tick           = m_scheduler.CurrentTick(),
-	                 .primary_hash   = tlas,
-	                 .secondary_hash = 101,
-	                 .kind           = GraphicContext::DeviceCheckpointKind::RayTracing,
-	                 .arg0           = 101,
-	                 .arg1           = top.instance_slots,
-	                 .arg2           = top.trinity ? 1u : 0u,
-	             });
-	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
-	StageBarrier(command, Stage::eAccelerationStructureBuildKHR | Stage::eComputeShader,
+	{
+		const auto command = command_buffer.Handle();
+		m_graphics.RecordDeviceCheckpoint(
+		    command, {
+		                 .tick           = m_scheduler.CurrentTick(),
+		                 .primary_hash   = tlas,
+		                 .secondary_hash = 101,
+		                 .kind           = GraphicContext::DeviceCheckpointKind::RayTracing,
+		                 .arg0           = 101,
+		                 .arg1           = top.instance_slots,
+		                 .arg2           = top.trinity ? 1u : 0u,
+		             });
+		command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
+	}
+	StageBarrier(command_buffer, Stage::eAccelerationStructureBuildKHR | Stage::eComputeShader,
 	             Access::eAccelerationStructureWriteKHR | Access::eShaderWrite,
 	             Stage::eComputeShader | Stage::eAllGraphics | Stage::eTransfer,
 	             Access::eAccelerationStructureReadKHR | Access::eShaderRead |
@@ -1656,8 +1665,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		Reserve(area.buffer, vk::BufferUsageFlagBits::eTransferDst, layout.size,
 		        MemoryUsage::Download);
 		const vk::BufferCopy copy {0, 0, layout.size};
-		command.copyBuffer(m_state->Handle(), area.buffer->Handle(), 1, &copy);
-		StageBarrier(command, Stage::eTransfer, Access::eTransferWrite, Stage::eHost,
+		command_buffer.Handle().copyBuffer(m_state->Handle(), area.buffer->Handle(), 1, &copy);
+		StageBarrier(command_buffer, Stage::eTransfer, Access::eTransferWrite, Stage::eHost,
 		             Access::eHostRead);
 	}
 	area.tick           = m_scheduler.CurrentTick();

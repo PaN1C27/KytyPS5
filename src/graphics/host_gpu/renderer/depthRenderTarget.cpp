@@ -350,15 +350,14 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	EXIT_IF(read_id == write_id);
 
 	buffer.EndRendering();
-	const auto command = buffer.Handle();
 
 	const ImageSubresourceRange range {read_desc.view_info.base_level, 1,
 	                                  read_desc.view_info.base_layer,
 	                                  read_desc.view_info.layer_count};
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
-	               range, command);
+	               range, buffer);
 	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
-	                    range, command);
+	                    range, buffer);
 	if (source.backing.format == destination.backing.format) {
 		std::array<vk::ImageCopy, 2> regions {};
 		uint32_t                     count = 0;
@@ -374,9 +373,9 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 			region.dstSubresource = region.srcSubresource;
 			region.extent         = write_desc.info.extent;
 		}
-		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
-		                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal, count,
-		                  regions.data());
+		buffer.Handle().copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                          count, regions.data());
 	} else {
 		const auto transfer_format = DepthAspectTransferFormat(source.backing.format);
 		const auto transfer_bytes  = DepthStencilTransferBytes(source.backing.format);
@@ -386,7 +385,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		        transfer_bytes == 0);
 		auto&          copy_buffer = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
 		FlushPendingIndirectDispatches(buffer);
-		FlushPendingCompute(command, false);
+		FlushPendingCompute(buffer, false);
 		const uint32_t width       = write_desc.info.extent.width;
 		const uint32_t height      = write_desc.info.extent.height;
 		const uint64_t row_size    = static_cast<uint64_t>(width) * transfer_bytes;
@@ -400,10 +399,6 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.buffer              = copy_buffer.Handle();
 		barrier.offset              = 0;
-		vk::DependencyInfo dependency {};
-		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
-		dependency.bufferMemoryBarrierCount = 1;
-		dependency.pBufferMemoryBarriers    = &barrier;
 		for (uint32_t layer = 0; layer < range.layer_count; ++layer) {
 			for (uint32_t y = 0; y < height; y += rows_per_copy) {
 				const uint32_t copy_height = std::min(rows_per_copy, height - y);
@@ -416,15 +411,15 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 				barrier.size          = copy_size;
 				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
 				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-				command.pipelineBarrier2(dependency);
-				command.copyImageToBuffer(source.backing.image,
-				                          vk::ImageLayout::eTransferSrcOptimal,
-				                          copy_buffer.Handle(), copy);
+				buffer.QueueBufferBarrier(barrier);
+				buffer.Handle().copyImageToBuffer(source.backing.image,
+				                                  vk::ImageLayout::eTransferSrcOptimal,
+				                                  copy_buffer.Handle(), copy);
 				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
-				command.pipelineBarrier2(dependency);
-				command.copyBufferToImage(copy_buffer.Handle(), destination.backing.image,
-				                          vk::ImageLayout::eTransferDstOptimal, copy);
+				buffer.QueueBufferBarrier(barrier);
+				buffer.Handle().copyBufferToImage(copy_buffer.Handle(), destination.backing.image,
+				                                  vk::ImageLayout::eTransferDstOptimal, copy);
 			}
 		}
 	}

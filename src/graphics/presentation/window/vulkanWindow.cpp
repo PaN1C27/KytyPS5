@@ -8,6 +8,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/aftermath.h"
+#include "graphics/host_gpu/renderer/lowLatency.h"
+#include "graphics/host_gpu/renderer/nvprofile.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
@@ -406,13 +408,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceRayTracingPipelineFeaturesKHR,
 	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
-	                   vk::PhysicalDeviceFaultFeaturesEXT>
+	                   vk::PhysicalDeviceFaultFeaturesEXT,
+	                   vk::PhysicalDevicePresentIdFeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, ray_tracing_pipeline, cooperative_matrix, float8,
-	       device_fault] = supported;
+	       device_fault, present_id] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
@@ -485,6 +488,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		supported.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
 	}
 	graphics.device_checkpoints_enabled = add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+	const bool low_latency2_extensions =
+	    Config::GetLowLatencyMode() != Config::LowLatencyMode::Off &&
+	    HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+	if (low_latency2_extensions) {
+		add(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+		add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+	} else {
+		supported.unlink<vk::PhysicalDevicePresentIdFeaturesKHR>();
+	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
@@ -503,9 +516,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.sampler_filter_minmax_enabled      = supported12.samplerFilterMinmax;
 	graphics.draw_indirect_count_enabled        = supported12.drawIndirectCount;
 	graphics.device_fault_enabled               = device_fault.deviceFault == VK_TRUE;
+	graphics.low_latency2_enabled =
+	    low_latency2_extensions && present_id.presentId == VK_TRUE;
 	LOGF("Vulkan device fault reporting: %s\n", graphics.device_fault_enabled ? "true" : "false");
 	LOGF("Vulkan device diagnostic checkpoints: %s\n",
 	     graphics.device_checkpoints_enabled ? "true" : "false");
+	LOGF("Vulkan low latency 2 (Reflex): %s\n", graphics.low_latency2_enabled ? "true" : "false");
 
 	auto features12                     = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
@@ -690,6 +706,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {.rayTraversalPrimitiveCulling = VK_TRUE},
 	    cooperative_matrix, float8,
 	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE},
+	    vk::PhysicalDevicePresentIdFeaturesKHR {.presentId = VK_TRUE},
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -736,6 +753,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!float8.shaderFloat8) create.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	if (!graphics.device_fault_enabled) {
 		create.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+	}
+	if (!graphics.low_latency2_enabled) {
+		create.unlink<vk::PhysicalDevicePresentIdFeaturesKHR>();
 	}
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
@@ -918,6 +938,10 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.device != nullptr);
 	EXIT_IF(surface != nullptr);
 
+	if (Config::NvProfileEnabled()) {
+		NvProfile::EnsureShaderHeapProfile();
+	}
+
 	auto get_instance_proc_addr =
 	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 	if (get_instance_proc_addr == nullptr) {
@@ -1051,6 +1075,7 @@ void WindowContext::CreateVulkan() {
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	LowLatency::Init(graphic_ctx, Config::GetLowLatencyMode());
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
@@ -1092,6 +1117,7 @@ WindowContext::~WindowContext() {
 	presenter.reset();
 	LibKernel::Memory::InstallGpuResources(nullptr);
 	render_context.reset();
+	LowLatency::Shutdown(graphic_ctx);
 	Dlss::Shutdown();
 	Fsr::Shutdown();
 

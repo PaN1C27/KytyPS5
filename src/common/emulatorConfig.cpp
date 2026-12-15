@@ -97,6 +97,14 @@ PresentMode GetPresentMode() {
 	return g_config->present_mode;
 }
 
+LowLatencyMode GetLowLatencyMode() {
+	return g_config->low_latency_mode;
+}
+
+bool NvProfileEnabled() {
+	return g_config->nv_profile_enabled;
+}
+
 int32_t GetGpuIndex() {
 	return g_config->gpu_index;
 }

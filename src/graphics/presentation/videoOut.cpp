@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/lowLatency.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -909,6 +910,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 		cfg.flip_status.gcQueueNum++;
 	}
 
+	Graphics::LowLatency::OnFlipReserved(cfg.bus);
 	return true;
 }
 
@@ -1042,8 +1044,10 @@ void FlipQueue::Complete(uint64_t request_id) {
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
+		const int bus  = request->cfg != nullptr ? request->cfg->bus : -1;
 		request->state = RequestState::Ready;
 		m_mutex.Unlock();
+		Graphics::LowLatency::OnFlipCompleted(bus);
 		return;
 	}
 	auto  cancelled = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
@@ -1873,6 +1877,7 @@ KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
 
+	Graphics::LowLatency::SleepAndBeginSimulation();
 	return OK;
 }
 
@@ -1885,6 +1890,7 @@ KYTY_SYSV_ABI int VideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point
 	}
 
 	LOGF("\t point = %" PRIu32 "\n", point);
+	Graphics::LowLatency::MarkInputSample();
 
 	return OK;
 }

@@ -1514,7 +1514,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings,
                                     PendingIndirectDispatch*           deferred) {
 	KYTY_PROFILER_FUNCTION();
-	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -1532,34 +1531,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);
-		vk_buffer = buffer.Handle();
 	}
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
-	m_pending_image_barriers.clear();
-	const auto flush_image_barriers = [&] {
-		if (m_pending_image_barriers.empty()) {
-			return;
-		}
-		buffer.EndRendering();
-		vk::DependencyInfo dependency {};
-		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_pending_image_barriers.size());
-		dependency.pImageMemoryBarriers    = m_pending_image_barriers.data();
-		vk_buffer.pipelineBarrier2(dependency);
-		m_pending_image_barriers.clear();
-	};
 	const auto append_image_transit = [&](Image& image, vk::ImageLayout dst_layout,
 	                                      vk::AccessFlags2                     dst_access,
 	                                      std::optional<ImageSubresourceRange> range) {
-		const auto handle = image.backing.image;
-		for (const auto& existing: m_pending_image_barriers) {
-			if (existing.image == handle) {
-				flush_image_barriers();
-				break;
-			}
-		}
+		m_pending_image_barriers.clear();
 		image.AppendBarriers(dst_layout, dst_access, Image::TransitStage(dst_access), range,
 		                     m_pending_image_barriers);
+		if (!m_pending_image_barriers.empty()) {
+			buffer.QueueImageBarriers(m_pending_image_barriers);
+		}
 	};
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
@@ -1568,15 +1551,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		if (descriptors.gds.buffer != nullptr) {
-			flush_image_barriers();
-			buffer.EndRendering();
-			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
-			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
-			vk_buffer.pipelineBarrier(
-			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
-			        vk::PipelineStageFlagBits::eAllGraphics |
-			        vk::PipelineStageFlagBits::eComputeShader,
-			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
+			const auto shader_stages = ShaderPipelineStages2(NativeShaderStage(program.stage));
+			buffer.QueueBufferBarrier(MakeGdsDependency2(descriptors.gds.buffer, shader_stages));
 		}
 
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
@@ -1699,8 +1675,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 
-	flush_image_barriers();
-
 	if (deferred != nullptr) {
 		deferred->has_push_data         = has_push_data;
 		deferred->uses_image_heap       = pipeline.uses_image_heap;
@@ -1745,14 +1719,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		return;
 	}
 
+	const auto state_cmd = buffer.StateHandle();
 	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		state_cmd.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 		                        sizeof(push_data), push_data.dwords.data());
 	}
 
 	if (!m_descriptor_writes.empty()) {
 		if (pipeline.uses_push_descriptors) {
-			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
+			state_cmd.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
@@ -1763,7 +1738,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			m_context.GetGraphics().device.updateDescriptorSets(
 			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
 			    nullptr);
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
+			state_cmd.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
 		}
 	}

@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -46,6 +47,29 @@ vk::PipelineStageFlags ShaderPipelineStages(vk::ShaderStageFlags stages) {
 	return result;
 }
 
+vk::PipelineStageFlags2 ShaderPipelineStages2(vk::ShaderStageFlags stages) {
+	vk::PipelineStageFlags2 result = {};
+	if (stages & vk::ShaderStageFlagBits::eVertex) {
+		result |= vk::PipelineStageFlagBits2::eVertexShader;
+	}
+	if (stages & vk::ShaderStageFlagBits::eMeshEXT) {
+		result |= vk::PipelineStageFlagBits2::eMeshShaderEXT;
+	}
+	if (stages & vk::ShaderStageFlagBits::eTessellationControl) {
+		result |= vk::PipelineStageFlagBits2::eTessellationControlShader;
+	}
+	if (stages & vk::ShaderStageFlagBits::eTessellationEvaluation) {
+		result |= vk::PipelineStageFlagBits2::eTessellationEvaluationShader;
+	}
+	if (stages & vk::ShaderStageFlagBits::eFragment) {
+		result |= vk::PipelineStageFlagBits2::eFragmentShader;
+	}
+	if (stages & vk::ShaderStageFlagBits::eCompute) {
+		result |= vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	return result;
+}
+
 vk::MemoryBarrier MakeShaderWriteDependency() {
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -64,6 +88,26 @@ vk::BufferMemoryBarrier MakeGdsDependency(vk::Buffer buffer) {
 	barrier.srcAccessMask = vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = buffer;
+	barrier.offset              = 0;
+	barrier.size                = VK_WHOLE_SIZE;
+	return barrier;
+}
+
+vk::BufferMemoryBarrier2 MakeGdsDependency2(vk::Buffer buffer, vk::PipelineStageFlags2 dst_stages) {
+	vk::BufferMemoryBarrier2 barrier {};
+	barrier.srcStageMask = vk::PipelineStageFlagBits2::eHost |
+	                       vk::PipelineStageFlagBits2::eTransfer |
+	                       vk::PipelineStageFlagBits2::eAllGraphics |
+	                       vk::PipelineStageFlagBits2::eComputeShader;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eHostWrite |
+	                        vk::AccessFlagBits2::eTransferWrite |
+	                        vk::AccessFlagBits2::eShaderWrite;
+	barrier.dstStageMask        = dst_stages;
+	barrier.dstAccessMask       = vk::AccessFlagBits2::eShaderRead |
+	                              vk::AccessFlagBits2::eShaderWrite;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.buffer              = buffer;
@@ -111,6 +155,15 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void ShaderAccessBarrier(const CommandBuffer& buffer, vk::PipelineStageFlags2 source_stages) {
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = source_stages,
+	    .srcAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+	buffer.QueueMemoryBarrier(barrier);
+}
+
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages) {
 	const vk::MemoryBarrier barrier {
@@ -120,6 +173,16 @@ void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void ShaderWriteHazardBarrier(const CommandBuffer&    buffer,
+                              vk::PipelineStageFlags2 destination_stages) {
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask  = destination_stages,
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
+	buffer.QueueMemoryBarrier(barrier);
+}
+
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
 	const auto barrier = MakeShaderWriteDependency();
 	vk_buffer.pipelineBarrier(source_stages,
@@ -127,6 +190,23 @@ void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sour
 	                              vk::PipelineStageFlagBits::eAllGraphics |
 	                              vk::PipelineStageFlagBits::eTransfer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void ShaderWriteBarrier(const CommandBuffer& buffer, vk::PipelineStageFlags2 source_stages) {
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = source_stages,
+	    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader |
+	                     vk::PipelineStageFlagBits2::eAllGraphics |
+	                     vk::PipelineStageFlagBits2::eTransfer,
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+	                     vk::AccessFlagBits2::eVertexAttributeRead |
+	                     vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eUniformRead |
+	                     vk::AccessFlagBits2::eIndirectCommandRead |
+	                     vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite |
+	                     vk::AccessFlagBits2::eColorAttachmentRead |
+	                     vk::AccessFlagBits2::eColorAttachmentWrite};
+	buffer.QueueMemoryBarrier(barrier);
 }
 
 void ComputeSyncBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src) {
@@ -147,6 +227,24 @@ void ComputeSyncBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src) 
 	    vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void ComputeSyncBarrier(const CommandBuffer& buffer, bool include_indirect_src) {
+	vk::PipelineStageFlags2 src_stages = vk::PipelineStageFlagBits2::eComputeShader;
+	vk::AccessFlags2        src_access =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	if (include_indirect_src) {
+		src_stages |= vk::PipelineStageFlagBits2::eDrawIndirect;
+		src_access |= vk::AccessFlagBits2::eIndirectCommandRead;
+	}
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = src_stages,
+	    .srcAccessMask = src_access,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader |
+	                     vk::PipelineStageFlagBits2::eDrawIndirect,
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+	                     vk::AccessFlagBits2::eIndirectCommandRead};
+	buffer.QueueMemoryBarrier(barrier);
+}
+
 void ComputeFlushBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src) {
 	vk::PipelineStageFlags src_stages = vk::PipelineStageFlagBits::eComputeShader;
 	vk::AccessFlags        src_access =
@@ -160,6 +258,22 @@ void ComputeFlushBarrier(vk::CommandBuffer vk_buffer, bool include_indirect_src)
 	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
 	vk_buffer.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eAllCommands,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void ComputeFlushBarrier(const CommandBuffer& buffer, bool include_indirect_src) {
+	vk::PipelineStageFlags2 src_stages = vk::PipelineStageFlagBits2::eComputeShader;
+	vk::AccessFlags2        src_access =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	if (include_indirect_src) {
+		src_stages |= vk::PipelineStageFlagBits2::eDrawIndirect;
+		src_access |= vk::AccessFlagBits2::eIndirectCommandRead;
+	}
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = src_stages,
+	    .srcAccessMask = src_access,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+	buffer.QueueMemoryBarrier(barrier);
 }
 
 } // namespace Libs::Graphics

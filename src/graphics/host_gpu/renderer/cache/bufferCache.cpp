@@ -83,8 +83,8 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto offset = m_staging_buffer.Copy(bytes, chunk, 4);
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
-		m_scheduler.EndRendering();
-		const auto     command      = m_scheduler.Current().Handle();
+		auto&          command      = m_scheduler.Current();
+		command.EndRendering();
 		const uint64_t current_tick = m_scheduler.CurrentTick();
 		const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
 		vk::PipelineStageFlags2 prior_stages {};
@@ -100,26 +100,22 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		barrier.buffer              = buffer.Handle();
 		barrier.offset              = destination_offset;
 		barrier.size                = chunk;
-		vk::DependencyInfo dependency {};
-		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
-		dependency.bufferMemoryBarrierCount = 1;
-		dependency.pBufferMemoryBarriers    = &barrier;
 		if (prior_stages) {
 			barrier.srcStageMask  = prior_stages;
 			barrier.srcAccessMask =
 			    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 			barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 			barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-			command.pipelineBarrier2(dependency);
+			command.QueueBufferBarrier(barrier);
 		}
 		const vk::BufferCopy copy {offset, destination_offset, chunk};
-		command.copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
+		command.Handle().copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
 		barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 		barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 		barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 		barrier.dstAccessMask =
 		    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-		command.pipelineBarrier2(dependency);
+		command.QueueBufferBarrier(barrier);
 		buffer.MarkGpuAccess(current_tick, vk::PipelineStageFlagBits2::eTransfer, waited_tick);
 		bytes += chunk;
 		address += chunk;
@@ -231,7 +227,6 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
 	}
 	command.EndRendering();
-	const auto     native       = command.Handle();
 	const uint64_t current_tick = m_scheduler.CurrentTick();
 	const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
 	vk::PipelineStageFlags2 prior_stages {};
@@ -253,27 +248,24 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		before.buffer              = buffer.Handle();
 		before.offset              = 0;
 		before.size                = buffer.Size();
-		vk::DependencyInfo dep {};
-		dep.bufferMemoryBarrierCount = 1;
-		dep.pBufferMemoryBarriers    = &before;
-		native.pipelineBarrier2(dep);
+		command.QueueBufferBarrier(before);
 	}
-	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
-	                  static_cast<uint32_t>(copies.size()), copies.data());
+	command.Handle().copyBuffer(buffer.Handle(), download.buffer->Handle(),
+	                            static_cast<uint32_t>(copies.size()), copies.data());
 	buffer.SetGpuTransferAccess(current_tick);
 
-	vk::BufferMemoryBarrier after {};
-	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	vk::BufferMemoryBarrier2 after {};
+	after.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	after.srcAccessMask       = vk::AccessFlagBits2::eTransferWrite;
+	after.dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands |
+	                            vk::PipelineStageFlagBits2::eHost;
+	after.dstAccessMask       = vk::AccessFlagBits2::eHostRead;
 	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	after.buffer              = download.buffer->Handle();
 	after.offset              = download.offset;
 	after.size                = total_size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands |
-	                           vk::PipelineStageFlagBits::eHost,
-	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	command.QueueBufferBarrier(after);
 	auto publish = [this, total_size, buffer_address, copies = std::move(copies),
 	                downloaded_ranges = std::move(downloaded_ranges),
 	                download          = std::move(download)] {
@@ -783,15 +775,18 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
-	std::vector<vk::BufferMemoryBarrier> before_barriers;
+	std::vector<vk::BufferMemoryBarrier2> before_barriers;
 	before_barriers.reserve(batches.size());
 	for (auto& batch: batches) {
 		for (auto& copy: batch.copies) {
 			copy.dstOffset += download_offset;
 		}
-		before_barriers.push_back(vk::BufferMemoryBarrier {
-		    .srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
-		    .dstAccessMask       = vk::AccessFlagBits::eTransferRead,
+		before_barriers.push_back(vk::BufferMemoryBarrier2 {
+		    .srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+		    .srcAccessMask       = vk::AccessFlagBits2::eMemoryRead |
+		                           vk::AccessFlagBits2::eMemoryWrite,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+		    .dstAccessMask       = vk::AccessFlagBits2::eTransferRead,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .buffer              = batch.buffer->Handle(),
@@ -805,11 +800,8 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
 	}
 	command.EndRendering();
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
-	                       static_cast<uint32_t>(before_barriers.size()), before_barriers.data(), 0,
-	                       nullptr);
+	command.QueueBufferBarriers(before_barriers);
+	const auto     native        = command.Handle();
 	const uint64_t transfer_tick = m_scheduler.CurrentTick();
 	for (const auto& batch: batches) {
 		native.copyBuffer(batch.buffer->Handle(), m_download_buffer.Handle(),
@@ -818,11 +810,14 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		                            m_scheduler.GetMasterSemaphore().WaitedTick());
 	}
 
-	std::vector<vk::BufferMemoryBarrier> after_barriers;
+	std::vector<vk::BufferMemoryBarrier2> after_barriers;
 	after_barriers.reserve(batches.size() + 1);
-	after_barriers.push_back(vk::BufferMemoryBarrier {
-	    .srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
-	    .dstAccessMask       = vk::AccessFlagBits::eHostRead,
+	after_barriers.push_back(vk::BufferMemoryBarrier2 {
+	    .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+	    .srcAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+	    .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands |
+	                           vk::PipelineStageFlagBits2::eHost,
+	    .dstAccessMask       = vk::AccessFlagBits2::eHostRead,
 	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	    .buffer              = m_download_buffer.Handle(),
@@ -830,9 +825,13 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 	    .size                = total_size,
 	});
 	for (const auto& batch: batches) {
-		after_barriers.push_back(vk::BufferMemoryBarrier {
-		    .srcAccessMask       = vk::AccessFlagBits::eTransferRead,
-		    .dstAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+		after_barriers.push_back(vk::BufferMemoryBarrier2 {
+		    .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+		    .srcAccessMask       = vk::AccessFlagBits2::eTransferRead,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands |
+		                           vk::PipelineStageFlagBits2::eHost,
+		    .dstAccessMask       = vk::AccessFlagBits2::eMemoryRead |
+		                           vk::AccessFlagBits2::eMemoryWrite,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .buffer              = batch.buffer->Handle(),
@@ -840,11 +839,7 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		    .size                = batch.max_src_end - batch.min_src_offset,
 		});
 	}
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands |
-	                           vk::PipelineStageFlagBits::eHost,
-	                       {}, 0, nullptr, static_cast<uint32_t>(after_barriers.size()),
-	                       after_barriers.data(), 0, nullptr);
+	command.QueueBufferBarriers(after_barriers);
 
 	m_scheduler.DeferPriorityOperation(
 	    [this, wb_id, mapped, download_offset, total_size,
@@ -1296,7 +1291,6 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(command);
 	}
 	command.EndRendering();
-	const auto     native       = command.Handle();
 	const uint64_t current_tick = m_scheduler.CurrentTick();
 	const uint64_t waited_tick  = m_scheduler.GetMasterSemaphore().WaitedTick();
 	const bool     bda_active   = m_bda_access_tick > waited_tick;
@@ -1383,12 +1377,10 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 	}
 	if (!before_barriers.empty()) {
-		vk::DependencyInfo dep {};
-		dep.bufferMemoryBarrierCount = static_cast<uint32_t>(before_barriers.size());
-		dep.pBufferMemoryBarriers    = before_barriers.data();
-		native.pipelineBarrier2(dep);
+		command.QueueBufferBarriers(before_barriers);
 	}
-	size_t first = 0;
+	const auto native = command.Handle();
+	size_t     first  = 0;
 	for (const auto& upload: uploads) {
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
@@ -1404,10 +1396,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		first = upload.end;
 	}
 	if (!after_barriers.empty()) {
-		vk::DependencyInfo dep {};
-		dep.bufferMemoryBarrierCount = static_cast<uint32_t>(after_barriers.size());
-		dep.pBufferMemoryBarriers    = after_barriers.data();
-		native.pipelineBarrier2(dep);
+		command.QueueBufferBarriers(after_barriers);
 	}
 }
 
