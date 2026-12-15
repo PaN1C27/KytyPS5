@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/ir/passes/ShaderOptimization.h"
 
 #include "common/assert.h"
 
@@ -232,7 +233,8 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
+	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupAny ||
+	     op == Op::SubgroupAll || op == Op::SubgroupReduceU32 || op == Op::SubgroupReduceF32 ||
 	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
 	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
 		// Whole-wave results, clocks and SMEM loads (SGPR operands, no EXEC) match in both halves.
@@ -561,7 +563,10 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 	switch (op) {
 		case Op::Ballot:
 		case Op::ReadFirstLane:
+		case Op::SubgroupAny:
+		case Op::SubgroupAll:
 		case Op::SubgroupReduceU32:
+		case Op::SubgroupReduceF32:
 		case Op::ConditionRef:
 		case Op::GetUserData:
 		case Op::GetShaderBase:
@@ -897,6 +902,9 @@ bool IsCrossHalfWave64Op(const EmitterState& state, const IR::Inst& inst,
 		case Op::Ballot:
 		case Op::ReadLane:
 		case Op::SubgroupReduceU32:
+		case Op::SubgroupReduceF32:
+		case Op::SubgroupScanU32:
+		case Op::SubgroupScanF32:
 		case Op::DataAppend:
 		case Op::DataConsume:
 		case Op::DppMoveU32:
@@ -905,7 +913,9 @@ bool IsCrossHalfWave64Op(const EmitterState& state, const IR::Inst& inst,
 		case Op::PermuteU32:
 		case Op::BpermuteU32:
 		case Op::WqmU64: return true;
-		case Op::ReadFirstLane: {
+		case Op::ReadFirstLane:
+		case Op::SubgroupAny:
+		case Op::SubgroupAll: {
 			const auto  arg = inst.Arg(0).Resolve();
 			const auto* def = arg.TryInstruction();
 			return def != nullptr && !uniform_insts.contains(def);
@@ -2063,11 +2073,20 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 }
 
 void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) {
-	const auto&             program       = ctx.state.program;
-	const auto              uniform_insts = ComputeHalfInvariantInsts(ctx.state);
-	const auto              local_conds   = ComputeLocalSubgroupConditions(ctx.state, uniform_insts);
-	ctx.wave_uniform_insts                = &uniform_insts;
-	ctx.local_subgroup_conditions         = &local_conds;
+	const auto&             program          = ctx.state.program;
+	const auto              uniform_insts    = ComputeHalfInvariantInsts(ctx.state);
+	const auto              wave_uniform     = IR::ComputeWaveUniformity(program, true);
+	const auto              dispatch_uniform =
+	    IR::ComputeUniformity(program, IR::UniformScope::Dispatch, true).uniform_insts;
+	const auto              local_conds      = ComputeLocalSubgroupConditions(ctx.state, wave_uniform);
+	ctx.wave_uniform_insts                   = &wave_uniform;
+	ctx.dispatch_uniform_insts               = &dispatch_uniform;
+	ctx.local_subgroup_conditions            = &local_conds;
+	if (ctx.other_half != nullptr) {
+		ctx.other_half->wave_uniform_insts        = &wave_uniform;
+		ctx.other_half->dispatch_uniform_insts    = &dispatch_uniform;
+		ctx.other_half->local_subgroup_conditions = &local_conds;
+	}
 	StructuredFunctionState structured;
 	ctx.state.builder.AddFunction(spv::OpBranch, program.blocks.front()->Definition());
 	for (size_t index = 0; index < program.blocks.size(); index++) {
@@ -2081,7 +2100,13 @@ void EmitStructuredFunction(ValueEmitContext& ctx, const LdsSyncPlan& lds_sync) 
 	}
 	PatchStructuredPhis(ctx, structured);
 	ctx.wave_uniform_insts        = nullptr;
+	ctx.dispatch_uniform_insts    = nullptr;
 	ctx.local_subgroup_conditions = nullptr;
+	if (ctx.other_half != nullptr) {
+		ctx.other_half->wave_uniform_insts        = nullptr;
+		ctx.other_half->dispatch_uniform_insts    = nullptr;
+		ctx.other_half->local_subgroup_conditions = nullptr;
+	}
 }
 
 void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
@@ -2151,7 +2176,7 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 	if (!state.wave64_workgroup) {
 		return needs;
 	}
-	const auto uniform_insts = ComputeHalfInvariantInsts(state);
+	const auto uniform_insts = IR::ComputeWaveUniformity(state.program, true);
 	const auto local_conds   = ComputeLocalSubgroupConditions(state, uniform_insts);
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
@@ -2194,7 +2219,23 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 						needs.cond_any = true;
 					break;
 				}
-				case Op::SubgroupReduceU32: needs.shared = true; break;
+				case Op::SubgroupAny:
+				case Op::SubgroupAll: {
+					const auto  arg = inst.Arg(0).Resolve();
+					const auto* def = arg.TryInstruction();
+					if (def == nullptr || uniform_insts.contains(def)) {
+						break;
+					}
+					if (inst.GetOpcode() == Op::SubgroupAll)
+						needs.cond_all = true;
+					else
+						needs.cond_any = true;
+					break;
+				}
+				case Op::SubgroupReduceU32:
+				case Op::SubgroupReduceF32:
+				case Op::SubgroupScanU32:
+				case Op::SubgroupScanF32: needs.shared = true; break;
 				default: break;
 			}
 		}
@@ -2202,6 +2243,78 @@ Wave64HelperNeeds AnalyzeWave64HelperNeeds(const EmitterState& state) {
 	needs.shared = needs.shared || needs.ballot || needs.cond_any || needs.cond_all ||
 	               needs.shuffle || needs.readfirstlane;
 	return needs;
+}
+
+bool CanUseMultiWave64Workgroup(const EmitterState& state, uint32_t waves, uint32_t lds_bytes) {
+	if (waves <= 1u || waves > 16u || state.program.dispatcher_fallback ||
+	    state.program.blocks.empty()) {
+		return false;
+	}
+	const auto     needs        = AnalyzeWave64HelperNeeds(state);
+	const uint64_t required_lds = static_cast<uint64_t>(lds_bytes) +
+	                              (needs.shared ? static_cast<uint64_t>(528u) * waves : 0ull);
+	if (required_lds > 32u * 1024u) {
+		return false;
+	}
+	const auto wg_u = IR::ComputeUniformity(state.program, IR::UniformScope::Workgroup, true);
+	if (wg_u.non_uniform_blocks.empty()) {
+		return true;
+	}
+	const auto wave_u      = IR::ComputeWaveUniformity(state.program, true);
+	const auto local_conds = ComputeLocalSubgroupConditions(state, wave_u);
+	const auto lds_sync    = BuildLdsSyncPlan(state);
+	for (const IR::Block* block: wg_u.non_uniform_blocks) {
+		if (lds_sync.active) {
+			const auto    entry = lds_sync.EntryFor(block);
+			LdsBlockState lds_state {entry.read, false, entry.write, entry.write_exec};
+			for (const auto& inst: *block) {
+				const auto acc = ClassifyLdsAccess(state.program, inst);
+				if (acc != LdsAccess::None) {
+					if (NeedsLdsBarrierBefore(lds_state, acc, inst)) {
+						return false;
+					}
+					ApplyLdsAccess(lds_state, acc, inst, false);
+				}
+			}
+			if (NeedsLdsExitBarrier(lds_state, lds_sync.ExitFor(block))) {
+				return false;
+			}
+		}
+		for (const auto& inst: *block) {
+			using Op = IR::ValueOpcode;
+			switch (inst.GetOpcode()) {
+				case Op::StoreCompletion:
+				case Op::Ballot:
+				case Op::ReadLane:
+				case Op::DataAppend:
+				case Op::DataConsume:
+				case Op::SubgroupReduceU32:
+				case Op::SubgroupReduceF32:
+				case Op::SubgroupScanU32:
+				case Op::SubgroupScanF32: return false;
+				case Op::ReadFirstLane:
+				case Op::SubgroupAny:
+				case Op::SubgroupAll: {
+					const auto* def = inst.Arg(0).Resolve().TryInstruction();
+					if (def != nullptr && !wave_u.contains(def)) {
+						return false;
+					}
+					break;
+				}
+				case Op::ConditionRef: {
+					const auto kind = inst.Flags<CFG::BranchCondition>();
+					if (kind == CFG::BranchCondition::ScalarInstruction) break;
+					const auto* def = inst.Arg(0).Resolve().TryInstruction();
+					if (def != nullptr && !wave_u.contains(def) && !local_conds.contains(&inst)) {
+						return false;
+					}
+					break;
+				}
+				default: break;
+			}
+		}
+	}
+	return true;
 }
 
 void EmitWave64Barrier(EmitterState& state) {
@@ -2233,6 +2346,13 @@ uint32_t EmitAcquireWave64Bank(EmitterState& state) {
 	state.builder.AddFunction(spv::OpLoad, u32_t, bank, state.wave64_bank_variable);
 	const auto next = EmitBinaryU32(state, spv::OpBitwiseXor, bank, ConstantU32(state, 66u));
 	state.builder.AddFunction(spv::OpStore, state.wave64_bank_variable, next);
+	if (state.wave64_waves > 1u) {
+		const auto lid     = EmitLocalInvocationIndex(state);
+		const auto wave_id = EmitBinaryU32(state, spv::OpShiftRightLogical, lid,
+		                                   ConstantU32(state, 6u));
+		const auto base    = EmitBinaryU32(state, spv::OpIMul, wave_id, ConstantU32(state, 132u));
+		return EmitAddU32(state, base, bank);
+	}
 	return bank;
 }
 
@@ -2275,7 +2395,7 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, pred);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
-		const auto lid        = EmitLocalInvocationIndex(state);
+		const auto lid        = EmitSubgroupLocalInvocationId(state);
 		const auto sub_ballot = state.builder.AllocateId();
 		const auto mask       = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpGroupNonUniformBallot, v4u32_t, sub_ballot, scope_sg,
@@ -2309,7 +2429,7 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, pred);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
-		const auto lid      = EmitLocalInvocationIndex(state);
+		const auto lid      = EmitSubgroupLocalInvocationId(state);
 		const auto sub_vote = state.builder.AllocateId();
 		state.builder.AddFunction(vote_op, bool_t, sub_vote, scope_sg, pred);
 		const auto word = Select(state, u32_t, sub_vote, ConstantU32(state, 1u),
@@ -2351,7 +2471,7 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, lane);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
-		const auto lid = EmitLocalInvocationIndex(state);
+		const auto lid = EmitSubgroupLocalInvocationId(state);
 		state.builder.AddFunction(spv::OpStore,
 		                          Wave64SharedElementPointer(state, EmitAddU32(state, bank, lid)),
 		                          val);
@@ -2377,7 +2497,7 @@ void DefineWave64WorkgroupHelpers(EmitterState& state) {
 		state.builder.AddFunction(spv::OpFunctionParameter, bool_t, exec);
 		state.builder.AddFunction(spv::OpFunctionParameter, u32_t, bank);
 		EmitLabel(state, entry_label);
-		const auto lid        = EmitLocalInvocationIndex(state);
+		const auto lid        = EmitSubgroupLocalInvocationId(state);
 		const auto sub_ballot = state.builder.AllocateId();
 		const auto mask       = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpGroupNonUniformBallot, v4u32_t, sub_ballot, scope_sg,

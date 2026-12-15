@@ -600,6 +600,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.depthClamp  = VK_TRUE;
 #endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+	device_features.shaderSampledImageArrayDynamicIndexing =
+	    supported2.features.shaderSampledImageArrayDynamicIndexing;
+	device_features.shaderStorageBufferArrayDynamicIndexing =
+	    supported2.features.shaderStorageBufferArrayDynamicIndexing;
+	device_features.shaderStorageImageArrayDynamicIndexing =
+	    supported2.features.shaderStorageImageArrayDynamicIndexing;
 	device_features.shaderStorageImageMultisample =
 	    supported2.features.shaderStorageImageMultisample;
 	device_features.shaderImageGatherExtended            = VK_TRUE;

@@ -446,7 +446,8 @@ void FoldZeroComparison(Block& block, Block::iterator instruction, FoldWorklist&
 }
 
 void FoldInstruction(Block& block, Block::iterator instruction,
-	                      FoldWorklist& worklist, bool fold_implied_selects = false) {
+	                      FoldWorklist& worklist, uint32_t wave_size,
+	                      bool fold_implied_selects = false) {
 	auto& inst = *instruction;
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::StoreBufferU32: {
@@ -607,9 +608,24 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		case ValueOpcode::CompositeExtractU32x3:
 			FoldCompositeExtract(inst, ValueOpcode::CompositeConstructU32x3, 3);
 			return;
-		case ValueOpcode::CompositeExtractU32x4:
-			FoldCompositeExtract(inst, ValueOpcode::CompositeConstructU32x4, 4);
+		case ValueOpcode::CompositeExtractU32x4: {
+			if (FoldCompositeExtract(inst, ValueOpcode::CompositeConstructU32x4, 4)) {
+				return;
+			}
+			const auto composite = Arg(inst, 0);
+			const auto index     = Arg(inst, 1);
+			if (!IsImmediate(index, Type::U32) || index.U32() >= 4u) return;
+			const auto* producer = composite.TryInstruction();
+			if (producer != nullptr && producer->GetOpcode() == ValueOpcode::Ballot) {
+				const auto k    = index.U32();
+				const auto pred = Arg(*producer, 0);
+				if ((IsImmediate(pred, Type::U1) && !pred.U1()) ||
+				    (wave_size == 32u && k >= 1u) || (wave_size == 64u && k >= 2u)) {
+					Replace(inst, Value(0u));
+				}
+			}
 			return;
+		}
 		case ValueOpcode::CompositeConstructU64: {
 			const auto low  = Arg(inst, 0);
 			const auto high = Arg(inst, 1);
@@ -660,11 +676,30 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		}
-		case ValueOpcode::IMul32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; })) {
-				ReplaceBinaryIdentity(inst, Type::U32, 1u);
+		case ValueOpcode::IMul32: {
+			if (FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; }) ||
+			    ReplaceBinaryIdentity(inst, Type::U32, 1u)) {
+				return;
+			}
+			for (uint32_t arm = 0; arm < 2u; ++arm) {
+				const auto c = Arg(inst, arm);
+				if (!IsImmediate(c, Type::U32)) continue;
+				const auto v = c.U32();
+				if (v == 0u) {
+					Replace(inst, Value(0u));
+					return;
+				}
+				if (std::has_single_bit(v)) {
+					const auto shift = static_cast<uint32_t>(std::countr_zero(v));
+					const auto shifted = worklist.Prepend(block, instruction,
+					                                      ValueOpcode::ShiftLeftLogical32,
+					                                      {Arg(inst, arm ^ 1u), Value(shift)});
+					Replace(inst, Value(&*shifted));
+					return;
+				}
 			}
 			return;
+		}
 		case ValueOpcode::WqmU64: {
 			const auto value = Arg(inst, 0);
 			if (IsImmediate(value, Type::U64)) {
@@ -685,7 +720,14 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			if (IsImmediate(rhs, Type::U32) && rhs.U32() == 1u) {
 				Replace(inst, Arg(inst, 0));
 			} else if (IsImmediate(rhs, Type::U32) && rhs.U32() != 0u) {
-				FoldBinary(inst, [](uint32_t a, uint32_t b) { return a / b; });
+				if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a / b; }) &&
+				    std::has_single_bit(rhs.U32())) {
+					const auto shift = static_cast<uint32_t>(std::countr_zero(rhs.U32()));
+					const auto shifted = worklist.Prepend(block, instruction,
+					                                      ValueOpcode::ShiftRightLogical32,
+					                                      {Arg(inst, 0), Value(shift)});
+					Replace(inst, Value(&*shifted));
+				}
 			}
 			return;
 		}
@@ -1004,7 +1046,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				}
 			}
 			return;
-		case ValueOpcode::ConditionRef: {
+		case ValueOpcode::ConditionRef:
+		case ValueOpcode::SubgroupAny:
+		case ValueOpcode::SubgroupAll: {
 			const auto value = Arg(inst, 0);
 			if (IsImmediate(value, Type::U1)) Replace(inst, value);
 			return;
@@ -1037,9 +1081,14 @@ public:
 		const auto* shift = Arg(*bit, 0).TryInstruction();
 		if (shift == nullptr || shift->GetOpcode() != ValueOpcode::ShiftRightLogical32) return;
 		const auto* index = Arg(*shift, 1).TryInstruction();
-		if (index == nullptr || index->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
-		    !Immediate(Arg(*index, 1), 31u)) return;
-		const auto* lane = Arg(*index, 0).TryInstruction();
+		if (index == nullptr) return;
+		const Inst* lane = nullptr;
+		if (index->GetOpcode() == ValueOpcode::LaneId && wave_size == 32u) {
+			lane = index;
+		} else if (index->GetOpcode() == ValueOpcode::BitwiseAnd32 &&
+		           Immediate(Arg(*index, 1), 31u)) {
+			lane = Arg(*index, 0).TryInstruction();
+		}
 		if (lane == nullptr || lane->GetOpcode() != ValueOpcode::LaneId) return;
 		const auto mask = Arg(*shift, 0);
 		if (Immediate(mask, 0u) || Immediate(mask, UINT32_MAX)) {
@@ -1115,7 +1164,7 @@ private:
 			if (op == ValueOpcode::Phi) result->AddPhiOperand(source->PhiBlock(arg), projected);
 			else result->SetArg(arg, projected);
 		}
-		FoldInstruction(*block, result, m_worklist);
+		FoldInstruction(*block, result, m_worklist, 32u);
 		return Value(&*result).Resolve();
 	}
 
@@ -1124,6 +1173,347 @@ private:
 	std::unordered_map<const Inst*, Value> m_values;
 	bool m_grounded = false;
 };
+
+struct KnownU32 {
+	uint32_t zero = 0u;
+	uint32_t one  = 0u;
+	uint32_t umin = 0u;
+	uint32_t umax = UINT32_MAX;
+
+	static KnownU32 Constant(uint32_t v) { return {~v, v, v, v}; }
+
+	static KnownU32 Meet(const KnownU32& a, const KnownU32& b) {
+		KnownU32 r {a.zero & b.zero, a.one & b.one, std::min(a.umin, b.umin),
+		            std::max(a.umax, b.umax)};
+		r.Tighten();
+		return r;
+	}
+
+	void Tighten() {
+		// Resolve contradictory bit proofs conservatively to top.
+		if ((zero & one) != 0u) {
+			zero = 0u;
+			one  = 0u;
+		}
+		if (umin > umax) {
+			umin = 0u;
+			umax = UINT32_MAX;
+		}
+		if (umax == 0u) {
+			zero = UINT32_MAX;
+		} else {
+			const uint32_t lz = static_cast<uint32_t>(std::countl_zero(umax));
+			if (lz > 0u) {
+				zero |= ~((uint32_t {1} << (32u - lz)) - 1u);
+			}
+		}
+		umin = std::max(umin, one);
+		umax = std::min(umax, ~zero);
+		if (umin > umax) {
+			zero = 0u;
+			one  = 0u;
+			umin = 0u;
+			umax = UINT32_MAX;
+			return;
+		}
+		if (umin == umax) {
+			one  = umin;
+			zero = ~umin;
+		} else if ((zero | one) == UINT32_MAX) {
+			umin = one;
+			umax = one;
+		}
+	}
+
+	[[nodiscard]] bool IsConstant() const { return umin == umax; }
+};
+
+bool FoldKnownU32Pass(const BlockList& blocks, uint32_t wave_size, FoldWorklist& worklist) {
+	std::unordered_map<const Inst*, KnownU32> known;
+	const auto get = [&](Value v) -> KnownU32 {
+		v = v.Resolve();
+		if (IsImmediate(v, Type::U32)) return KnownU32::Constant(v.U32());
+		if (const auto* def = v.TryInstruction()) {
+			if (const auto it = known.find(def); it != known.end()) return it->second;
+		}
+		return {};
+	};
+	bool changed = false;
+	for (auto* block: blocks) {
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == ValueOpcode::Identity || op == ValueOpcode::Void) continue;
+			const auto type = inst.GetType();
+			if (type == Type::U1) {
+				if (op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32 ||
+				    op == ValueOpcode::UGreaterThan32 || op == ValueOpcode::UGreaterThanEqual32 ||
+				    op == ValueOpcode::IEqual32 || op == ValueOpcode::INotEqual32) {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					std::optional<bool> folded;
+					switch (op) {
+						case ValueOpcode::ULessThan32:
+							if (a.umax < b.umin) folded = true;
+							else if (a.umin >= b.umax) folded = false;
+							break;
+						case ValueOpcode::ULessThanEqual32:
+							if (a.umax <= b.umin) folded = true;
+							else if (a.umin > b.umax) folded = false;
+							break;
+						case ValueOpcode::UGreaterThan32:
+							if (a.umin > b.umax) folded = true;
+							else if (a.umax <= b.umin) folded = false;
+							break;
+						case ValueOpcode::UGreaterThanEqual32:
+							if (a.umin >= b.umax) folded = true;
+							else if (a.umax < b.umin) folded = false;
+							break;
+						case ValueOpcode::IEqual32:
+							if (a.umax < b.umin || b.umax < a.umin ||
+							    (a.one & b.zero) != 0u || (a.zero & b.one) != 0u) {
+								folded = false;
+							} else if (a.IsConstant() && b.IsConstant() && a.umin == b.umin) {
+								folded = true;
+							}
+							break;
+						case ValueOpcode::INotEqual32:
+							if (a.umax < b.umin || b.umax < a.umin ||
+							    (a.one & b.zero) != 0u || (a.zero & b.one) != 0u) {
+								folded = true;
+							} else if (a.IsConstant() && b.IsConstant() && a.umin == b.umin) {
+								folded = false;
+							}
+							break;
+						default: break;
+					}
+					if (folded.has_value()) {
+						worklist.QueueUsers(inst.Uses());
+						Replace(inst, Value(*folded));
+						changed = true;
+					}
+				}
+				continue;
+			}
+			if (type != Type::U32) continue;
+
+			KnownU32 k {};
+			switch (op) {
+				case ValueOpcode::LaneId:
+					if (wave_size == 32u || wave_size == 64u) {
+						k.umax = wave_size - 1u;
+						k.zero = ~(wave_size - 1u);
+					}
+					break;
+				case ValueOpcode::BitCount32:
+					k.umax = 32u;
+					k.zero = ~63u;
+					break;
+				case ValueOpcode::ConvertU32U8:
+					k.umax = 0xffu;
+					k.zero = ~0xffu;
+					break;
+				case ValueOpcode::ConvertU32U16:
+					k.umax = 0xffffu;
+					k.zero = ~0xffffu;
+					break;
+				case ValueOpcode::BitwiseAnd32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					k.zero       = a.zero | b.zero;
+					k.one        = a.one & b.one;
+					k.umin       = k.one;
+					k.umax       = std::min(a.umax, b.umax);
+					for (uint32_t arm = 0; arm < 2u; ++arm) {
+						const auto m = Arg(inst, arm);
+						if (!IsImmediate(m, Type::U32)) continue;
+						const auto other = arm == 0u ? b : a;
+						if ((other.zero | m.U32()) == UINT32_MAX) {
+							worklist.QueueUsers(inst.Uses());
+							Replace(inst, Arg(inst, arm ^ 1u));
+							changed = true;
+							break;
+						}
+						if ((~other.zero & m.U32()) == 0u) {
+							worklist.QueueUsers(inst.Uses());
+							Replace(inst, Value(0u));
+							changed = true;
+							break;
+						}
+					}
+					break;
+				}
+				case ValueOpcode::BitwiseOr32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					k.zero       = a.zero & b.zero;
+					k.one        = a.one | b.one;
+					k.umin       = std::max(a.umin, b.umin);
+					k.umax       = ~k.zero;
+					for (uint32_t arm = 0; arm < 2u; ++arm) {
+						const auto m = Arg(inst, arm);
+						if (!IsImmediate(m, Type::U32)) continue;
+						const auto other = arm == 0u ? b : a;
+						if ((other.one & m.U32()) == m.U32()) {
+							worklist.QueueUsers(inst.Uses());
+							Replace(inst, Arg(inst, arm ^ 1u));
+							changed = true;
+							break;
+						}
+					}
+					break;
+				}
+				case ValueOpcode::BitwiseXor32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					k.zero       = (a.zero & b.zero) | (a.one & b.one);
+					k.one        = (a.zero & b.one) | (a.one & b.zero);
+					break;
+				}
+				case ValueOpcode::ShiftRightLogical32: {
+					const auto a = get(Arg(inst, 0));
+					const auto s = Arg(inst, 1);
+					if (IsImmediate(s, Type::U32)) {
+						const uint32_t sh = s.U32() & 31u;
+						k.zero = (a.zero >> sh) | (sh != 0u ? (~0u << (32u - sh)) : 0u);
+						k.one  = a.one >> sh;
+						k.umin = a.umin >> sh;
+						k.umax = a.umax >> sh;
+					}
+					break;
+				}
+				case ValueOpcode::ShiftLeftLogical32: {
+					const auto a = get(Arg(inst, 0));
+					const auto s = Arg(inst, 1);
+					if (IsImmediate(s, Type::U32)) {
+						const uint32_t sh = s.U32() & 31u;
+						k.zero = (a.zero << sh) | (sh != 0u ? ((1u << sh) - 1u) : 0u);
+						k.one  = a.one << sh;
+					}
+					break;
+				}
+				case ValueOpcode::BitFieldUExtract: {
+					const auto a   = get(Arg(inst, 0));
+					const auto off = Arg(inst, 1);
+					const auto cnt = Arg(inst, 2);
+					if (IsImmediate(off, Type::U32) && IsImmediate(cnt, Type::U32)) {
+						const uint32_t o = off.U32();
+						const uint32_t c = cnt.U32();
+						if (c == 0u) {
+							k = KnownU32::Constant(0u);
+						} else if (o <= 32u && c <= 32u - o) {
+							const uint32_t mask = c == 32u ? UINT32_MAX : ((1u << c) - 1u);
+							const uint32_t shifted_zero = o < 32u ? (a.zero >> o) : UINT32_MAX;
+							const uint32_t shifted_one  = o < 32u ? (a.one >> o) : 0u;
+							k.zero                      = ~mask | shifted_zero;
+							k.one                       = mask & shifted_one;
+							k.umax                      = mask;
+							if (o == 0u && c < 32u && (a.zero | mask) == UINT32_MAX) {
+								worklist.QueueUsers(inst.Uses());
+								Replace(inst, Arg(inst, 0));
+								changed = true;
+							}
+						}
+					}
+					break;
+				}
+				case ValueOpcode::UMin32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					k.umin       = std::min(a.umin, b.umin);
+					k.umax       = std::min(a.umax, b.umax);
+					if (a.umax <= b.umin) {
+						worklist.QueueUsers(inst.Uses());
+						Replace(inst, Arg(inst, 0));
+						changed = true;
+					} else if (b.umax <= a.umin) {
+						worklist.QueueUsers(inst.Uses());
+						Replace(inst, Arg(inst, 1));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::UMax32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					k.umin       = std::max(a.umin, b.umin);
+					k.umax       = std::max(a.umax, b.umax);
+					if (a.umin >= b.umax) {
+						worklist.QueueUsers(inst.Uses());
+						Replace(inst, Arg(inst, 0));
+						changed = true;
+					} else if (b.umin >= a.umax) {
+						worklist.QueueUsers(inst.Uses());
+						Replace(inst, Arg(inst, 1));
+						changed = true;
+					}
+					break;
+				}
+				case ValueOpcode::IAdd32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					if (static_cast<uint64_t>(a.umax) + static_cast<uint64_t>(b.umax) <=
+					    UINT32_MAX) {
+						k.umin = a.umin + b.umin;
+						k.umax = a.umax + b.umax;
+					}
+					break;
+				}
+				case ValueOpcode::UDiv32: {
+					const auto a = get(Arg(inst, 0));
+					const auto b = get(Arg(inst, 1));
+					if (b.umin > 0u) {
+						k.umin = a.umin / b.umax;
+						k.umax = a.umax / b.umin;
+					}
+					break;
+				}
+				case ValueOpcode::SelectU32: {
+					k = KnownU32::Meet(get(Arg(inst, 1)), get(Arg(inst, 2)));
+					break;
+				}
+				case ValueOpcode::Phi: {
+					if (inst.NumArgs() > 0u) {
+						bool all_known = true;
+						KnownU32 acc {};
+						bool first = true;
+						for (size_t i = 0; i < inst.NumArgs(); ++i) {
+							const auto v = Arg(inst, i);
+							if (v.TryInstruction() == &inst) continue;
+							KnownU32 vk {};
+							if (IsImmediate(v, Type::U32)) {
+								vk = KnownU32::Constant(v.U32());
+							} else if (const auto* d = v.TryInstruction()) {
+								const auto it = known.find(d);
+								if (it == known.end()) {
+									all_known = false;
+									break;
+								}
+								vk = it->second;
+							} else {
+								all_known = false;
+								break;
+							}
+							acc   = first ? vk : KnownU32::Meet(acc, vk);
+							first = false;
+						}
+						if (all_known && !first) k = acc;
+					}
+					break;
+				}
+				default: break;
+			}
+			k.Tighten();
+			if (inst.GetOpcode() != ValueOpcode::Identity && !inst.MayHaveSideEffects() &&
+			    k.IsConstant()) {
+				worklist.QueueUsers(inst.Uses());
+				Replace(inst, Value(k.umin));
+				changed = true;
+			}
+			known.emplace(&inst, k);
+		}
+	}
+	return changed;
+}
 
 } // namespace
 
@@ -1150,7 +1540,7 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size,
 				operands.clear();
 				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) operands.push_back(inst->Arg(arg));
 				mask_projection.Fold(*inst, wave_size);
-				FoldInstruction(*inst->Parent(), location.instruction, worklist,
+				FoldInstruction(*inst->Parent(), location.instruction, worklist, wave_size,
 				                fold_implied_selects);
 				bool changed = opcode != inst->GetOpcode() || operands.size() != inst->NumArgs();
 				for (size_t arg = 0; !changed && arg < operands.size(); ++arg)
@@ -1165,6 +1555,10 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size,
 		} while (!worklist.pending.empty());
 	};
 	drain();
+	if (fold_implied_selects && FoldKnownU32Pass(blocks, wave_size, worklist)) {
+		worklist.FlushUsers();
+		drain();
+	}
 	// Normalize retained PHI/select values only after every supported field read has
 	// been lowered; direct raw consumers remain unsupported.
 	bool normalized;
@@ -1188,6 +1582,10 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size,
 		}
 		drain();
 	} while (normalized);
+	if (fold_implied_selects && FoldKnownU32Pass(blocks, wave_size, worklist)) {
+		worklist.FlushUsers();
+		drain();
+	}
 	// Repeated register reads share a bitcast only within the same SSA block.
 	std::unordered_map<const Inst*, Inst*> bitcasts;
 	for (auto* block: blocks) {

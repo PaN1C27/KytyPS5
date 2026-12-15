@@ -52,6 +52,13 @@ struct PermlaneFlags {
 static_assert(sizeof(PermlaneFlags) <= sizeof(uint64_t));
 static_assert(std::is_trivially_copyable_v<PermlaneFlags>);
 
+struct SubgroupScanFlags {
+	ValueOpcode operation = ValueOpcode::IAdd32;
+	bool        inclusive = true;
+};
+static_assert(sizeof(SubgroupScanFlags) <= sizeof(uint64_t));
+static_assert(std::is_trivially_copyable_v<SubgroupScanFlags>);
+
 struct IntegerCompareFlags {
 	bool register_index = false;
 };

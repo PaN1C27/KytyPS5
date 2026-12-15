@@ -757,12 +757,13 @@ void DefineModule(EmitterState& state) {
 	DefineDescriptors(state);
 	const auto wave64_needs = AnalyzeWave64HelperNeeds(state);
 	if (wave64_needs.shared) {
+		const uint32_t shared_dwords = 132u * state.wave64_waves;
 		if (state.program.info.shared_int64_atomics &&
 		    state.lds_storage_class == spv::StorageClassWorkgroup) {
 			state.wave64_shared_is_block = true;
 			const auto array = state.builder.DecoratedType(
 			    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}},
-			    TypeU32(state), ConstantU32(state, 132u));
+			    TypeU32(state), ConstantU32(state, shared_dwords));
 			const auto block = state.builder.DecoratedType(
 			    spv::OpTypeStruct,
 			    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, state.wave64_shared_offset}},
@@ -774,7 +775,7 @@ void DefineModule(EmitterState& state) {
 			                            spv::DecorationAliased);
 		} else {
 			state.wave64_shared_variable = state.builder.DefineGlobalVariable(
-			    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 132u),
+			    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, shared_dwords),
 			    spv::StorageClassWorkgroup);
 		}
 		state.builder.AddName(state.wave64_shared_variable, "wave64_shared");

@@ -711,7 +711,8 @@ void EnsureLdsStorage(EmitterState& state) {
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
-                                                         uint32_t array_index) {
+                                                         uint32_t array_index,
+                                                         bool non_uniform_index) {
 	if (buffer.variable == 0) {
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 		                             "storage buffer descriptor array was not emitted");
@@ -719,11 +720,13 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	if (buffer.pointer_type == 0) {
 		buffer.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, buffer.type);
 	}
-	const bool non_uniform = array_index != 0u;
-	const auto static_index = state.program.info.buffers.at(mem.resource).descriptor_index;
-	if (!non_uniform) array_index = ConstantU32(state, static_index);
+	const bool dynamic_index = array_index != 0u;
+	const bool non_uniform   = dynamic_index && non_uniform_index;
+	const auto static_index  = state.program.info.buffers.at(mem.resource).descriptor_index;
+	if (!dynamic_index) array_index = ConstantU32(state, static_index);
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
+	                             .dynamic_index    = dynamic_index,
 	                             .non_uniform      = non_uniform,
 	                             .memory_access    = (state.program.info.coherent_buffers && mem.coherent)
 	                                                     ? spv::MemoryAccessVolatileMask
@@ -736,6 +739,10 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 		state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
 		state.builder.RequireCapability(spv::CapabilityStorageBufferArrayNonUniformIndexing);
 		state.builder.AddAnnotation(spv::OpDecorate, access.object_pointer, spv::DecorationNonUniform);
+	} else if (dynamic_index) {
+		state.builder.RequireCapability(spv::CapabilityStorageBufferArrayDynamicIndexing);
+	}
+	if (dynamic_index) {
 		const auto& bindings   = state.program.bindings;
 		const auto  data_start = bindings.UsesPushData() ? bindings.push_data_start_dword : 0u;
 		const auto word = EmitShaderDataDwordLoadAt(state, EmitAddU32(
@@ -766,7 +773,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	}
 	// storage_buffers[i] views the binding as 1 << i byte elements.
 	const auto shift = static_cast<uint32_t>(&buffer - state.storage_buffers.data());
-	if (!non_uniform && shift == 2u) {
+	if (!dynamic_index && shift == 2u) {
 		access.length = state.memory_dword_sizes[static_index];
 	} else if (shift != 0u) {
 		access.length = Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.length,
@@ -776,7 +783,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 }
 
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
-                                                 uint32_t array_index) {
+                                                 uint32_t array_index, bool non_uniform_index) {
 	MemoryResourceAccess access {.kind = mem.kind};
 	switch (mem.kind) {
 		case IR::ResourceKind::Lds:
@@ -816,7 +823,8 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 			} else if (bits == 16u) {
 				buffer = &state.storage_buffers[1];
 			}
-			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index);
+			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index,
+			                                            non_uniform_index);
 			access.element_bits = bits;
 			return access;
 		}

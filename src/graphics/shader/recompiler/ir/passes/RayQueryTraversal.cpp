@@ -652,7 +652,10 @@ bool MatchNested(const Program& program, Inst& bvh, std::span<Inst* const> inter
 		}
 		if (op == ValueOpcode::Ballot || op == ValueOpcode::ReadFirstLane ||
 		    op == ValueOpcode::ReadLane || op == ValueOpcode::WriteLane ||
-		    op == ValueOpcode::SubgroupReduceU32 || !seen.insert(inst).second) {
+		    op == ValueOpcode::SubgroupAny || op == ValueOpcode::SubgroupAll ||
+		    op == ValueOpcode::SubgroupReduceU32 || op == ValueOpcode::SubgroupReduceF32 ||
+		    op == ValueOpcode::SubgroupScanU32 || op == ValueOpcode::SubgroupScanF32 ||
+		    !seen.insert(inst).second) {
 			continue;
 		}
 		if (op == ValueOpcode::LoadAddressU32 &&
@@ -716,9 +719,11 @@ bool LaneSelect(const Walk& w, const Inst& inst) {
 bool PerLane(ValueOpcode op) {
 	using Op = ValueOpcode;
 	constexpr std::array excluded {
-	    Op::ConditionRef,      Op::ReadFirstLane, Op::ReadLane,     Op::WriteLane,
-	    Op::SubgroupReduceU32, Op::Permlane16U32, Op::PermuteU32,   Op::BpermuteU32,
-	    Op::SwizzleU32,        Op::DppMoveU32,    Op::DppUpdateU32, Op::LoadDeviceAddressU32};
+	    Op::ConditionRef,      Op::ReadFirstLane, Op::ReadLane,      Op::WriteLane,
+	    Op::SubgroupAny,       Op::SubgroupAll,   Op::SubgroupReduceU32,
+	    Op::SubgroupReduceF32, Op::SubgroupScanU32, Op::SubgroupScanF32,
+	    Op::Permlane16U32,     Op::PermuteU32,    Op::BpermuteU32,
+	    Op::SwizzleU32,        Op::DppMoveU32,    Op::DppUpdateU32,  Op::LoadDeviceAddressU32};
 	const auto plain = [](Type type) {
 		return type == Type::U1 || type == Type::U32 || type == Type::F32;
 	};
