@@ -60,17 +60,18 @@ private:
 	friend struct RayTracingTestAccess;
 
 	static constexpr uint32_t Areas       = 8;
-	static constexpr uint32_t EvictFrames = 64;
+	static constexpr uint32_t EvictFrames = 512;
 
 	struct Structure {
-		std::unique_ptr<Buffer>      buffer;
-		vk::AccelerationStructureKHR handle         = nullptr;
-		vk::DeviceAddress            address        = 0;
-		vk::DeviceSize               build_scratch  = 0;
-		vk::DeviceSize               update_scratch = 0;
-		uint32_t                     capacity       = 0; // Primitives (geometry 0) or instances.
-		uint32_t                     capacity2      = 0; // Primitives (geometry 1, Trinity non-opaque).
-		uint32_t                     geometry_count = 0;
+		std::unique_ptr<Buffer>                buffer;
+		vk::AccelerationStructureKHR           handle         = nullptr;
+		vk::DeviceAddress                      address        = 0;
+		vk::DeviceSize                         build_scratch  = 0;
+		vk::DeviceSize                         update_scratch = 0;
+		vk::BuildAccelerationStructureFlagsKHR build_flags {};
+		uint32_t                               capacity       = 0; // Primitives (geometry 0) or instances.
+		uint32_t                               capacity2      = 0; // Primitives (geometry 1, Trinity non-opaque).
+		uint32_t                               geometry_count = 0;
 	};
 
 	struct Blas {
@@ -110,8 +111,10 @@ private:
 		uint64_t update_serial  = 0;
 		uint64_t blas_range_begin = 0; // Trinity: byte start of visited nodes.
 		uint64_t blas_range_size  = 0; // Trinity: byte span of visited nodes.
+		uint8_t  rebuild_count  = 0; // Trinity: topology/link rebuilds observed.
 		bool     trinity        = false;
 		bool     dynamic        = false; // Trinity: vertices changed -> updated every call.
+		bool     reshaped       = false; // Trinity: rebuilt in-place -> inline walk + build when dirty.
 		bool     malformed      = false; // Trinity: walk reported unsupported node/flag.
 		bool     built          = false; // The structure holds the current range/triangles.
 		bool     walked         = false;
@@ -134,18 +137,90 @@ private:
 		bool                    used           = true; // Since the last eviction pass.
 	};
 
+	struct DiagPairSnapshot {
+		uint64_t blas_address    = 0;
+		uint32_t root            = 0;
+		uint32_t links           = 0;
+		uint32_t topology        = 0;
+		uint32_t geometry        = 0;
+		uint32_t flags           = 0;
+		uint32_t opaque_count    = 0;
+		uint32_t nonopaque_count = 0;
+		uint32_t box_count       = 0;
+		uint32_t tri_capacity    = 0;
+		uint32_t box_capacity    = 0;
+		uint32_t walk_index      = ~0u;
+		uint32_t inline_cap0     = 0;
+		uint32_t inline_cap2     = 0;
+		bool     has_structure   = false;
+		bool     walked          = false;
+		bool     walking         = false;
+		bool     built           = false;
+		bool     dynamic         = false;
+		bool     malformed       = false;
+		bool     active          = false;
+		bool     dirty           = false;
+	};
+
+	struct DiagStats {
+		uint64_t prepare_calls                  = 0;
+		uint64_t fast_reuse_hits                = 0;
+		uint64_t full_mirror_runs               = 0;
+		uint64_t readback_skipped_busy          = 0;
+		uint64_t area_wait_stalls               = 0;
+		uint64_t untracked_writes_drained       = 0;
+		uint64_t tracked_writes_drained         = 0;
+		uint64_t tracked_tlases_dirtied         = 0;
+		uint64_t tracked_pairs_dirtied          = 0;
+		uint64_t blas_builds                    = 0;
+		uint64_t blas_updates                   = 0;
+		uint64_t walk_dispatches                = 0;
+		uint64_t inline_walks                   = 0;
+		uint64_t inline_walk_overflows          = 0;
+		uint64_t walk_resizes                   = 0;
+		uint64_t walk_absent                    = 0;
+		uint64_t walk_malformed                 = 0;
+		uint64_t gc_passes                      = 0;
+		uint64_t gc_tlases_evicted              = 0;
+		uint64_t gc_pairs_evicted               = 0;
+		uint64_t gc_areas_dropped               = 0;
+		uint64_t valid_readbacks                = 0;
+		uint64_t invalid_readbacks              = 0;
+		uint64_t invalid_streak                 = 0;
+		uint64_t max_invalid_streak             = 0;
+		uint64_t invalid_samples_logged         = 0;
+		uint64_t inv_tlas_walk_fail             = 0;
+		uint64_t inv_tlas_slot_overflow         = 0;
+		uint64_t inv_missing_pairs              = 0;
+		uint64_t inv_used_unready_walking       = 0;
+		uint64_t inv_used_unready_malformed     = 0;
+		uint64_t inv_used_unready_not_walked    = 0;
+		uint64_t inv_used_unready_other         = 0;
+		uint64_t inv_used_ps_absent             = 0;
+		uint64_t inv_used_ps_malformed          = 0;
+		uint64_t inv_used_links_mismatch        = 0;
+		uint64_t inv_used_topo_mismatch         = 0;
+		uint64_t inv_used_geom_mismatch         = 0;
+		uint64_t inv_used_geom_unknown          = 0;
+		uint64_t inv_unmirrorable_or_tlas_absent = 0;
+	};
+
 	// A dispatch's readback.
 	struct Area {
-		std::unique_ptr<Buffer> buffer;
-		uint64_t                tick           = 0;
-		uint64_t                serial         = 0;
-		uint64_t                tlas           = 0;
-		uint32_t                instance_slots = 0;
-		size_t                  pairs          = 0;
-		std::vector<uint32_t>   walks;    // Pair per walk result.
-		std::vector<uint32_t>   verified; // Pairs whose boxes/triangles were hashed again.
-		std::vector<uint32_t>   covered;  // Records hashed per base BLAS.
+		std::unique_ptr<Buffer>       buffer;
+		uint64_t                      tick           = 0;
+		uint64_t                      serial         = 0;
+		uint64_t                      tlas           = 0;
+		uint32_t                      instance_slots = 0;
+		size_t                        pairs          = 0;
+		std::vector<uint32_t>         walks;          // Pair per walk result.
+		std::vector<uint8_t>          walk_is_inline; // 1 for same-call inline-rebuild walks.
+		std::vector<uint32_t>         verified;       // Pairs whose boxes/triangles were hashed again.
+		std::vector<uint32_t>         covered;    // Records hashed per base BLAS.
+		std::vector<DiagPairSnapshot> diag_pairs; // Populated only when KYTY_RT_DIAG is enabled.
 	};
+
+	void LogDiagSummary(const char* tag) const;
 
 	void Collect();
 	void DrainMemoryWrites();
@@ -189,6 +264,8 @@ private:
 	uint64_t                                          m_last_prepared_tlas  = 0;
 	vk::DeviceAddress                                 m_last_prepared_state = 0;
 	bool                                              m_last_had_pending    = true;
+	bool                                              m_diag_enabled        = false;
+	DiagStats                                         m_diag {};
 };
 
 } // namespace Libs::Graphics

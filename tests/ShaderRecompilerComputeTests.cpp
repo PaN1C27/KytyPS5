@@ -29008,6 +29008,7 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_ray_traversal_primitive_culling = false;
   u32   m_skipped_cases          = 0;
 
   RenderContext &Renderer() {
@@ -29202,10 +29203,33 @@ private:
     available_acceleration_structure.pNext = &available_mesh;
     vk::PhysicalDeviceRayQueryFeaturesKHR available_ray_query{};
     available_ray_query.pNext = &available_acceleration_structure;
+    vk::PhysicalDeviceRayTracingPipelineFeaturesKHR available_rt_pipeline{};
+    u32 dev_ext_count = 0;
+    const bool has_rt_pipeline_ext = [&] {
+      if (m_physical_device.enumerateDeviceExtensionProperties(nullptr, &dev_ext_count, nullptr) !=
+          vk::Result::eSuccess) {
+        return false;
+      }
+      std::vector<vk::ExtensionProperties> exts(dev_ext_count);
+      if (m_physical_device.enumerateDeviceExtensionProperties(nullptr, &dev_ext_count, exts.data()) !=
+          vk::Result::eSuccess) {
+        return false;
+      }
+      return std::ranges::any_of(exts, [](const vk::ExtensionProperties &ext) {
+        return std::strcmp(ext.extensionName.data(), VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) == 0;
+      });
+    }();
     vk::PhysicalDeviceFeatures2 available_features2{};
     available_features2.sType = vk::StructureType::ePhysicalDeviceFeatures2;
-    available_features2.pNext = &available_ray_query;
+    if (has_rt_pipeline_ext) {
+      available_rt_pipeline.pNext = &available_ray_query;
+      available_features2.pNext = &available_rt_pipeline;
+    } else {
+      available_features2.pNext = &available_ray_query;
+    }
     m_physical_device.getFeatures2(&available_features2);
+    m_ray_traversal_primitive_culling =
+        has_rt_pipeline_ext && available_rt_pipeline.rayTraversalPrimitiveCulling == VK_TRUE;
     vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties{};
     vk::PhysicalDeviceProperties2 properties2{};
     properties2.pNext = &robustness2_properties;
@@ -29371,7 +29395,14 @@ private:
     vk::PhysicalDeviceRayQueryFeaturesKHR ray_query{};
     ray_query.rayQuery = true;
     ray_query.pNext = &acceleration_structure;
-    device_info.pNext = &ray_query;
+    vk::PhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipeline{};
+    if (m_ray_traversal_primitive_culling) {
+      rt_pipeline.rayTraversalPrimitiveCulling = true;
+      rt_pipeline.pNext = &ray_query;
+      device_info.pNext = &rt_pipeline;
+    } else {
+      device_info.pNext = &ray_query;
+    }
     vk::PhysicalDeviceFeatures device_features{};
     device_features.shaderStorageImageWriteWithoutFormat = true;
     device_features.shaderStorageImageMultisample = available_features.shaderStorageImageMultisample;
@@ -29403,6 +29434,9 @@ private:
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME};
+    if (m_ray_traversal_primitive_culling) {
+      device_extensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    }
     if (m_rasterization_supported) {
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);

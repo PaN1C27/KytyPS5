@@ -428,6 +428,45 @@
       relinked[3].t = 9.0f;
       expect("dynamic refit", trace(relinked), relinked);
 
+      // Inline reshape: overwrite unit 5 with invalid triangle flags while repointing unit 3 to a
+      // fresh triangle at unit 9 (simulating an in-place guest BVH8 rebuild). The first trace
+      // detects ps_malformed and promotes the pair to reshaped; the next trace rebuilds inline in
+      // one call, and a subsequent topology + opaque/non-opaque triangle-count change within
+      // headroom succeeds on the very first call with zero fallback frames.
+      cache.InvalidateMemory(blas, page);
+      bottom.Node(5)[15] = 0x00000040u;
+      bottom.Fp32Box4(3, {T::Link(9, 0), ~0u, ~0u, ~0u},
+                      {{{0, 0, 5.5f, 1, 1, 6.5f}, empty_b, empty_b, empty_b}});
+      bottom.Triangles(9, {0, 0, 6, 0, 1, 6, 1, 0, 6, 0, 0, 0}, 0u, 0x00000089u);
+      const std::array<Hit, 5> reshaped1{{
+          relinked[0],
+          relinked[1],
+          {{10.4f, 0.3f}, 1, 7.0f, 0.3f, 0.2f},
+          {{11.8f, 0.6f}},
+          {{14.4f, 0.3f}},
+      }};
+      const auto malf_res = trace(reshaped1);
+      Require(name, "inline reshape", malf_res[0] == 0,
+              "the Trinity mirror stayed valid over a malformed in-place rebuild");
+      expect("inline reshape", trace(reshaped1), reshaped1);
+      expect("inline reshape reuse", trace(reshaped1), reshaped1);
+
+      cache.InvalidateMemory(blas, page);
+      bottom.Fp32Box4(3, {T::Link(9, 1), ~0u, ~0u, ~0u},
+                      {{{0, 0, 4.5f, 3, 1, 7.5f}, empty_b, empty_b, empty_b}});
+      bottom.Triangles(9, {0, 0, 7, 0, 1, 7, 1, 0, 7, 1, 1, 7}, 0x08000000u, 0x00000989u);
+      bottom.Triangles(10, {2, 0, 5, 2, 1, 5, 3, 0, 5, 0, 0, 0}, 0u, 0x00000089u);
+      const std::array<Hit, 5> reshaped2{{
+          relinked[0],
+          relinked[1],
+          {{10.4f, 0.3f}, 1, 8.0f, 0.3f, 0.2f},
+          {{11.8f, 0.6f}, 1, 8.0f, 0.5f, 0.4f},
+          {{14.4f, 0.3f}, 1, 6.0f, 0.3f, 0.2f},
+      }};
+      expect("inline reshape 0-fallback", trace(reshaped2), reshaped2);
+      expect("inline reshape 0-fallback reuse", trace(reshaped2), reshaped2);
+      expect("inline reshape 0-fallback clean", trace(reshaped2), reshaped2);
+
       // Eviction: verify live Trinity pairs survive, dropped pair is evicted, and idle mirror clears.
       const auto counts = [&](std::array<size_t, 4> wanted) {
         return RayTracingTestAccess::Counts(mirror) == wanted;
