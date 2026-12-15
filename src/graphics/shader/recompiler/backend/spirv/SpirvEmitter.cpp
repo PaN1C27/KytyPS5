@@ -55,7 +55,19 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		}
 		if (wg_threads == 64u && lds_bytes <= (32u * 1024u - 528u)) {
 			state.wave64_workgroup     = true;
+			state.wave64_waves         = 1u;
 			state.wave64_shared_offset = lds_bytes;
+		} else if (wg_threads > 64u && wg_threads <= 1024u && (wg_threads % 64u) == 0u &&
+		           tz <= 64u) {
+			const uint32_t waves       = static_cast<uint32_t>(wg_threads / 64u);
+			state.wave64_workgroup     = true;
+			state.wave64_waves         = waves;
+			state.wave64_shared_offset = lds_bytes;
+			if (!CanUseMultiWave64Workgroup(state, waves, lds_bytes)) {
+				state.wave64_workgroup     = false;
+				state.wave64_waves         = 1u;
+				state.wave64_shared_offset = 0u;
+			}
 		}
 	}
 	state.lane_count =

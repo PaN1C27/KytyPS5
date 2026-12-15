@@ -940,55 +940,180 @@ uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 }
 
-uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitSubgroupVote(ValueEmitContext& ctx, const IR::Inst& inst, bool is_all) {
+	if (ctx.other_half != nullptr && ctx.half != 0) return ctx.other_half->Result(inst);
+	auto        predicate = ctx.Arg(inst, 0);
+	const auto  arg       = inst.Arg(0).Resolve();
+	const auto* def       = arg.TryInstruction();
+	if (def == nullptr ||
+	    (ctx.wave_uniform_insts != nullptr && ctx.wave_uniform_insts->contains(def))) {
+		return predicate;
+	}
+	if (ctx.state.wave64_workgroup) {
+		const auto bank   = EmitAcquireWave64Bank(ctx.state);
+		const auto result = ctx.state.builder.AllocateId();
+		ctx.state.builder.AddFunction(
+		    spv::OpFunctionCall, TypeBool(ctx.state), result,
+		    is_all ? ctx.state.wave64_cond_all_function : ctx.state.wave64_cond_any_function,
+		    predicate, bank);
+		return result;
+	}
+	if (ctx.other_half != nullptr) {
+		predicate = Binary(ctx.state, is_all ? spv::OpLogicalAnd : spv::OpLogicalOr,
+		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
+	}
+	const auto result = ctx.state.builder.AllocateId();
+	ctx.state.builder.AddFunction(is_all ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+	                              TypeBool(ctx.state), result,
+	                              ConstantU32(ctx.state, spv::ScopeSubgroup), predicate);
+	return result;
+}
+
+uint32_t EmitSubgroupAny(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitSubgroupVote(ctx, inst, false);
+}
+
+uint32_t EmitSubgroupAll(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitSubgroupVote(ctx, inst, true);
+}
+
+namespace {
+
+using CombineFn = uint32_t (*)(EmitterState&, uint32_t, uint32_t);
+
+std::pair<spv::Op, CombineFn> SubgroupOpU32(ValueEmitContext& ctx, const IR::Inst& inst,
+                                            IR::ValueOpcode op) {
 	using Op = IR::ValueOpcode;
-	const auto [reduce, combine] =
-	    [&]() -> std::pair<spv::Op, uint32_t (*)(EmitterState&, uint32_t, uint32_t)> {
-		switch (inst.Flags<Op>()) {
-			case Op::IAdd32: return {spv::OpGroupNonUniformIAdd, EmitIAdd32};
-			case Op::SMin32: return {spv::OpGroupNonUniformSMin, EmitSMin32};
-			case Op::SMax32: return {spv::OpGroupNonUniformSMax, EmitSMax32};
-			case Op::UMin32: return {spv::OpGroupNonUniformUMin, EmitUMin32};
-			case Op::UMax32: return {spv::OpGroupNonUniformUMax, EmitUMax32};
-			case Op::BitwiseAnd32: return {spv::OpGroupNonUniformBitwiseAnd, EmitBitwiseAnd32};
-			case Op::BitwiseOr32: return {spv::OpGroupNonUniformBitwiseOr, EmitBitwiseOr32};
-			case Op::BitwiseXor32: return {spv::OpGroupNonUniformBitwiseXor, EmitBitwiseXor32};
-			default: ctx.Fail(inst, "has an unsupported reduction");
-		}
-	}();
-	auto& state = ctx.state;
-	auto  value = ctx.Arg(inst, 0);
+	switch (op) {
+		case Op::IAdd32: return {spv::OpGroupNonUniformIAdd, EmitIAdd32};
+		case Op::SMin32: return {spv::OpGroupNonUniformSMin, EmitSMin32};
+		case Op::SMax32: return {spv::OpGroupNonUniformSMax, EmitSMax32};
+		case Op::UMin32: return {spv::OpGroupNonUniformUMin, EmitUMin32};
+		case Op::UMax32: return {spv::OpGroupNonUniformUMax, EmitUMax32};
+		case Op::BitwiseAnd32: return {spv::OpGroupNonUniformBitwiseAnd, EmitBitwiseAnd32};
+		case Op::BitwiseOr32: return {spv::OpGroupNonUniformBitwiseOr, EmitBitwiseOr32};
+		case Op::BitwiseXor32: return {spv::OpGroupNonUniformBitwiseXor, EmitBitwiseXor32};
+		default: ctx.Fail(inst, "has an unsupported u32 subgroup arithmetic op");
+	}
+}
+
+std::pair<spv::Op, CombineFn> SubgroupOpF32(ValueEmitContext& ctx, const IR::Inst& inst,
+                                            IR::ValueOpcode op) {
+	using Op = IR::ValueOpcode;
+	switch (op) {
+		case Op::FPAdd32: return {spv::OpGroupNonUniformFAdd, EmitFPAdd32};
+		case Op::FPMin32: return {spv::OpGroupNonUniformFMin, EmitFPMin32};
+		case Op::FPMax32: return {spv::OpGroupNonUniformFMax, EmitFPMax32};
+		default: ctx.Fail(inst, "has an unsupported f32 subgroup arithmetic op");
+	}
+}
+
+uint32_t EmitSubgroupReduceImpl(ValueEmitContext& ctx, const IR::Inst& inst, spv::Op reduce,
+                                CombineFn combine, bool is_float) {
+	auto&      state   = ctx.state;
+	const auto val_t   = is_float ? TypeF32(state) : TypeU32(state);
+	auto       value   = ctx.Arg(inst, 0);
 	if (ctx.other_half != nullptr) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
 	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(reduce, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
-	                          value);
+	state.builder.AddFunction(reduce, val_t, result, ConstantU32(state, spv::ScopeSubgroup),
+	                          spv::GroupOperationReduce, value);
 	if (!state.wave64_workgroup) {
 		return result;
 	}
 	const auto bank      = EmitAcquireWave64Bank(state);
-	const auto lid       = EmitLocalInvocationIndex(state);
+	const auto lane64    = EmitSubgroupLocalInvocationId(state);
 	const auto is_leader = Binary(state, spv::OpIEqual, TypeBool(state),
-	                              EmitAndConstant(state, lid, 31), ConstantU32(state, 0u));
-	const auto half      = EmitBinaryU32(state, spv::OpShiftRightLogical, lid,
+	                              EmitAndConstant(state, lane64, 31), ConstantU32(state, 0u));
+	const auto half      = EmitBinaryU32(state, spv::OpShiftRightLogical, lane64,
 	                                     ConstantU32(state, 5u));
-	const auto slot =
-	    EmitAddU32(state, bank, EmitAddU32(state, ConstantU32(state, 64u), half));
+	const auto slot      = EmitAddU32(state, bank, EmitAddU32(state, ConstantU32(state, 64u), half));
+	const auto store_val = is_float ? Unary(state, spv::OpBitcast, TypeU32(state), result) : result;
 	EmitIfCondition(state, is_leader, [&] {
-		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), result);
+		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), store_val);
 	});
 	EmitWave64Barrier(state);
-	const auto w0 = state.builder.AllocateId();
-	const auto w1 = state.builder.AllocateId();
+	const auto raw0 = state.builder.AllocateId();
+	const auto raw1 = state.builder.AllocateId();
 	state.builder.AddFunction(
-	    spv::OpLoad, TypeU32(state), w0,
+	    spv::OpLoad, TypeU32(state), raw0,
 	    Wave64SharedElementPointer(state, EmitAddU32(state, bank, ConstantU32(state, 64u))));
 	state.builder.AddFunction(
-	    spv::OpLoad, TypeU32(state), w1,
+	    spv::OpLoad, TypeU32(state), raw1,
 	    Wave64SharedElementPointer(state, EmitAddU32(state, bank, ConstantU32(state, 65u))));
+	const auto w0 = is_float ? Unary(state, spv::OpBitcast, TypeF32(state), raw0) : raw0;
+	const auto w1 = is_float ? Unary(state, spv::OpBitcast, TypeF32(state), raw1) : raw1;
 	return combine(state, w0, w1);
+}
+
+uint32_t EmitSubgroupScanImpl(ValueEmitContext& ctx, const IR::Inst& inst, spv::Op scan_op,
+                              CombineFn combine, bool inclusive, bool is_float) {
+	auto&      state    = ctx.state;
+	const auto val_t    = is_float ? TypeF32(state) : TypeU32(state);
+	const auto group_op = inclusive ? spv::GroupOperationInclusiveScan
+	                                : spv::GroupOperationExclusiveScan;
+	const auto scope_sg = ConstantU32(state, spv::ScopeSubgroup);
+	const auto value    = ctx.Arg(inst, 0);
+	const auto local    = state.builder.AllocateId();
+	state.builder.AddFunction(scan_op, val_t, local, scope_sg, group_op, value);
+	if (ctx.other_half != nullptr) {
+		if (ctx.half == 0) {
+			return local;
+		}
+		const auto sum0 = state.builder.AllocateId();
+		state.builder.AddFunction(scan_op, val_t, sum0, scope_sg, spv::GroupOperationReduce,
+		                          ctx.HalfArg(inst, 0, 0));
+		return combine(state, sum0, local);
+	}
+	if (!state.wave64_workgroup) {
+		return local;
+	}
+	const auto warp_total = state.builder.AllocateId();
+	state.builder.AddFunction(scan_op, val_t, warp_total, scope_sg, spv::GroupOperationReduce,
+	                          value);
+	const auto bank            = EmitAcquireWave64Bank(state);
+	const auto lane64          = EmitSubgroupLocalInvocationId(state);
+	const auto is_warp0_leader = Binary(state, spv::OpIEqual, TypeBool(state), lane64,
+	                                    ConstantU32(state, 0u));
+	const auto in_hi_half      = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), lane64,
+	                                    ConstantU32(state, 32u));
+	const auto slot            = EmitAddU32(state, bank, ConstantU32(state, 64u));
+	const auto store_val =
+	    is_float ? Unary(state, spv::OpBitcast, TypeU32(state), warp_total) : warp_total;
+	EmitIfCondition(state, is_warp0_leader, [&] {
+		state.builder.AddFunction(spv::OpStore, Wave64SharedElementPointer(state, slot), store_val);
+	});
+	EmitWave64Barrier(state);
+	const auto raw0 = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), raw0,
+	                          Wave64SharedElementPointer(state, slot));
+	const auto sum0 = is_float ? Unary(state, spv::OpBitcast, TypeF32(state), raw0) : raw0;
+	return Select(state, val_t, in_hi_half, combine(state, sum0, local), local);
+}
+
+} // namespace
+
+uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto [reduce, combine] = SubgroupOpU32(ctx, inst, inst.Flags<IR::ValueOpcode>());
+	return EmitSubgroupReduceImpl(ctx, inst, reduce, combine, false);
+}
+
+uint32_t EmitSubgroupReduceF32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto [reduce, combine] = SubgroupOpF32(ctx, inst, inst.Flags<IR::ValueOpcode>());
+	return EmitSubgroupReduceImpl(ctx, inst, reduce, combine, true);
+}
+
+uint32_t EmitSubgroupScanU32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto flags            = inst.Flags<IR::SubgroupScanFlags>();
+	const auto [scan, combine]  = SubgroupOpU32(ctx, inst, flags.operation);
+	return EmitSubgroupScanImpl(ctx, inst, scan, combine, flags.inclusive, false);
+}
+
+uint32_t EmitSubgroupScanF32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto flags            = inst.Flags<IR::SubgroupScanFlags>();
+	const auto [scan, combine]  = SubgroupOpF32(ctx, inst, flags.operation);
+	return EmitSubgroupScanImpl(ctx, inst, scan, combine, flags.inclusive, true);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {

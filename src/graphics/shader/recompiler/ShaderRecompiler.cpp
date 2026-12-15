@@ -17,6 +17,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
+#include "graphics/shader/recompiler/ir/passes/ShaderOptimization.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
@@ -728,15 +729,34 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			     stage, ir.shader_hash, traced);
 		}
 	}
+	IR::RunDominatorFactsAndGvn(ir);
 	IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
+	const auto post_read_lane = IR::EliminateReadLane(ir, ir.wave_size);
+	bool       wave_changed   = post_read_lane.rewritten_reads != 0 ||
+	                            post_read_lane.rewritten_reductions != 0;
+	wave_changed |= IR::OptimizeWaveOps(ir);
+	if (wave_changed) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	for (uint32_t round = 0; round < 2u && IR::SimplifyLaneMasks(ir); ++round) {
 		IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}
+	if (IR::RunDominatorFactsAndGvn(ir) || IR::OptimizeWaveOps(ir)) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	if (IR::OptimizeMemoryLoads(ir)) {
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	if (IR::WidenContiguousBufferLoads(ir)) {
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}

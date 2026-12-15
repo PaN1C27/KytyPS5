@@ -509,14 +509,15 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	auto& state = ctx.state;
 	constexpr bool has_result = !std::is_void_v<
 	    std::invoke_result_t<Fn, const IR::MemoryInfo&, const MemoryResourceAccess&>>;
-	const auto access = [&](uint32_t resource, uint32_t array_index = 0u) {
+	const auto access = [&](uint32_t resource, uint32_t array_index = 0u,
+	                        bool non_uniform_index = true) {
 		mem.resource = resource;
 		if (mem.kind == IR::ResourceKind::Buffer &&
 		    IsEmptyIndirectBufferCandidate(state, resource)) {
 			// Empty candidates still carry the format/swizzle needed for OOB loads.
 			return emit(mem, MemoryResourceAccess{});
 		}
-		return emit(mem, PrepareMemoryResourceAccess(state, mem, array_index));
+		return emit(mem, PrepareMemoryResourceAccess(state, mem, array_index, non_uniform_index));
 	};
 	if (mem.kind != IR::ResourceKind::Buffer ||
 	    state.program.info.buffers[mem.resource].indirect_root != mem.resource) {
@@ -526,6 +527,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto& buffer = state.program.info.buffers[root_resource];
 	const auto& handle = *inst.Arg(0).ResolveInstruction();
 	const auto selected = ctx.Arg(handle, 0);
+	const bool non_uniform_index = !ctx.IsDispatchUniform(handle.Arg(0));
 	const bool dynamic_buffers = state.program.bindings.dynamic_indirect_buffers;
 	const auto representative =
 	    dynamic_buffers ? UINT32_MAX : SharedIndirectBufferResource(state, root_resource);
@@ -548,7 +550,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 				    ConstantU32(state, root_slot), slot);
 			}
 			mem.resource = representative;
-			return emit(mem, PrepareMemoryResourceAccess(state, mem, slot));
+			return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, non_uniform_index));
 		}
 		if (buffer.indirect_resources.empty()) {
 			if constexpr (has_result) {
@@ -565,7 +567,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 		const auto [group_index, slot] = SelectIndirectResourceGroup(state, plan, selected);
 		const auto EmitGroup = [&](uint32_t index) {
 			const auto& group = plan.groups[index];
-			return access(group.resource, group.needs_slot ? slot : 0u);
+			return access(group.resource, group.needs_slot ? slot : 0u, non_uniform_index);
 		};
 		return plan.groups.size() == 1u
 		           ? EmitGroup(0u)
@@ -1596,9 +1598,9 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto first  = ByteAddress(ctx, inst, mem, resource.byte_offset, resource.stride);
 	const auto second = ByteAddress(ctx, inst, RebaseRawComponent(mem, 1), resource.byte_offset,
 	                                resource.stride);
-	const auto wide =
-	    PrepareStorageBufferResourceAccess(state, mem, state.storage_buffers[3],
-	                                       resource.non_uniform ? resource.descriptor_index : 0u);
+	const auto wide = PrepareStorageBufferResourceAccess(
+	    state, mem, state.storage_buffers[3],
+	    resource.dynamic_index ? resource.descriptor_index : 0u, resource.non_uniform);
 	const auto index =
 	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), first, ConstantU32(state, 3));
 	auto atomic =
@@ -2399,9 +2401,10 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return value;
 	});
 	if (state.wave64_workgroup) {
+		const auto bank   = EmitAcquireWave64Bank(state);
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), result,
-		                          state.wave64_shuffle_u32_function, atomic, source_lane);
+		                          state.wave64_shuffle_u32_function, atomic, source_lane, bank);
 		return result;
 	}
 	const auto result = state.builder.AllocateId();

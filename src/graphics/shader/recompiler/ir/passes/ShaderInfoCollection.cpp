@@ -548,7 +548,12 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			break;
 		case ValueOpcode::Ballot: info.subgroup_ballot = true; break;
 		case ValueOpcode::LiveMask: info.subgroup_ballot = info.helper_invocation = true; break;
-		case ValueOpcode::SubgroupReduceU32: info.subgroup_arithmetic = true; break;
+		case ValueOpcode::SubgroupAny:
+		case ValueOpcode::SubgroupAll: info.subgroup_vote = true; break;
+		case ValueOpcode::SubgroupReduceU32:
+		case ValueOpcode::SubgroupReduceF32:
+		case ValueOpcode::SubgroupScanU32:
+		case ValueOpcode::SubgroupScanF32: info.subgroup_arithmetic = true; break;
 		case ValueOpcode::DppMoveU32:
 		case ValueOpcode::ReadFirstLane:
 		case ValueOpcode::ReadLane: {

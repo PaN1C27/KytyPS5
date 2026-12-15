@@ -1671,6 +1671,7 @@ struct CompiledShader {
   ShaderRecompiler::IR::Program program;
   ShaderRecompiler::IR::ResourceSnapshot resources;
   std::vector<u32> packed_user_data;
+  std::string ir_dump;
 };
 
 std::array<u32, 64> MakeNativeUserData(const std::array<u32, 64> *source) {
@@ -2113,7 +2114,8 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
       result.program.bindings.indirect_map,
       packed_user_data.begin() + result.program.bindings.IndirectMapDword());
   return {std::move(result.spirv), std::move(result.program),
-          std::move(resources), std::move(packed_user_data)};
+          std::move(resources), std::move(packed_user_data),
+          std::move(result.ir_dump)};
 }
 
 // Translates and materializes test without compiling it; returns whether materialization succeeded.
@@ -2235,7 +2237,8 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   }
   packed_user_data.resize(result.program.bindings.ShaderDataDwords());
   return {std::move(result.spirv), std::move(result.program),
-          std::move(resources), std::move(packed_user_data)};
+          std::move(resources), std::move(packed_user_data),
+          std::move(result.ir_dump)};
 }
 
 std::array<u32, 64> MakeSampledTextureData(Prospero::BufferFormat format) {
@@ -29405,6 +29408,12 @@ private:
     }
     vk::PhysicalDeviceFeatures device_features{};
     device_features.shaderStorageImageWriteWithoutFormat = true;
+    device_features.shaderSampledImageArrayDynamicIndexing =
+        available_features.shaderSampledImageArrayDynamicIndexing;
+    device_features.shaderStorageBufferArrayDynamicIndexing =
+        available_features.shaderStorageBufferArrayDynamicIndexing;
+    device_features.shaderStorageImageArrayDynamicIndexing =
+        available_features.shaderStorageImageArrayDynamicIndexing;
     device_features.shaderStorageImageMultisample = available_features.shaderStorageImageMultisample;
     device_features.shaderImageGatherExtended = true;
     device_features.shaderResourceMinLod = true;
@@ -35120,7 +35129,7 @@ TestCase VectorAddcWritesPerLaneCarryOut() {
                   O::S_ENDPGM};
   test.decoded_counts = {
       {"V_ADDC_U32 v2, vcc_lo, 0, v26.sdwa(sel=4,sext=1), vcc_lo", 1}};
-  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 3}};
+  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 2}};
   test.required_spirv = {"OpBitFieldSExtract"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
@@ -36206,7 +36215,7 @@ TestCase VectorFractF16Modifiers() {
                 {O::V_MOV_B32, O::S_MOV_B32, O::V_FRACT_F16,
                  O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
   test.decoded_counts = {{"V_FRACT_F16", 10}};
-  test.ir_counts = {{" = FPFract32 ", 10}};
+  test.ir_counts = {{" = FPFract32 ", 8}};
   test.required_spirv = {" Fract ", " PackHalf2x16 "};
   return test;
 }
@@ -47162,8 +47171,7 @@ TestCase Wave64CrossHalfLaneAndLds() {
                   O::V_READFIRSTLANE_B32, O::V_CMP_EQ_U32, O::S_MOV_B64,
                   O::V_LSHLREV_B32, O::V_AND_B32, O::V_XOR_B32, O::DS_WRITE_B32,
                   O::S_BARRIER, O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.required_spirv = {"OpGroupNonUniformBallot", "OpGroupNonUniformShuffle",
-                         "OpControlBarrier"};
+  test.required_spirv = {"OpGroupNonUniformBallot", "OpControlBarrier"};
   test.ir_counts = {{"Barrier", 1}};
   test.compute_info.threads_num[0] = 128;
   test.compute_info.threads_num[1] = 1;
@@ -47174,7 +47182,8 @@ TestCase Wave64CrossHalfLaneAndLds() {
 }
 
 void CheckWave64WholeWaveResults() {
-  const auto test = Wave64CrossHalfLaneAndLds();
+  auto test = Wave64CrossHalfLaneAndLds();
+  test.compute_info.threads_num[0] = 96; // non-multiple-of-64 forces lane_count == 2 emulated halves
   const auto native = CompileCase(test, 64);
   const auto emulated = CompileCase(test, 32);
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
@@ -48049,6 +48058,614 @@ void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
   check_spv(Wave64WorkgroupLocalLoopDivergent(),
             {"LocalSize 64 1 1", "OpLoopMerge", "OpGroupNonUniform"},
             {"wave64_cond_any", "wave64_cond_all", "OpControlBarrier"});
+
+  // Phase 2: Multi-wave wave64_workgroup tests (2 waves = 128 threads, 4 waves = 256 threads).
+  {
+    std::vector<u32> code;
+    code.push_back(EncodeVop2(0x16, 1, InlineU32(6), 0));    // v1 = lid >> 6 (wave_id)
+    code.push_back(EncodeVop2(0x25, 2, InlineU32(1), 1));    // v2 = wave_id + 1
+    code.push_back(EncodeVop2(0x1b, 3, InlineU32(63), 0));   // v3 = lid & 63 (lane64)
+    AppendVMovLiteral(&code, 5, 1000u);
+    AppendVop3(&code, 0x169, 4, Vgpr(2), Vgpr(5));
+    code.push_back(EncodeVop2(0x25, 4, Vgpr(4), 3));         // v4 = (wave_id + 1) * 1000 + lane64
+    // Cross-half ReadFirstLane on lane64 >= 35 -> wave 0: 1035, wave 1: 2035
+    code.push_back(EncodeSop1(0x04, 10, 126));               // save EXEC
+    AppendVMovU32(&code, 6, 35);
+    code.push_back(EncodeVopc(0xc6, Vgpr(3), 6));            // vcc = (lane64 >= 35)
+    code.push_back(EncodeSop1(0x04, 126, 106));              // EXEC = vcc
+    code.push_back(EncodeVop1(0x02, 12, Vgpr(4)));           // s12 = readfirstlane(v4)
+    code.push_back(EncodeSop1(0x04, 126, 10));               // restore EXEC
+    // Cross-half ReadLane(45) -> wave 0: 1045, wave 1: 2045
+    AppendVop3(&code, 0x360, 13, Vgpr(4), InlineU32(45));
+    // Cross-half Ballot (lane64 == 40) -> vcc_hi = 1 << 8 = 256
+    AppendVMovU32(&code, 7, 40);
+    code.push_back(EncodeVopc(0xc2, Vgpr(3), 7));
+    code.push_back(EncodeSMovB32(14, 107));
+    // SubgroupReduceU32 (IAdd32) on v2 (wave_id + 1) -> wave 0: 64, wave 1: 128
+    code.push_back(EncodeVop1(0x01, 13, Vgpr(2)));
+    for (u32 shift : {1u, 2u, 4u, 8u}) {
+      code.push_back(EncodeVop2(0x25, 13, 250, 13));
+      code.push_back(EncodeVop2Dpp(13, 0x110u + shift));
+    }
+    code.insert(code.end(), {0xd778100cu, 0x0305830du,
+                             EncodeVop2(0x25, 13, Vgpr(13), 12),
+                             0xd7600006u, 0x00013f0du,
+                             0xd7600007u, 0x00017f0du,
+                             EncodeSop2(0x00, 15, 6, 7)});
+    AppendStoreSgprAtLaneDwordOffset(&code, 12, 0, 0);
+    AppendStoreSgprAtLaneDwordOffset(&code, 13, 0, 128);
+    AppendStoreSgprAtLaneDwordOffset(&code, 14, 0, 256);
+    AppendStoreSgprAtLaneDwordOffset(&code, 15, 0, 384);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "Wave64Workgroup128x1x1MultiWave";
+    test.code = std::move(code);
+    test.initial.resize(512, 0);
+    for (u32 t = 0; t < 128u; ++t) test.expected.push_back((t < 64u ? 1000u : 2000u) + 35u);
+    for (u32 t = 0; t < 128u; ++t) test.expected.push_back((t < 64u ? 1000u : 2000u) + 45u);
+    for (u32 t = 0; t < 128u; ++t) test.expected.push_back(256u);
+    for (u32 t = 0; t < 128u; ++t) test.expected.push_back(t < 64u ? 64u : 128u);
+    test.compute_info.threads_num[0] = 128;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 64;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    check_spv(test, {"LocalSize 128 1 1", "wave64_shared", "OpConstant %uint 264",
+                     "OpGroupNonUniformIAdd"});
+  }
+  {
+    std::vector<u32> code;
+    code.push_back(EncodeVop2(0x1a, 2, InlineU32(4), 1));    // v2 = tid.y * 16
+    code.push_back(EncodeVop2(0x25, 2, Vgpr(2), 0));         // v2 = lid (0..255)
+    code.push_back(EncodeVop2(0x16, 3, InlineU32(6), 2));    // v3 = wave_id (0..3)
+    code.push_back(EncodeVop2(0x25, 3, InlineU32(1), 3));    // v3 = wave_id + 1
+    code.push_back(EncodeVop2(0x1b, 4, InlineU32(63), 2));   // v4 = lane64
+    AppendVMovLiteral(&code, 5, 500u);
+    AppendVop3(&code, 0x169, 6, Vgpr(3), Vgpr(5));
+    code.push_back(EncodeVop2(0x25, 6, Vgpr(6), 4));         // v6 = (wave_id + 1) * 500 + lane64
+    AppendVop3(&code, 0x360, 12, Vgpr(6), InlineU32(50));    // s12 = readlane(v6, 50)
+    AppendStoreSgprAtLaneDwordOffset(&code, 12, 2, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "Wave64Workgroup16x16x1MultiWave";
+    test.code = std::move(code);
+    test.initial.resize(256, 0);
+    for (u32 t = 0; t < 256u; ++t) {
+      test.expected.push_back(((t >> 6u) + 1u) * 500u + 50u);
+    }
+    test.compute_info.threads_num[0] = 16;
+    test.compute_info.threads_num[1] = 16;
+    test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 64;
+    test.compute_info.thread_ids_num = 2;
+    test.has_compute_info = true;
+    check_spv(test, {"LocalSize 16 16 1", "wave64_shared", "OpConstant %uint 528"});
+  }
+  {
+    std::vector<u32> code;
+    code.push_back(EncodeVop2(0x16, 1, InlineU32(6), 0));    // v1 = wave_id (0 or 1)
+    AppendVMovU32(&code, 2, 100);
+    code.push_back(EncodeVop2(0x25, 2, Vgpr(0), 2));         // v2 = lid + 100
+    AppendSMovLiteral(&code, 12, 999u);
+    code.push_back(EncodeVopc(0xc2, InlineU32(0), 1));       // vcc = (wave_id == 0)
+    code.push_back(EncodeSop1(0x24, 10, 106));               // s_and_saveexec_b64 s[10:11], vcc
+    const auto skip = code.size();
+    code.push_back(0);
+    code.push_back(EncodeVop1(0x02, 12, Vgpr(2)));           // wave-divergent readfirstlane -> MUST fallback!
+    code[skip] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip - 1));
+    code.push_back(EncodeSop1(0x04, 126, 10));               // restore EXEC
+    AppendStoreSgprAtLaneDwordOffset(&code, 12, 0, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "Wave64Workgroup128DivergentWaveFallback";
+    test.code = std::move(code);
+    test.initial.resize(128, 0);
+    for (u32 t = 0; t < 128u; ++t) test.expected.push_back(t < 64u ? 100u : 999u);
+    test.compute_info.threads_num[0] = 128;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 64;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    check_spv(test, {"LocalSize 64 1 1"}, {"wave64_shared"});
+  }
+  {
+    std::vector<u32> code;
+    code.push_back(EncodeVop2(0x1b, 1, InlineU32(63), 0));   // v1 = lane64
+    AppendVMovLiteral(&code, 2, 200u);
+    code.push_back(EncodeVop2(0x25, 2, Vgpr(0), 2));         // v2 = lid + 200
+    AppendSMovLiteral(&code, 12, 777u);
+    code.push_back(EncodeSopc(0x0a, 16, InlineU32(10)));     // scc = (wgid.x < 10) (workgroup-uniform!)
+    const auto skip = code.size();
+    code.push_back(0);
+    code.push_back(EncodeSop1(0x04, 10, 126));               // save EXEC
+    AppendVMovU32(&code, 3, 40);
+    code.push_back(EncodeVopc(0xc6, Vgpr(1), 3));            // vcc = (lane64 >= 40)
+    code.push_back(EncodeSop1(0x04, 126, 106));
+    code.push_back(EncodeVop1(0x02, 12, Vgpr(2)));           // wave 0: 240, wave 1: 304
+    code.push_back(EncodeSop1(0x04, 126, 10));
+    code.push_back(EncodeSop2(0x00, 12, 12, 16));            // s12 += wgid.x
+    code[skip] = EncodeSopp(0x04, static_cast<u32>(code.size() - skip - 1));
+    code.push_back(EncodeSop2(0x1e, 14, 16, InlineU32(7)));  // s14 = wgid.x * 128
+    code.push_back(EncodeVop2(0x25, 4, 14, 0));              // v4 = wgid.x * 128 + lid
+    AppendStoreSgprAtLaneDwordOffset(&code, 12, 4, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "Wave64Workgroup128WorkgroupUniformBranch";
+    test.code = std::move(code);
+    test.initial.resize(256, 0);
+    for (u32 wg = 0; wg < 2u; ++wg) {
+      for (u32 t = 0; t < 128u; ++t) {
+        test.expected.push_back((t < 64u ? 240u : 304u) + wg);
+      }
+    }
+    test.compute_info.threads_num[0] = 128;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 64;
+    test.compute_info.thread_ids_num = 1;
+    test.compute_info.group_id[0] = true;
+    test.compute_info.workgroup_register = 16;
+    test.dispatch_x = 2;
+    test.has_compute_info = true;
+    check_spv(test, {"LocalSize 128 1 1", "wave64_shared", "OpConstant %uint 264"});
+  }
+}
+
+void CheckVodkaShaderOptPasses(VulkanHarness &vulkan) {
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+  const auto compile_and_disasm = [&](const TestCase &test, u32 subgroup_size,
+                                      std::string &spv_text, std::string &ir_text) {
+    auto compiled = CompileCase(test, subgroup_size);
+    Require(test.name, "SPIR-V disassembly", tools.Disassemble(compiled.spirv, &spv_text),
+            "failed to disassemble SPIR-V");
+    ir_text = compiled.ir_dump;
+    return compiled;
+  };
+
+  // 1. Dominator FACTS + pure ALU GVN/CSE across dominated blocks (stopping at s_barrier)
+  //    + negative soundness check that ConditionRef(ExecZero) does NOT fold per-lane exec.
+  {
+    std::vector<u32> code;
+    AppendVMovU32(&code, 5, 0x55);
+    code.push_back(EncodeVop2(0x1d, 5, Vgpr(0), 5));       // v5 = lane ^ 0x55
+    code.push_back(EncodeVop2(0x25, 5, InlineU32(7), 5));  // v5 = (lane ^ 0x55) + 7
+    AppendSMovLiteral(&code, 10, 0u);
+    code.push_back(EncodeSopc(0x06, 4, InlineU32(5)));     // scc = (user_data[4] == 5)
+    const auto skip_branch = code.size();
+    code.push_back(0);
+    // Dominated block: scc is KNOWN true -> s_cselect_b32 folds to 42; duplicate ALU merges via GVN.
+    code.push_back(EncodeSop2(0x0a, 10, InlineU32(42), InlineU32(63))); // s10 = scc ? 42 : 63
+    AppendVMovU32(&code, 6, 0x55);
+    code.push_back(EncodeVop2(0x1d, 6, Vgpr(0), 6));       // duplicate of v5's XOR -> GVN merges
+    code.push_back(EncodeVop2(0x25, 6, InlineU32(7), 6));
+    code.push_back(EncodeSopp(0x0a, 0));                   // s_barrier: new GVN epoch!
+    AppendVMovU32(&code, 7, 0x55);
+    code.push_back(EncodeVop2(0x1d, 7, Vgpr(0), 7));       // post-barrier XOR -> NOT merged
+    code.push_back(EncodeVop2(0x25, 7, InlineU32(7), 7));
+    code.push_back(EncodeVop2(0x25, 5, Vgpr(6), 7));       // v5 = v6 + v7
+    code.push_back(EncodeVop2(0x25, 5, 10, 5));            // v5 += s10 (42)
+    code[skip_branch] = EncodeSopp(0x04, static_cast<u32>(code.size() - skip_branch - 1));
+    // Negative FACTS soundness: narrow EXEC to lane < 16, skip if EXEC==0; inactive lanes keep v5.
+    AppendVMovU32(&code, 8, 16);
+    code.push_back(EncodeVopc(0xc1, Vgpr(0), 8));          // vcc = (lane < 16)
+    code.push_back(EncodeSop1(0x3c, 12, 106));             // s_and_saveexec_b32 s12, vcc_lo
+    const auto exec_skip = code.size();
+    code.push_back(0);
+    AppendVMovLiteral(&code, 9, 1000u);
+    code.push_back(EncodeVop2(0x25, 5, Vgpr(5), 9));       // active lanes only: v5 += 1000
+    code[exec_skip] = EncodeSopp(0x08, static_cast<u32>(code.size() - exec_skip - 1));
+    code.push_back(EncodeSop1(0x03, 126, 12));             // restore EXEC
+    AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "VodkaFactsAndGvnDominator";
+    test.code = std::move(code);
+    test.initial.resize(32, 0);
+    for (u32 lane = 0; lane < 32u; ++lane) {
+      const u32 base = 2u * ((lane ^ 0x55u) + 7u) + 42u;
+      test.expected.push_back(lane < 16u ? base + 1000u : base);
+    }
+    test.has_user_data = true;
+    test.user_data = MakeNativeUserData(nullptr);
+    test.user_data[4] = 5u;
+    test.compute_info.threads_num[0] = 32;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 32;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    std::string spv_text, ir_text;
+    compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+    const auto xor_count = CountText(ir_text, " = BitwiseXor32 ");
+    Require(test.name, "GVN across domtree but not barrier", xor_count == 2u,
+            "expected 2 BitwiseXor32 (1 pre-barrier deduplicated + 1 post-barrier), got " +
+                std::to_string(xor_count));
+    Require(test.name, "FACTS folded dominated select",
+            ir_text.find("63u") == std::string::npos && spv_text.find("OpConstant %uint 63") == std::string::npos,
+            "expected dominated s_cselect false arm (63) to be folded away by FACTS");
+    RunCase(&vulkan, test);
+    std::printf("[compute] %-32s ok\n", test.name);
+  }
+
+  // 2. INT_RANGE + power-of-two strength reductions (LaneId & 31, LaneId >= 32, (x & 63) < 64, IMul pow2).
+  {
+    std::vector<u32> code;
+    AppendVMovLiteral(&code, 2, 0xffffffffu);
+    code.push_back(EncodeVop1(0x01, 3, InlineU32(0)));
+    code.push_back(EncodeVop2(0x23, 4, Vgpr(2), 3));       // v4 = mbcnt_lo(-1, 0): LaneId >= 32 & LaneId & 31 fold!
+    code.push_back(EncodeVop2(0x1b, 5, InlineU32(63), 4)); // v5 = v4 & 63 -> redundant (BitCount32 <= 32), folds!
+    AppendVMovU32(&code, 6, 64);
+    code.push_back(EncodeVopc(0xc1, Vgpr(5), 6));          // vcc = (v5 < 64) -> folds to true!
+    code.push_back(EncodeVop2(0x01, 7, InlineU32(11), 6)); // v7 = vcc ? 64 : 11 -> folds to 64!
+    AppendVop3(&code, 0x169, 8, Vgpr(5), InlineU32(8));    // v8 = v5 * 8 -> ShiftLeftLogical(3)
+    code.push_back(EncodeVop2(0x25, 8, Vgpr(7), 8));       // v8 = 64 + lane * 8
+    AppendStoreVgprAtLaneDwordOffset(&code, 8, 0, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "VodkaIntRangeAndStrengthReduce";
+    test.code = std::move(code);
+    test.initial.resize(32, 0);
+    for (u32 lane = 0; lane < 32u; ++lane) test.expected.push_back(64u + lane * 8u);
+    test.compute_info.threads_num[0] = 32;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 32;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    std::string spv_text, ir_text;
+    compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+    Require(test.name, "IMul pow2 strength reduced",
+            ir_text.find(" = IMul32 ") == std::string::npos &&
+                spv_text.find("OpIMul") == std::string::npos,
+            "expected IMul32(x, 8) to strength-reduce to shift");
+    Require(test.name, "LaneId and BitCount32 range folded",
+            ir_text.find(" = ULessThan32 ") == std::string::npos &&
+                ir_text.find(" = UGreaterThanEqual32 ") == std::string::npos &&
+                ir_text.find(" = BitwiseAnd32 ") == std::string::npos,
+            "expected LaneId >= 32, LaneId & 31, BitCount32 & 63, and < 64 to fold via KnownU32");
+    RunCase(&vulkan, test);
+    std::printf("[compute] %-32s ok\n", test.name);
+  }
+
+  // 3. OptimizeWaveOps: uniform ReadFirstLane folding + Wave32/Wave64 Ballot -> SubgroupAny/All.
+  {
+    for (const u32 wave : {32u, 64u}) {
+      std::vector<u32> code;
+      // Uniform ReadFirstLane: v1 = user_data[4]; s10 = readfirstlane(v1) -> folded!
+      code.push_back(EncodeVop1(0x01, 1, 4));
+      code.push_back(EncodeVop1(0x02, 10, Vgpr(1)));
+      // Ballot != 0 -> SubgroupAny: vcc = (lane == wave - 5)
+      AppendVMovU32(&code, 2, wave - 5u);
+      code.push_back(EncodeVopc(0xc2, Vgpr(0), 2));        // vcc = (lane == wave - 5)
+      if (wave == 32u) {
+        code.push_back(EncodeSopc(0x07, 106, InlineU32(0))); // scc = (vcc_lo != 0)
+      } else {
+        code.push_back(EncodeSop2(0x10, 12, 106, 107));      // s12 = vcc_lo | vcc_hi
+        code.push_back(EncodeSopc(0x07, 12, InlineU32(0)));  // scc = (s12 != 0)
+      }
+      code.push_back(EncodeSop2(0x0a, 11, InlineU32(10), InlineU32(0))); // s11 = any ? 10 : 0
+      // Ballot(!p) == 0 -> SubgroupAll: vcc = (lane >= wave) (all false!)
+      AppendVMovU32(&code, 3, wave);
+      code.push_back(EncodeVopc(0xc6, Vgpr(0), 3));        // vcc = (lane >= wave) -> all false
+      if (wave == 32u) {
+        code.push_back(EncodeSopc(0x06, 106, InlineU32(0))); // scc = (vcc_lo == 0)
+      } else {
+        code.push_back(EncodeSop2(0x10, 13, 106, 107));
+        code.push_back(EncodeSopc(0x06, 13, InlineU32(0)));
+      }
+      code.push_back(EncodeSop2(0x0a, 14, InlineU32(3), InlineU32(0)));  // s14 = all_zero ? 3 : 0
+      code.push_back(EncodeSop2(0x00, 10, 10, 11));        // s10 += 10
+      code.push_back(EncodeSop2(0x00, 10, 10, 14));        // s10 += 3
+      AppendStoreSgprAtLaneDwordOffset(&code, 10, 0, 0);
+      AppendEnd(&code);
+
+      TestCase test;
+      test.name = wave == 32u ? "VodkaOptimizeWaveOps32" : "VodkaOptimizeWaveOps64";
+      test.code = std::move(code);
+      test.initial.resize(wave, 0);
+      test.expected.assign(wave, 7u + 10u + 3u);
+      test.has_user_data = true;
+      test.user_data = MakeNativeUserData(nullptr);
+      test.user_data[4] = 7u;
+      test.compute_info.threads_num[0] = wave;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.wave_size = wave;
+      test.compute_info.thread_ids_num = 1;
+      test.has_compute_info = true;
+      std::string spv_text, ir_text;
+      compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+      Require(test.name, "uniform ReadFirstLane folded",
+              ir_text.find("ReadFirstLane") == std::string::npos &&
+                  spv_text.find("wave64_readfirstlane_u32") == std::string::npos,
+              "expected uniform ReadFirstLane to be folded away");
+      Require(test.name, "Ballot zero-cmp collapsed to SubgroupAny",
+              spv_text.find("OpGroupNonUniformAny") != std::string::npos &&
+                  spv_text.find("OpGroupNonUniformBallot") == std::string::npos &&
+                  spv_text.find("wave64_ballot") == std::string::npos,
+              "expected Ballot zero-comparisons to collapse to SubgroupAny without Ballot");
+      RunCase(&vulkan, test);
+      std::printf("[compute] %-32s ok\n", test.name);
+    }
+  }
+
+  // 4. Symbolic wave simulator: float FPAdd32 reduction + Wave32/Wave64 inclusive & exclusive scans.
+  {
+    // 4a. Wave64 float V_ADD_F32 reduction -> OpGroupNonUniformFAdd Reduce
+    std::vector<u32> code;
+    code.push_back(EncodeVop2(0x25, 13, InlineU32(1), 0)); // v13 = lane + 1
+    code.push_back(EncodeVop1(0x06, 13, Vgpr(13)));        // v13 = float(lane + 1)
+    for (u32 shift : {1u, 2u, 4u, 8u}) {
+      code.push_back(EncodeVop2(0x03, 13, 250, 13));       // v_add_f32 v13, v13, v13 row_shr:shift
+      code.push_back(EncodeVop2Dpp(13, 0x110u + shift));
+    }
+    code.insert(code.end(), {0xd778100cu, 0x0305830du,     // v_permlanex16_b32 v12, v13, -1, -1 bc:1
+                             EncodeVop2(0x03, 13, Vgpr(13), 12),
+                             0xd7600006u, 0x00013f0du,     // v_readlane_b32 s6, v13, 31
+                             0xd7600007u, 0x00017f0du,     // v_readlane_b32 s7, v13, 63
+                             EncodeVop1(0x01, 14, 6),
+                             EncodeVop2(0x03, 14, 7, 14)}); // v14 = s6 + s7 = 2080.0f
+    AppendStoreVgprAtLaneDwordOffset(&code, 14, 0, 0);
+    AppendEnd(&code);
+
+    TestCase test;
+    test.name = "VodkaSymbolicFloatReduce64";
+    test.code = std::move(code);
+    test.initial.resize(64, 0);
+    test.expected.assign(64, std::bit_cast<u32>(2080.0f));
+    test.compute_info.threads_num[0] = 64;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+    test.compute_info.wave_size = 64;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    std::string spv_text, ir_text;
+    compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+    Require(test.name, "float reduction recognized",
+            spv_text.find("OpGroupNonUniformFAdd") != std::string::npos &&
+                spv_text.find("Reduce") != std::string::npos,
+            "expected float reduction to lower to OpGroupNonUniformFAdd Reduce");
+    RunCase(&vulkan, test);
+    std::printf("[compute] %-32s ok\n", test.name);
+  }
+  {
+    // 4b. Wave32 & Wave64 inclusive + exclusive prefix scan -> OpGroupNonUniformIAdd Inclusive/ExclusiveScan
+    for (const u32 wave : {32u, 64u}) {
+      std::vector<u32> code;
+      code.push_back(EncodeVop2(0x25, 1, InlineU32(1), 0)); // v1 = seed = lane + 1
+      code.push_back(EncodeVop1(0x01, 2, Vgpr(1)));         // v2 = running prefix sum
+      for (u32 shift : {1u, 2u, 4u, 8u}) {
+        code.push_back(EncodeVop2(0x25, 2, 250, 2));        // v_add_nc_u32 v2, v2, v2 row_shr:shift
+        code.push_back(EncodeVop2Dpp(2, 0x110u + shift));
+      }
+      // Broadcast lane 15 -> row 1 (16..31) & lane 47 -> row 3 (48..63) via permlanex16 + row_mask=0xa
+      code.push_back(EncodeVop3Word0(0x378, 3) | (1u << 12u)); // v_permlanex16_b32 v3, v2, -1, -1 bc:1
+      code.push_back(EncodeVop3Word1(Vgpr(2), 193u, 193u));
+      code.push_back(EncodeVop2(0x25, 2, 250, 2));             // v_add_nc_u32 v2, v3, v2 row_mask:0xa
+      code.push_back(EncodeVop2Dpp(3, 0x0e4u, 0xau, 0xfu));
+      if (wave == 64u) {
+        // Add half-0 total (lane 31) into half-1 (rows 2 & 3, row_mask:0xc)
+        AppendVop3(&code, 0x360, 6, Vgpr(2), InlineU32(31));   // s6 = readlane(v2, 31)
+        code.push_back(EncodeVop1(0x01, 4, 6));                // v4 = s6
+        code.push_back(EncodeVop2(0x25, 2, 250, 2));           // v_add_nc_u32 v2, v4, v2 row_mask:0xc
+        code.push_back(EncodeVop2Dpp(4, 0x0e4u, 0xcu, 0xfu));
+      }
+      // Exclusive scan = inclusive - seed
+      code.push_back(EncodeVop2(0x26, 5, Vgpr(2), 1));         // v5 = v2 - v1
+      AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 0);        // [0..wave-1] = inclusive
+      AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, wave);     // [wave..2*wave-1] = exclusive
+      AppendEnd(&code);
+
+      TestCase test;
+      test.name = wave == 32u ? "VodkaSymbolicPrefixScan32" : "VodkaSymbolicPrefixScan64";
+      test.code = std::move(code);
+      test.initial.resize(wave * 2u, 0);
+      for (u32 lane = 0; lane < wave; ++lane) {
+        test.expected.push_back((lane + 1u) * (lane + 2u) / 2u);
+      }
+      for (u32 lane = 0; lane < wave; ++lane) {
+        test.expected.push_back(lane * (lane + 1u) / 2u);
+      }
+      test.compute_info.threads_num[0] = wave;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.wave_size = wave;
+      test.compute_info.thread_ids_num = 1;
+      test.has_compute_info = true;
+      std::string spv_text, ir_text;
+      compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+      Require(test.name, "inclusive & exclusive scan recognized",
+              spv_text.find("OpGroupNonUniformIAdd") != std::string::npos &&
+                  spv_text.find("InclusiveScan") != std::string::npos &&
+                  spv_text.find("ExclusiveScan") != std::string::npos,
+              "expected prefix scan to emit OpGroupNonUniformIAdd InclusiveScan & ExclusiveScan");
+      RunCase(&vulkan, test);
+      std::printf("[compute] %-32s ok\n", test.name);
+    }
+  }
+
+  // 5. Contiguous buffer load widening (4x LoadBufferU32 -> LoadBufferU32x4) + store barrier.
+  {
+    for (const bool split_by_store : {false, true}) {
+      std::vector<u32> code;
+      code.push_back(EncodeVop2(0x1a, 2, InlineU32(4), 0)); // v2 = lane * 16 (4 dwords per lane)
+      code.push_back(EncodeMubuf0(0x0c, 0, false, true));
+      code.push_back(EncodeMubuf1(4, 0, 2));                // v4 = buf[lane*4 + 0]
+      code.push_back(EncodeMubuf0(0x0c, 4, false, true));
+      code.push_back(EncodeMubuf1(5, 0, 2));                // v5 = buf[lane*4 + 1]
+      if (split_by_store) {
+        AppendVMovLiteral(&code, 9, 0x12340000u);
+        code.push_back(EncodeVop2(0x25, 9, Vgpr(0), 9));
+        code.push_back(EncodeMubuf0(0x1c, 8, false, true));
+        code.push_back(EncodeMubuf1(9, 0, 2));              // overwrite buf[lane*4 + 2]
+      }
+      code.push_back(EncodeMubuf0(0x0c, 8, false, true));
+      code.push_back(EncodeMubuf1(6, 0, 2));                // v6 = buf[lane*4 + 2]
+      code.push_back(EncodeMubuf0(0x0c, 12, false, true));
+      code.push_back(EncodeMubuf1(7, 0, 2));                // v7 = buf[lane*4 + 3]
+      code.push_back(EncodeVop2(0x25, 4, Vgpr(4), 5));
+      code.push_back(EncodeVop2(0x25, 4, Vgpr(4), 6));
+      code.push_back(EncodeVop2(0x25, 4, Vgpr(4), 7));
+      AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 128);
+      AppendEnd(&code);
+
+      TestCase test;
+      test.name = split_by_store ? "VodkaBufferLoadWideningStoreBarrier" : "VodkaBufferLoadWidening";
+      test.code = std::move(code);
+      test.initial.resize(160, 0);
+      for (u32 i = 0; i < 128u; ++i) test.initial[i] = 10u + i;
+      test.expected = test.initial;
+      for (u32 lane = 0; lane < 32u; ++lane) {
+        if (split_by_store) test.expected[lane * 4u + 2u] = 0x12340000u + lane;
+        test.expected[128u + lane] = test.expected[lane * 4u] + test.expected[lane * 4u + 1u] +
+                                     test.expected[lane * 4u + 2u] + test.expected[lane * 4u + 3u];
+      }
+      test.compute_info.threads_num[0] = 32;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.wave_size = 32;
+      test.compute_info.thread_ids_num = 1;
+      test.has_compute_info = true;
+      std::string spv_text, ir_text;
+      compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+      const auto x4_count = CountText(ir_text, " = LoadBufferU32x4 ");
+      const auto x1_count = CountText(ir_text, " = LoadBufferU32 ");
+      if (!split_by_store) {
+        Require(test.name, "4 loads widened to x4", x4_count == 1u && x1_count == 0u,
+                "expected 1 LoadBufferU32x4 and 0 LoadBufferU32, got x4=" +
+                    std::to_string(x4_count) + " x1=" + std::to_string(x1_count));
+      } else {
+        Require(test.name, "store blocks x4 widening", x4_count == 0u,
+                "expected store barrier to prevent LoadBufferU32x4 across store");
+      }
+      RunCase(&vulkan, test);
+      std::printf("[compute] %-32s ok\n", test.name);
+    }
+  }
+
+  // 6. Dispatch-uniform NonUniform elimination vs WorkgroupId / LaneId NonUniform retention.
+  {
+    const u32 alignment = vulkan.RuntimeContext().GetPhysicalDeviceProperties()
+                              .limits.minStorageBufferOffsetAlignment;
+    const u32 slot = (256u + alignment - 1u) / alignment * alignment;
+    enum class IndexKind { UserData, WorkgroupId, LaneId };
+    for (const auto kind : {IndexKind::UserData, IndexKind::WorkgroupId, IndexKind::LaneId}) {
+      TestCase test;
+      test.name = kind == IndexKind::UserData    ? "VodkaUniformDescIndexOmitsNonUniform"
+                : kind == IndexKind::WorkgroupId ? "VodkaWorkgroupDescIndexKeepsNonUniform"
+                                                 : "VodkaLaneDescIndexKeepsNonUniform";
+      constexpr u32 table_base = 256u;
+      test.initial.assign((slot * 6u) / 4u, 0u);
+      test.has_user_data = test.has_compute_info = true;
+      test.user_data[0] = table_base;
+      test.user_data[1] = 16u << 16u;
+      test.user_data[2] = 3u;
+      test.user_data[3] = 0x5204u;
+      test.user_data[4] = 2u;
+      for (u32 row = 0; row < 3u; ++row) {
+        const u32 dst = slot * (row + 1u);
+        std::array<u32, 4> desc{dst, 4u << 16u, 32u, 0x5204u};
+        std::copy(desc.begin(), desc.end(), test.initial.begin() + table_base / 4u + row * 4u);
+      }
+      test.compute_info.wave_size = 32;
+      test.compute_info.threads_num[0] = 32;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.thread_ids_num = 1;
+      test.compute_info.group_id[0] = true;
+      test.compute_info.workgroup_register = 16;
+      test.dispatch_x = kind == IndexKind::WorkgroupId ? 2u : 1u;
+
+      auto &code = test.code;
+      AppendVMovLiteral(&code, 6, 0x70000000u);
+      if (kind == IndexKind::UserData) {
+        // Dispatch-uniform scalar loop s22 = 0..s4-1 (s4 = 2): writes rows 0 and 1.
+        code.push_back(EncodeSMovB32(22, InlineU32(0)));
+        const auto loop_hdr = code.size();
+        code.push_back(EncodeSopc(0x04, 22, 4)); // scc = (s22 < s4)
+        const auto loop_exit = code.size();
+        code.push_back(0);
+        code.push_back(EncodeSop2(0x1e, 20, 22, InlineU32(4)));  // s20 = s22 * 16
+        code.insert(code.end(), {EncodeSmem0(0x0a, 12, 0), EncodeSmem1(0, 20), EncodeSopp(0x0c, 0)});
+        code.push_back(EncodeSop2(0x1e, 23, 22, InlineU32(12))); // s23 = s22 << 12
+        code.push_back(EncodeVop2(0x25, 4, 23, 0));              // v4 = (s22 << 12) + lane
+        code.push_back(EncodeVop2(0x25, 4, Vgpr(6), 4));         // v4 += 0x70000000
+        code.push_back(EncodeMubuf0(0x1c, 0, true, false));
+        code.push_back(EncodeMubuf1(4, 3, 0));                   // store to s[12:15][lane]
+        code.push_back(EncodeSop2(0x02, 22, 22, InlineU32(1)));
+        code.push_back(EncodeSopp(0x02, static_cast<u32>(static_cast<int32_t>(loop_hdr) -
+                                                         static_cast<int32_t>(code.size()) - 1)));
+        code[loop_exit] = EncodeSopp(0x04, static_cast<u32>(code.size() - loop_exit - 1));
+      } else if (kind == IndexKind::WorkgroupId) {
+        code.push_back(EncodeSop2(0x07, 20, 16, InlineU32(1)));  // s_min_u32 s20, wgid.x, 1
+        code.push_back(EncodeSop2(0x1e, 23, 20, InlineU32(12))); // s23 = row << 12
+        code.push_back(EncodeSop2(0x1e, 20, 20, InlineU32(4)));  // s20 = row * 16
+        code.insert(code.end(), {EncodeSmem0(0x0a, 12, 0), EncodeSmem1(0, 20), EncodeSopp(0x0c, 0)});
+        code.push_back(EncodeVop2(0x25, 4, 23, 0));
+        code.push_back(EncodeVop2(0x25, 4, Vgpr(6), 4));
+        code.push_back(EncodeMubuf0(0x1c, 0, true, false));
+        code.push_back(EncodeMubuf1(4, 3, 0));
+      } else {
+        // Lane-varying waterfall loop over v1 = lane & 1 (wave-uniform s20 via ReadFirstLane).
+        code.push_back(EncodeVop2(0x1b, 1, InlineU32(1), 0));   // v1 = lane & 1
+        code.push_back(EncodeSop1(0x03, 25, 126));              // s25 = exec_lo
+        const auto wf_hdr = code.size();
+        code.push_back(EncodeVop1(0x02, 20, Vgpr(1)));          // s20 = readfirstlane(v1)
+        code.push_back(EncodeVopc(0xc2, 20, 1));                // vcc = (s20 == v1)
+        code.push_back(EncodeSop1(0x3c, 26, 106));              // s_and_saveexec_b32 s26, vcc_lo
+        code.push_back(EncodeSop2(0x07, 20, 20, InlineU32(1))); // s_min_u32 s20, s20, 1 (bounded)
+        code.push_back(EncodeSop2(0x1e, 23, 20, InlineU32(12)));
+        code.push_back(EncodeSop2(0x1e, 20, 20, InlineU32(4)));
+        code.insert(code.end(), {EncodeSmem0(0x0a, 12, 0), EncodeSmem1(0, 20), EncodeSopp(0x0c, 0)});
+        code.push_back(EncodeVop2(0x25, 4, 23, 0));
+        code.push_back(EncodeVop2(0x25, 4, Vgpr(6), 4));
+        code.push_back(EncodeMubuf0(0x1c, 0, true, false));
+        code.push_back(EncodeMubuf1(4, 3, 0));                  // store to s[12:15][lane]
+        code.push_back(EncodeSop2(0x12, 126, 126, 26));         // s_xor_b32 exec_lo, exec_lo, s26
+        code.push_back(EncodeSopp(0x09, static_cast<u32>(static_cast<int32_t>(wf_hdr) -
+                                                         static_cast<int32_t>(code.size()) - 1)));
+        code.push_back(EncodeSop1(0x03, 126, 25));              // restore exec_lo
+      }
+      AppendEnd(&code);
+
+      test.expected = test.initial;
+      for (u32 lane = 0; lane < 32u; ++lane) {
+        if (kind == IndexKind::UserData || kind == IndexKind::WorkgroupId) {
+          for (u32 row = 0; row < 2u; ++row) {
+            test.expected[slot * (row + 1u) / 4u + lane] = 0x70000000u + row * 0x1000u + lane;
+          }
+        } else {
+          const u32 row = lane & 1u;
+          test.expected[slot * (row + 1u) / 4u + lane] = 0x70000000u + row * 0x1000u + lane;
+        }
+      }
+      std::string spv_text, ir_text;
+      auto compiled = compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+      if (kind == IndexKind::UserData) {
+        Require(test.name, "dispatch-uniform omits NonUniform",
+                spv_text.find("StorageBufferArrayDynamicIndexing") != std::string::npos &&
+                    spv_text.find(" NonUniform") == std::string::npos &&
+                    spv_text.find("StorageBufferArrayNonUniformIndexing") == std::string::npos,
+                "expected dispatch-uniform buffer array index to use StorageBufferArrayDynamicIndexing without NonUniform");
+      } else {
+        Require(test.name, "non-dispatch-uniform keeps NonUniform",
+                spv_text.find("StorageBufferArrayNonUniformIndexing") != std::string::npos &&
+                    spv_text.find(" NonUniform") != std::string::npos,
+                "expected WorkgroupId/LaneId buffer array index to keep NonUniform");
+      }
+      for (u32 resource = 0; resource < compiled.resources.buffers.size(); ++resource) {
+        ShaderBufferResource desc{};
+        std::copy_n(compiled.resources.buffers[resource].dwords.begin(), 4u, desc.fields);
+        const u32 addr = desc.Base48();
+        const u32 bytes = std::max(4u, static_cast<u32>(desc.GetSize()));
+        test.storage_buffer_ranges.emplace_back(addr, bytes);
+      }
+      auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+      vulkan.Dispatch(test, compiled, buffer);
+      CompareWords(test, "dynamic buffer index execution", test.expected,
+                   vulkan.ReadBuffer(test.name, buffer, test.expected.size()));
+      vulkan.DestroyBuffer(&buffer);
+      std::printf("[compute] %-32s ok\n", test.name);
+    }
+  }
 }
 
 void CheckNonCoherentBufferStoreOmitsVolatile(VulkanHarness &vulkan) {
@@ -51378,6 +51995,7 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
       }
       if (count == 8u) {
         std::set<u32> nonuniform;
+        std::set<u32> storage_buffer_ptrs;
         std::vector<u32> stores;
         u32 bda_function = 0, conversion_function = 0, geometry_function = 0, function = 0;
         u32 bda_calls = 0, conversion_calls = 0, conversion_definitions = 0;
@@ -51393,6 +52011,12 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
             if (name == "convert_indirect_buffer_format") conversion_function = words[1];
             if (name == "indirect_buffer_format_geometry") geometry_function = words[1];
           }
+          if (opcode == spv::OpVariable && words.size() >= 4u &&
+              words[3] == spv::StorageClassStorageBuffer)
+            storage_buffer_ptrs.insert(words[2]);
+          if (opcode == spv::OpAccessChain && words.size() >= 4u &&
+              storage_buffer_ptrs.contains(words[3]))
+            storage_buffer_ptrs.insert(words[2]);
           if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
             nonuniform.insert(words[1]);
           if (opcode == spv::OpStore) stores.push_back(words[1]);
@@ -51428,9 +52052,10 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
                     geometry_labels == 1u && geometry_switches == 0u && geometry_pure,
                 "format geometry duplicated, emitted control-flow switches or acquired memory accesses");
         Require(test.name, "one shared indirect store per virtual half",
-                std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
-                    1,
-                "formatted identity lowering duplicated the store per descriptor");
+                std::ranges::count_if(stores, [&](u32 pointer) {
+                  return storage_buffer_ptrs.contains(pointer);
+                }) == 1 && nonuniform.empty(),
+                "formatted identity lowering duplicated the store per descriptor or kept redundant NonUniform");
         Require(test.name, "shared formatted payload read", bda_calls <= 12u,
                 "formatted source load duplicated BDA reads per format or component");
         std::printf("[compute] BoundedFormattedBufferCopy%u: %zu SPIR-V words, %u BDA calls\n",
@@ -51541,7 +52166,7 @@ void CheckBoundedRecordBufferAccess(VulkanHarness &vulkan) {
         }
       }
       if (count == 2u || count == 3u) {
-        test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
+        test.required_spirv = {"StorageBufferArrayDynamicIndexing"};
         test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "convert_indirect_buffer_format",
                                "indirect_buffer_format_geometry"};
       } else if (count == 6u) test.required_spirv = {"OpSwitch"};
@@ -55225,7 +55850,7 @@ TestCase ComputeTgSizeSgprUsesWaveMetadata() {
   test.compute_info.tg_size_en = true;
   test.has_compute_info = true;
   test.compile_only = true;
-  test.required_spirv = {"OpUDiv", "OpShiftLeftLogical", "2147483648"};
+  test.required_spirv = {"OpShiftRightLogical", "OpShiftLeftLogical", "2147483648"};
   return test;
 }
 
@@ -67170,6 +67795,7 @@ int main(int argc, char **argv) {
   CheckOptimizeMemoryLoadsCseAndLicm(vulkan);
   CheckWave64UniformDeduplication(vulkan);
   CheckWave64WorkgroupMode(vulkan);
+  CheckVodkaShaderOptPasses(vulkan);
   CheckBranchlessRobustBufferLoads(vulkan);
   CheckNonCoherentBufferStoreOmitsVolatile(vulkan);
   CheckAlignedLoadBdaFastPath(vulkan);

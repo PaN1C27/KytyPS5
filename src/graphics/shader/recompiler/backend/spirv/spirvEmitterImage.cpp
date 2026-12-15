@@ -291,10 +291,12 @@ uint32_t ResultVector(ValueEmitContext& ctx, uint32_t value,
 }
 
 uint32_t QueryDimensions(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
-                         const IR::Inst& address, uint32_t resource, uint32_t array_index) {
+                         const IR::Inst& address, uint32_t resource, uint32_t array_index,
+                         bool non_uniform_index) {
 	const auto  dimension = ctx.state.program.info.images.at(resource).dimension;
 	const auto& info      = ImageDimensionInfoFor(dimension);
-	const auto  image     = LoadImageDescriptor(ctx.state, resource, 0u, array_index);
+	const auto  image     =
+	    LoadImageDescriptor(ctx.state, resource, 0u, array_index, non_uniform_index);
 	const auto  size      = ctx.state.builder.AllocateId();
 	if (info.multisampled != 0u) {
 		ctx.state.builder.AddFunction(spv::OpImageQuerySize,
@@ -793,7 +795,7 @@ uint32_t SamplerArrayIndex(EmitterState& state, uint32_t ordinal,
 
 struct ImageSampler {
 	uint32_t id                                   = 0;
-	bool     dynamic                              = false;
+	bool     non_uniform                          = false;
 	bool     unnormalized_static                  = false;
 	uint32_t unnormalized_cond                    = 0;
 	uint8_t  depth_compare_func_static            = 0;
@@ -996,6 +998,7 @@ std::array<ImageSampler, 3> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
 		uint32_t array_index                    = 0;
+		bool     sampler_non_uniform            = false;
 		bool     unnormalized_static            = samplers[index].unnormalized_coords;
 		uint32_t unnormalized_cond              = 0;
 		uint8_t  compare_func_static            = samplers[index].depth_compare_func;
@@ -1007,6 +1010,7 @@ std::array<ImageSampler, 3> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
 				ctx.Fail(inst, "has invalid finite sampler key provenance");
+			sampler_non_uniform = !ctx.IsDispatchUniform(handle->Arg(0));
 			auto selected = ctx.Def(handle->Arg(0));
 			if (samplers[index].indirect_root != IR::SamplerResource::NoIndirectSampler) {
 				const auto& bindings = state.program.bindings;
@@ -1083,7 +1087,8 @@ std::array<ImageSampler, 3> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			unnormalized_static = true;
 			unnormalized_cond   = 0;
 		}
-		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u,
+		sampler = {LoadSamplerDescriptor(state, index, array_index, sampler_non_uniform),
+		           array_index != 0u && sampler_non_uniform,
 		           unnormalized_static, unnormalized_cond, compare_func_static,
 		           compare_func_dynamic, emulated_linear_static, emulated_linear_cond};
 	};
@@ -1103,12 +1108,17 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  image_arg = inst.Arg(0);
 	ctx.ResourceIndex(image_arg, IR::ValueOpcode::GetImageResource);
 	const auto& image   = state.program.info.images.at(mem.resource);
+	const auto* handle  = image_arg.Resolve().TryInstruction();
+	const bool  image_non_uniform =
+	    image.indirect_root == mem.resource &&
+	    (handle == nullptr || handle->NumArgs() == 0u || !ctx.IsDispatchUniform(handle->Arg(0)));
 	const auto* address = ctx.ImageAddress(inst.Arg(image_info.needs_sampler ? 2 : 1));
 	if (op == IR::ValueOpcode::ImageQueryDimensions) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		ctx.Define(inst, EmitImageAccess(ctx, inst, TypeU32Vector(state, 4),
 		    [&](uint32_t resource, uint32_t array_index) {
-			    return QueryDimensions(ctx, mem, *address, resource, array_index);
+			    return QueryDimensions(ctx, mem, *address, resource, array_index,
+			                           image_non_uniform);
 		    }));
 		return;
 	}
@@ -1142,17 +1152,19 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    uint32_t sampled = 0;
 			    if (!candidate.cube &&
 			        (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
-				    const auto image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				    const auto image_id =
+				        LoadImageDescriptor(state, resource, 0u, array_index, image_non_uniform);
 				    const auto coord_components =
 				        cand_info.one_dimensional ? 2u : cand_info.spatial_components;
 				    coord = NormalizeUnnormalizedCoords(
 				        state, image_id, candidate.dimension, coord, coord_components,
 				        sampler.unnormalized_static, sampler.unnormalized_cond);
-				    sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
-				                                         array_index != 0u || sampler.dynamic);
+				    sampled = MakeSampledImageFromLoaded(
+				        state, resource, image_id, sampler.id,
+				        (array_index != 0u && image_non_uniform) || sampler.non_uniform);
 			    } else {
 				    sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
-				                               sampler.dynamic);
+				                               sampler.non_uniform, image_non_uniform);
 			    }
 			    const auto query = state.builder.AllocateId();
 			    state.builder.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), query,
@@ -1185,7 +1197,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				        const auto& candidate = state.program.info.images[resource];
 				        const auto dimension = candidate.dimension;
 				        const auto& dimension_info = ImageDimensionInfoFor(dimension);
-				        const auto descriptor = LoadImageDescriptor(state, resource, 0u, array_index);
+				        const auto descriptor = LoadImageDescriptor(state, resource, 0u,
+				                                                    array_index, image_non_uniform);
 				        const auto fetched = state.builder.AllocateId();
 				        const auto coord = CoordU32(ctx, mem, *address, dimension);
 				        if (dimension_info.multisampled != 0u) {
@@ -1218,7 +1231,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				    ? AddressU32(ctx, mem, *address, dimension_info.coordinate_components) : 0u;
 				const auto texel = StoreTexel(ctx, selected, ctx.Arg(inst, 2),
 				    candidate.numeric_class == Prospero::TextureNumericClass::Uint);
-				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample);
+				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample,
+				                      image_non_uniform);
 			});
 		});
 		return;
@@ -1269,18 +1283,20 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					uint32_t   sampled   = 0;
 					if (!candidate.cube &&
 					    (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
-						const auto  image_id = LoadImageDescriptor(state, resource, mip, array_index);
+						const auto  image_id = LoadImageDescriptor(state, resource, mip,
+						                                           array_index, image_non_uniform);
 						const auto& cand_info = ImageDimensionInfoFor(dimension);
 						const auto  coord_components =
 						    cand_info.coordinate_components + (cand_info.one_dimensional ? 1u : 0u);
 						mip_coord = NormalizeUnnormalizedCoords(
 						    state, image_id, dimension, coord, coord_components,
 						    sampler.unnormalized_static, sampler.unnormalized_cond);
-						sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
-						                                     array_index != 0u || sampler.dynamic);
+						sampled = MakeSampledImageFromLoaded(
+						    state, resource, image_id, sampler.id,
+						    (array_index != 0u && image_non_uniform) || sampler.non_uniform);
 					} else {
 						sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
-						                           sampler.dynamic);
+						                           sampler.non_uniform, image_non_uniform);
 					}
 					const auto sample = state.builder.AllocateId();
 					const std::array operands {operand_mask, offset};
@@ -1418,7 +1434,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			uint32_t sampled  = 0;
 			if (!candidate.cube &&
 			    (sampler.unnormalized_static || sampler.unnormalized_cond != 0u)) {
-				image_id = LoadImageDescriptor(state, resource, 0u, array_index);
+				image_id = LoadImageDescriptor(state, resource, 0u, array_index, image_non_uniform);
 				const auto coord_components =
 				    cand_info.coordinate_components + (cand_info.one_dimensional ? 1u : 0u);
 				coord = NormalizeUnnormalizedCoords(state, image_id, candidate.dimension, coord,
@@ -1436,15 +1452,17 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					    state, sample_operands[2], grad_extent, grad_components,
 					    sampler.unnormalized_static, sampler.unnormalized_cond);
 				}
-				sampled = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
-				                                     array_index != 0u || sampler.dynamic);
+				sampled = MakeSampledImageFromLoaded(
+				    state, resource, image_id, sampler.id,
+				    (array_index != 0u && image_non_uniform) || sampler.non_uniform);
 			} else if (can_bilinear_pcf) {
-				image_id = LoadImageDescriptor(state, resource, 0u, array_index);
-				sampled  = MakeSampledImageFromLoaded(state, resource, image_id, sampler.id,
-				                                      array_index != 0u || sampler.dynamic);
+				image_id = LoadImageDescriptor(state, resource, 0u, array_index, image_non_uniform);
+				sampled  = MakeSampledImageFromLoaded(
+				    state, resource, image_id, sampler.id,
+				    (array_index != 0u && image_non_uniform) || sampler.non_uniform);
 			} else {
 				sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
-				                           sampler.dynamic);
+				                           sampler.non_uniform, image_non_uniform);
 			}
 			if (dref && candidate.emulated_depth_compare) {
 				if (can_bilinear_pcf && sampler.emulated_depth_compare_linear_static) {
