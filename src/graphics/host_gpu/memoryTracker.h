@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "common/fastHash.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -17,6 +18,8 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+struct MemoryTrackerTestAccess;
 
 class MemoryTracker final {
 public:
@@ -75,6 +78,7 @@ public:
 						return Action::WaitPending;
 					}
 					manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+					BumpRegionEpochs(manager->CpuAddr() + offset, bytes);
 					return Action::Done;
 				}();
 				if (action == Action::Done) {
@@ -99,6 +103,7 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				BumpRegionEpochs(manager->CpuAddr() + offset, bytes);
 				return false;
 			}();
 			if (should_flush) {
@@ -133,6 +138,7 @@ public:
 			manager->ForEachModifiedRange<DirtySource::Gpu, false>(offset, bytes, func);
 			if constexpr (clear) {
 				manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
+				BumpRegionEpochs(manager->CpuAddr() + offset, bytes);
 			}
 		});
 	}
@@ -163,8 +169,9 @@ public:
 		upload_func();
 		if (is_written) {
 			Iterate<false>(vaddr, size,
-			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			               [this](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+				               BumpRegionEpochs(manager->CpuAddr() + offset, bytes);
 				               manager->lock.unlock();
 			               });
 		}
@@ -200,6 +207,7 @@ public:
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			manager->lock.lock();
 			manager->PrepareGpuWriteRange(offset, bytes, range_func);
+			BumpRegionEpochs(manager->CpuAddr() + offset, bytes);
 		});
 		upload_func();
 		Iterate<false>(vaddr, size,
@@ -289,7 +297,56 @@ public:
 	}
 
 private:
-	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
+	friend struct MemoryTrackerTestAccess;
+
+	static constexpr size_t   REGION_COUNT      = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
+	static constexpr uint32_t EpochShift        = 16u; // 64 KiB epoch buckets
+	static constexpr size_t   EpochBuckets      = size_t {1} << 20u; // 1M slots = 64 GiB before wrap
+	static constexpr size_t   CleanSpanSets     = 4096u;
+	static constexpr size_t   CleanSpanWays     = 2u;
+	static constexpr uint64_t CleanSpanMaxBytes = uint64_t {4} << 20u; // 4 MiB
+
+	struct CleanSpanEntry {
+		uint64_t vaddr = 0;
+		uint64_t size  = 0;
+		uint64_t epoch = 0;
+		bool     valid = false;
+	};
+	struct CleanSpanSet {
+		std::array<CleanSpanEntry, CleanSpanWays> ways {};
+		uint8_t                                   next = 0;
+	};
+
+	void BumpRegionEpochs(uint64_t vaddr, uint64_t size) noexcept {
+		if (size == 0) {
+			return;
+		}
+		const uint64_t first = vaddr >> EpochShift;
+		const uint64_t last  = (vaddr + size - 1u) >> EpochShift;
+		if (last - first >= EpochBuckets) {
+			m_global_epoch.fetch_add(1u, std::memory_order_release);
+			return;
+		}
+		constexpr uint64_t mask = EpochBuckets - 1u;
+		for (uint64_t b = first; b <= last; ++b) {
+			m_region_epochs[b & mask].fetch_add(1u, std::memory_order_release);
+		}
+	}
+
+	[[nodiscard]] uint64_t ReadRegionEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		uint64_t h = m_global_epoch.load(std::memory_order_acquire);
+		if (size == 0) {
+			return h;
+		}
+		const uint64_t     first = vaddr >> EpochShift;
+		const uint64_t     last  = (vaddr + size - 1u) >> EpochShift;
+		constexpr uint64_t mask  = EpochBuckets - 1u;
+		for (uint64_t b = first; b <= last; ++b) {
+			h = h * Common::kFastHashMul +
+			    m_region_epochs[b & mask].load(std::memory_order_acquire);
+		}
+		return h;
+	}
 
 	template <bool create, typename Func>
 	bool Iterate(uint64_t vaddr, uint64_t size, Func&& func) {
@@ -328,6 +385,10 @@ private:
 	HotRegionRegistry                              m_hot_registry;
 	std::vector<RegionManager*>                    m_hot_regions_scratch;
 	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
+	std::unique_ptr<std::atomic<uint64_t>[]>       m_region_epochs;
+	std::atomic<uint64_t>                          m_global_epoch {1u};
+	std::unique_ptr<CleanSpanSet[]>                m_clean_spans;
+	uint64_t                                       m_clean_span_hits = 0;
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;

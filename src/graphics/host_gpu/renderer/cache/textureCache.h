@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -263,6 +264,7 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	[[nodiscard]] bool          TryUploadMip0CpuDetiled(Image& image);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
@@ -304,7 +306,7 @@ private:
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
-	std::vector<WriteBack>                            m_write_backs;
+	std::deque<WriteBack>                             m_write_backs;
 	static constexpr size_t ImageBaseHashSlots = 4096;
 	[[nodiscard]] static constexpr size_t ImageBaseHashSlot(uint64_t address) noexcept {
 		return static_cast<size_t>((address * 0x9e3779b97f4a7c15ull) >> 52u);

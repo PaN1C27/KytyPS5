@@ -24,6 +24,9 @@
 #include <mutex>
 #include <shared_mutex>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -802,6 +805,11 @@ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
+bool TryWriteBackingDiff(uint64_t vaddr, const void* data, uint64_t size,
+                         uint64_t* out_bytes_written) {
+	return g_guest_address_space->TryWriteBackingDiff(vaddr, data, size, out_bytes_written);
+}
+
 bool TryWriteBacked(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space->TryWriteBacked(vaddr, data, size);
 }
@@ -899,9 +907,99 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	return clamped_size;
 }
 
+uint64_t CopyDiffAvx2(uint8_t* dst, const uint8_t* src, uint64_t size) noexcept {
+	if (size == 0 || dst == src) {
+		return 0;
+	}
+	uint64_t bytes_written = 0;
+	uint64_t pos           = 0;
+#if defined(__AVX2__)
+	while (pos + 32u <= size) {
+		const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
+		const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
+		const uint32_t eq =
+		    static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)));
+		if (eq == 0xffffffffu) {
+			pos += 32u;
+			continue;
+		}
+		if (eq == 0u) {
+			const uint64_t run_start = pos;
+			pos += 32u;
+			while (pos + 32u <= size) {
+				const __m256i na = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
+				const __m256i nb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
+				const uint32_t neq =
+				    static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(na, nb)));
+				if (neq != 0u) {
+					break;
+				}
+				pos += 32u;
+			}
+			const uint64_t len = pos - run_start;
+			std::memcpy(dst + run_start, src + run_start, len);
+			bytes_written += len;
+			continue;
+		}
+		uint32_t diff = ~eq;
+		while (diff != 0u) {
+			const uint32_t bit     = static_cast<uint32_t>(std::countr_zero(diff));
+			const uint32_t run_len = static_cast<uint32_t>(std::countr_one(diff >> bit));
+			std::memcpy(dst + pos + bit, src + pos + bit, run_len);
+			bytes_written += run_len;
+			const uint32_t clear_mask =
+			    (run_len == 32u ? 0xffffffffu : ((1u << run_len) - 1u)) << bit;
+			diff &= ~clear_mask;
+		}
+		pos += 32u;
+	}
+#else
+	while (pos + 8u <= size) {
+		uint64_t a = 0;
+		uint64_t b = 0;
+		std::memcpy(&a, dst + pos, sizeof(a));
+		std::memcpy(&b, src + pos, sizeof(b));
+		if (a == b) {
+			pos += 8u;
+			continue;
+		}
+		for (uint64_t i = 0; i < 8u; ++i) {
+			if (dst[pos + i] != src[pos + i]) {
+				dst[pos + i] = src[pos + i];
+				++bytes_written;
+			}
+		}
+		pos += 8u;
+	}
+#endif
+	while (pos < size) {
+		if (dst[pos] != src[pos]) {
+			const uint64_t run_start = pos++;
+			while (pos < size && dst[pos] != src[pos]) {
+				++pos;
+			}
+			const uint64_t len = pos - run_start;
+			std::memcpy(dst + run_start, src + run_start, len);
+			bytes_written += len;
+		} else {
+			++pos;
+		}
+	}
+	return bytes_written;
+}
+
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	if (!TryWriteBacking(vaddr, data, size)) {
 		EXIT("Memory: required direct-backing write failed, addr=0x%016" PRIx64
+		     " size=0x%016" PRIx64 "\n",
+		     vaddr, size);
+	}
+}
+
+void WriteBackingDiff(uint64_t vaddr, const void* data, uint64_t size,
+                      uint64_t* out_bytes_written) noexcept {
+	if (!TryWriteBackingDiff(vaddr, data, size, out_bytes_written)) {
+		EXIT("Memory: required diff direct-backing write failed, addr=0x%016" PRIx64
 		     " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}

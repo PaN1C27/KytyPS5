@@ -114,6 +114,14 @@ struct ImageInfo {
 	TileTextureBlockLayout        tiling;
 	uint64_t                      tiled_slice_stride = 0;
 	uint32_t                      first_tail_level   = 16;
+	ImageLinearLayout             cached_linear_layout {};
+	uint64_t                      cached_layout_data_size  = 0;
+	uint32_t                      cached_layout_pitch      = 0;
+	uint32_t                      cached_layout_levels     = 0;
+	uint32_t                      cached_data_alignment    = 256;
+	uint16_t                      cached_layout_addr_in_4k = 0;
+	Prospero::TileMode            cached_layout_tile_mode  = Prospero::TileMode::kLinear;
+	bool                          has_cached_layout        = false;
 
 	void                                           UpdateSize();
 	[[nodiscard]] uint32_t                         DataAlignment() const;

@@ -325,34 +325,38 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 }
 
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
-                   uint64_t size) {
+                   uint64_t size, bool from_tiler_fresh) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	auto& command_buffer = m_scheduler.Current();
 	command_buffer.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
-	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	buffer_barrier.buffer              = buffer;
-	buffer_barrier.offset              = offset;
-	buffer_barrier.size                = size;
+	if (!from_tiler_fresh) {
+		buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+		buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+		buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+		buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+		buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		buffer_barrier.buffer              = buffer;
+		buffer_barrier.offset              = offset;
+		buffer_barrier.size                = size;
+		command_buffer.QueueBufferBarrier(buffer_barrier);
+	}
 	const auto image_barriers =
 	    GetBarriers(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
 	                vk::PipelineStageFlagBits2::eCopy, {});
-	command_buffer.QueueBufferBarrier(buffer_barrier);
 	command_buffer.QueueImageBarriers(image_barriers);
 	auto command = command_buffer.Handle();
 	command.copyBufferToImage(buffer, backing.image, vk::ImageLayout::eTransferDstOptimal,
 	                          static_cast<uint32_t>(copies.size()), copies.data());
-	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-	command_buffer.QueueBufferBarrier(buffer_barrier);
+	if (!from_tiler_fresh) {
+		buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+		buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+		buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		buffer_barrier.dstAccessMask =
+		    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+		command_buffer.QueueBufferBarrier(buffer_barrier);
+	}
 }
 
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
