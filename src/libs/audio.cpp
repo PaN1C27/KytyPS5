@@ -547,8 +547,13 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 
 	static const bool enable_audio_mmcss = [] {
 		const char* env = std::getenv("KYTY_AUDIO_MMCSS");
-		return env == nullptr || std::strcmp(env, "0") != 0;
+		return env != nullptr && std::strcmp(env, "1") == 0;
 	}();
+	thread_local const bool audio_placed = [] {
+		Common::Thread::BindAudioToPerformanceCores();
+		return true;
+	}();
+	(void)audio_placed;
 	thread_local Common::Thread::MmcssGuard audio_mmcss(
 	    enable_audio_mmcss ? "Pro Audio" : nullptr, true);
 

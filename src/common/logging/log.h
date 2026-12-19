@@ -11,12 +11,14 @@ namespace Log {
 
 void Initialize();
 void Flush();
+void EnterDirectMode() noexcept;
+void EmergencyFlush();
 
 struct Lifecycle {
 	static constexpr const char* name               = "Log";
 	static constexpr auto        initialize         = Log::Initialize;
 	static constexpr auto        shutdown           = Log::Flush;
-	static constexpr auto        emergency_shutdown = Log::Flush;
+	static constexpr auto        emergency_shutdown = Log::EmergencyFlush;
 };
 
 // Set by LoadExec for the program it starts, which continues the log file of the one it replaces

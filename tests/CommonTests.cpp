@@ -28,6 +28,10 @@
 #include <tuple>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -324,6 +328,26 @@ TEST(Thread, MmcssGuardAndEfficiencyCoreHintSmoke) {
 	SUCCEED();
 }
 
+TEST(Thread, AudioPcoreAndFtzDazGuardRestoresMxcsr) {
+	Common::InitializeThreads();
+	std::thread([] {
+		Common::Thread::BindAudioToPerformanceCores();
+#if defined(__x86_64__) || defined(_M_X64)
+		constexpr unsigned int kFtzDaz = 0x8040u;
+		const unsigned int     before  = _mm_getcsr() & ~kFtzDaz;
+		_mm_setcsr(before);
+		{
+			Common::Thread::ScopedFtzDazGuard guard;
+			EXPECT_EQ(_mm_getcsr() & kFtzDaz, kFtzDaz);
+		}
+		EXPECT_EQ(_mm_getcsr(), before);
+		Common::Thread::EnableCurrentThreadFtzDaz();
+		EXPECT_EQ(_mm_getcsr() & kFtzDaz, kFtzDaz);
+		_mm_setcsr(before);
+#endif
+	}).join();
+}
+
 std::string ReadAll(const std::filesystem::path& path) {
 	std::ifstream file(path, std::ios::binary);
 	return {std::istreambuf_iterator<char>(file), {}};
@@ -367,6 +391,61 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 		    std::error_code ec;
 		    std::filesystem::remove_all(dir, ec);
 		    std::_Exit(file_ok && console_ok && silent_ok ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
+TEST(Log, AsyncLoggerDrainsInOrderAndSupportsDirectMode) {
+	EXPECT_EXIT(
+	    {
+		    const auto dir =
+		        std::filesystem::temp_directory_path() /
+		        ("kyty_async_log_test_" +
+		         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+		    std::filesystem::create_directories(dir);
+		    const auto log_file = dir / "async.txt";
+
+		    Config::Initialize();
+		    Config::ConfigOptions options;
+		    options.printf_direction   = Config::LogDirection::File;
+		    options.printf_output_file = log_file;
+		    Config::Load(options);
+		    Log::Initialize();
+
+		    constexpr int            kThreads  = 4;
+		    constexpr int            kPerTh    = 50;
+		    std::vector<std::thread> writers;
+		    writers.reserve(kThreads);
+		    for (int t = 0; t < kThreads; ++t) {
+			    writers.emplace_back([t] {
+				    for (int i = 0; i < kPerTh; ++i) {
+					    Log::Printf({}, "T%d_%02d\n", t, i);
+				    }
+			    });
+		    }
+		    for (auto& w: writers) {
+			    w.join();
+		    }
+		    Log::Flush();
+
+		    Log::EnterDirectMode();
+		    Log::Write({}, "DIRECT_TAIL\n");
+		    Log::Flush();
+
+		    const std::string content = ReadAll(log_file);
+		    bool              all_ok  = content.find("DIRECT_TAIL\n") != std::string::npos;
+		    for (int t = 0; t < kThreads && all_ok; ++t) {
+			    for (int i = 0; i < kPerTh && all_ok; ++i) {
+				    char needle[32];
+				    std::snprintf(needle, sizeof(needle), "T%d_%02d\n", t, i);
+				    if (content.find(needle) == std::string::npos) {
+					    all_ok = false;
+				    }
+			    }
+		    }
+		    std::error_code ec;
+		    std::filesystem::remove_all(dir, ec);
+		    std::_Exit(all_ok ? 0 : 1);
 	    },
 	    testing::ExitedWithCode(0), "");
 }

@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/lowLatency.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
@@ -31,6 +32,8 @@ using Peak    = Common::DebugCounters::Peak;
 
 constexpr auto   REFRESH_INTERVAL  = std::chrono::seconds(1);
 constexpr size_t FRAME_HISTORY     = 120;
+constexpr size_t SMOOTH_BUCKETS    = 48; // 48 * 250 ms = 12.0 s smoothed window
+constexpr auto   SMOOTH_BUCKET_DUR = std::chrono::milliseconds(250);
 constexpr float  FRAME_GRAPH_MS    = 50.0f;
 constexpr float  FRAME_TIME_GOOD   = 17.5f;
 constexpr float  FRAME_TIME_MEDIUM = 34.0f;
@@ -79,6 +82,28 @@ struct FrameWindow {
 	float                            average_ms = 0.0f;
 	std::array<Hitch, HITCH_HISTORY> hitches {};
 	size_t                           next_hitch = 0;
+	std::array<float, SMOOTH_BUCKETS> smooth_ms {};
+	size_t                            smooth_next         = 0;
+	size_t                            smooth_count        = 0;
+	Clock::time_point                 smooth_bucket_start = {};
+	float                             smooth_bucket_sum   = 0.0f;
+	uint32_t                          smooth_bucket_n     = 0;
+
+	void RecordSmoothBucket(Clock::time_point now, float ms) {
+		if (smooth_bucket_start == Clock::time_point {}) {
+			smooth_bucket_start = now;
+		}
+		if (now - smooth_bucket_start >= SMOOTH_BUCKET_DUR && smooth_bucket_n > 0) {
+			smooth_ms[smooth_next] = smooth_bucket_sum / static_cast<float>(smooth_bucket_n);
+			smooth_next            = (smooth_next + 1) % SMOOTH_BUCKETS;
+			smooth_count           = std::min(smooth_count + 1, SMOOTH_BUCKETS);
+			smooth_bucket_sum      = 0.0f;
+			smooth_bucket_n        = 0;
+			smooth_bucket_start    = now;
+		}
+		smooth_bucket_sum += ms;
+		++smooth_bucket_n;
+	}
 
 	void Record(Clock::time_point now, const CounterTotals& totals) {
 		if (window_start == Clock::time_point {}) {
@@ -90,6 +115,7 @@ struct FrameWindow {
 			next               = (next + 1) % FRAME_HISTORY;
 			count              = std::min(count + 1, FRAME_HISTORY);
 			max_ms             = std::max(max_ms, ms);
+			RecordSmoothBucket(now, ms);
 			if (average_ms > 0.0f && ms > 50.0f && ms >= 2.0f * average_ms) {
 				auto& hitch = hitches[next_hitch];
 				hitch.time  = now;
@@ -139,6 +165,12 @@ struct Snapshot {
 	uint32_t                                                   heap_count = 0;
 	std::array<float, FRAME_HISTORY>                           history {};
 	size_t                                                     history_count = 0;
+	std::array<float, SMOOTH_BUCKETS>                          smooth_history {};
+	size_t                                                     smooth_count = 0;
+	std::optional<uint64_t>                                    low_latency_gpu_busy;
+	bool                                                       low_latency_cpu_paused = false;
+	std::string                                                limiter_label          = "n/a";
+	ImU32                                                      limiter_color          = NEUTRAL;
 	Clock::time_point                                          sample_time {};
 	LibKernel::Memory::DebugStats                              guest_memory;
 };
@@ -286,8 +318,9 @@ bool BeginSection(const char* title) {
 	return ImGui::BeginTable(title, 2, TABLE_FLAGS);
 }
 
-void DrawFrameGraph(const std::array<float, FRAME_HISTORY>& history, size_t count, float width,
-                    float height) {
+void DrawFrameGraph(const std::array<float, FRAME_HISTORY>& history, size_t count,
+                    const std::array<float, SMOOTH_BUCKETS>& smooth, size_t smooth_count,
+                    float width, float height) {
 	const ImVec2 origin = ImGui::GetCursorScreenPos();
 	auto*        draw   = ImGui::GetWindowDrawList();
 	draw->AddRectFilled(origin, {origin.x + width, origin.y + height}, IM_COL32(0, 0, 0, 90));
@@ -303,9 +336,55 @@ void DrawFrameGraph(const std::array<float, FRAME_HISTORY>& history, size_t coun
 		const float ms = history[i];
 		const float x  = origin.x + width - static_cast<float>(count - i) * bar;
 		draw->AddRectFilled({x, y_of(ms)}, {x + std::max(bar - 1.0f, 1.0f), origin.y + height},
-		                    FrameTimeColor(ms));
+		                    (FrameTimeColor(ms) & 0x00ffffffu) | 0x99000000u);
+	}
+	if (smooth_count >= 2) {
+		const float step = width / static_cast<float>(SMOOTH_BUCKETS - 1);
+		for (size_t i = 1; i < smooth_count; i++) {
+			const float x0 = origin.x + width - static_cast<float>(smooth_count - i) * step;
+			const float x1 = origin.x + width - static_cast<float>(smooth_count - 1 - i) * step;
+			draw->AddLine({x0, y_of(smooth[i - 1])}, {x1, y_of(smooth[i])},
+			              FrameTimeColor(smooth[i]), 2.0f);
+		}
 	}
 	ImGui::Dummy({width, height});
+}
+
+std::pair<std::string, ImU32> ClassifyLimiter(const Snapshot& shown, double window_seconds) {
+	const uint64_t compiled =
+	    shown.deltas[static_cast<size_t>(Counter::ShadersCompiled)] +
+	    shown.deltas[static_cast<size_t>(Counter::PipelinesCreated)];
+	const double compile_ms =
+	    static_cast<double>(shown.deltas[static_cast<size_t>(Counter::ShaderCompileNs)] +
+	                        shown.deltas[static_cast<size_t>(Counter::PipelineCreateNs)]) /
+	    1e6;
+	if (compiled > 0 && window_seconds > 0.0 && compile_ms >= window_seconds * 150.0) {
+		return {"Compiling shaders", MEDIUM};
+	}
+	if (shown.device_memory && shown.device_budget != 0 &&
+	    *shown.device_memory >= (shown.device_budget / 100) * 95) {
+		return {"VRAM pressure", BAD};
+	}
+	if (shown.host.memory_pressure == Common::MemoryPressure::Critical) {
+		return {"RAM pressure", BAD};
+	}
+
+	const std::optional<double> gpu_busy =
+	    shown.low_latency_gpu_busy
+	        ? std::optional<double>(static_cast<double>(*shown.low_latency_gpu_busy))
+	        : shown.host.gpu_percent;
+	const double vblank = static_cast<double>(Config::GetVblankFrequency());
+	if (shown.fps > 0.0 && vblank > 0.0 && shown.fps >= vblank * 0.97 &&
+	    (!gpu_busy || *gpu_busy < 85.0)) {
+		return {"Capped", GOOD};
+	}
+	if (gpu_busy && *gpu_busy >= 88.0) {
+		return {"GPU", *gpu_busy >= 96.0 ? MEDIUM : GOOD};
+	}
+	if (shown.fps > 0.0 && gpu_busy && *gpu_busy < 85.0) {
+		return {shown.low_latency_cpu_paused ? "CPU / Sync (Reflex paused)" : "CPU / Sync", MEDIUM};
+	}
+	return {shown.fps > 0.0 ? "Balanced" : "Waiting", shown.fps > 0.0 ? GOOD : NEUTRAL};
 }
 
 const char* PressureName(Common::MemoryPressure pressure) {
@@ -502,6 +581,11 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	if (g_details.load(std::memory_order_acquire)) {
 		shown.guest_memory = LibKernel::Memory::GetDebugStats();
 	}
+	shown.low_latency_gpu_busy   = LowLatency::GetGpuBusyPercent();
+	shown.low_latency_cpu_paused = LowLatency::IsCpuBoundPaused();
+	const auto [lim_label, lim_color] = ClassifyLimiter(shown, seconds);
+	shown.limiter_label               = lim_label;
+	shown.limiter_color               = lim_color;
 }
 
 void DrawCompact(const Snapshot& shown) {
@@ -509,6 +593,7 @@ void DrawCompact(const Snapshot& shown) {
 		return;
 	}
 	const auto& host = shown.host;
+	Row("Limiter", shown.limiter_label, shown.limiter_color);
 	if (shown.max_frame_ms > 0.0) {
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
 	}
@@ -536,6 +621,7 @@ void DrawCompact(const Snapshot& shown) {
 void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 	const auto& host = shown.host;
 	if (BeginSection("Frames")) {
+		Row("Limiter", shown.limiter_label, shown.limiter_color);
 		if (shown.low_fps > 0.0) {
 			Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
 		}
@@ -617,6 +703,12 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 		Row("Device", GpuName(host, graphics));
 		Row("Utilization", Percent(host.gpu_percent),
 		    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
+		if (shown.low_latency_gpu_busy) {
+			Row("Reflex GPU busy",
+			    Fmt("%llu%%%s", static_cast<unsigned long long>(*shown.low_latency_gpu_busy),
+			        shown.low_latency_cpu_paused ? "  (sleep paused)" : ""),
+			    LevelColor(static_cast<double>(*shown.low_latency_gpu_busy), 88, 96));
+		}
 		if (host.gpu_renderer_percent || host.gpu_tiler_percent) {
 			Row("Renderer / tiler",
 			    Percent(host.gpu_renderer_percent) + " / " + Percent(host.gpu_tiler_percent));
@@ -805,6 +897,12 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				    frames.intervals_ms[(frames.next + FRAME_HISTORY - frames.count + i) %
 				                        FRAME_HISTORY];
 			}
+			shown.smooth_count = frames.smooth_count;
+			for (size_t i = 0; i < frames.smooth_count; i++) {
+				shown.smooth_history[i] =
+				    frames.smooth_ms[(frames.smooth_next + SMOOTH_BUCKETS - frames.smooth_count + i) %
+				                     SMOOTH_BUCKETS];
+			}
 			if (frames.window_start == Clock::time_point {}) {
 				frames.window_start = now;
 			}
@@ -861,8 +959,8 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		} else {
 			ImGui::TextDisabled("Waiting for frames");
 		}
-		DrawFrameGraph(shown.history, shown.history_count, (details ? 330.0f : 260.0f) * scale,
-		               46.0f * scale);
+		DrawFrameGraph(shown.history, shown.history_count, shown.smooth_history, shown.smooth_count,
+		               (details ? 330.0f : 260.0f) * scale, 46.0f * scale);
 		if (details) {
 			// Three columns keep the detailed panel within a 720p window.
 			if (ImGui::BeginTable("##details", 3, TABLE_FLAGS)) {

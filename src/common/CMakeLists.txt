@@ -12,6 +12,7 @@ endif()
 
 add_library(common STATIC ${common_src} ${common_headers})
 kyty_apply_thin_lto(common)
+kyty_apply_pgo(common)
 
 set(localization_dir "${PROJECT_SOURCE_DIR}/assets/localization")
 file(GLOB localization_catalogs CONFIGURE_DEPENDS "${localization_dir}/*.json")

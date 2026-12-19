@@ -102,6 +102,10 @@ void GraphicContext::LogDeviceFaultInfo() {
 	if (m_fault_logged.exchange(true, std::memory_order_acq_rel)) {
 		return;
 	}
+	Log::EnterDirectMode();
+	struct AftermathWaitGuard {
+		~AftermathWaitGuard() { Aftermath::WaitForCrashDump(); }
+	} aftermath_guard;
 
 	if (device_fault_enabled && device != nullptr &&
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT != nullptr) {
@@ -252,8 +256,6 @@ void GraphicContext::LogDeviceFaultInfo() {
 			Log::WriteToConsoleAndLog(fmt::format("    {}\n", format_checkpoint(seq)));
 		}
 	}
-
-	Aftermath::WaitForCrashDump();
 }
 
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {

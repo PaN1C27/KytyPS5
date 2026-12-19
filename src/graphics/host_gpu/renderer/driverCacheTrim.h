@@ -20,7 +20,9 @@ public:
 	void Start(uint32_t vendor_id);
 	void Stop();
 
-	static void NotifyPipelineCompiled() noexcept;
+	static void   NotifyPipelineCompiled() noexcept;
+	static void   NotifyPressureOrLongWait() noexcept;
+	static size_t TrimNowForWarmup() noexcept;
 
 private:
 	std::jthread m_thread;

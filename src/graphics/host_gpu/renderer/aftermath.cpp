@@ -48,6 +48,7 @@ using GetCrashDumpStatusFn   = uint32_t(WINAPI*)(uint32_t* out_status);
 std::once_flag        g_init_once;
 std::atomic<bool>     g_enabled {false};
 std::atomic<bool>     g_dump_written {false};
+std::atomic<bool>     g_wait_done {false};
 std::atomic<uint32_t> g_dump_seq {0};
 std::filesystem::path g_dump_dir;
 GetCrashDumpStatusFn  g_get_status = nullptr;
@@ -140,6 +141,9 @@ void InitializeBeforeDeviceCreate(uint32_t vendor_id) {
 void WaitForCrashDump() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (!g_enabled.load(std::memory_order_acquire)) {
+		return;
+	}
+	if (g_wait_done.exchange(true, std::memory_order_acq_rel)) {
 		return;
 	}
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
