@@ -14,12 +14,20 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <span>
 #include <string>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics {
 namespace {
@@ -45,6 +53,43 @@ constexpr auto BuildInput = vk::BufferUsageFlagBits::eAccelerationStructureBuild
 constexpr auto BlasFlags  = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
                             vk::BuildAccelerationStructureFlagBitsKHR::eAllowUpdate;
 constexpr auto ReshapedBlasFlags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild;
+
+vk::BuildAccelerationStructureFlagsKHR StaticBlasFlags(bool allow_compaction) {
+	return allow_compaction
+	           ? (BlasFlags | vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction)
+	           : BlasFlags;
+}
+
+bool DetectWineHost() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+#else
+	return false;
+#endif
+}
+
+bool ShouldEnableBlasCompaction() {
+	if (const char* env = std::getenv("KYTY_RT_COMPACT"); env != nullptr && env[0] != '\0') {
+		std::string val(env);
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+			val.erase(val.begin());
+		}
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+			val.pop_back();
+		}
+		for (char& ch: val) {
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		if (val == "0" || val == "off" || val == "false" || val == "no") {
+			return false;
+		}
+		if (val == "1" || val == "on" || val == "true" || val == "yes") {
+			return true;
+		}
+	}
+	return !DetectWineHost();
+}
 
 uint32_t ReshapedCapacity(uint32_t count, uint32_t existing) {
 	if (existing >= count && existing >= 64u) {
@@ -252,10 +297,11 @@ RayTracing::RayTracing(RenderContext& context)
 	                                        "create BVH walk pipeline");
 	m_pipeline      = CreateComputePipeline(m_graphics.device, GPU_BVH_MIRROR_SPV, m_layout,
 	                                        "create BVH mirror pipeline");
+	m_compaction_enabled = ShouldEnableBlasCompaction();
 	if (const char* diag = std::getenv("KYTY_RT_DIAG");
 	    diag != nullptr && diag[0] != '\0' && std::strcmp(diag, "0") != 0) {
 		m_diag_enabled = true;
-		LOGF("KYTY_RT_DIAG: enabled\n");
+		LOGF("KYTY_RT_DIAG: enabled (blas_compaction=%s)\n", m_compaction_enabled ? "on" : "off");
 	}
 	m_context.RegisterRayTracing(this);
 }
@@ -266,6 +312,12 @@ RayTracing::~RayTracing() {
 	}
 	m_context.UnregisterRayTracing(this);
 	const auto device = m_graphics.device;
+	for (auto& batch: m_compact_batches) {
+		if (batch.pool != nullptr) {
+			device.destroyQueryPool(batch.pool, nullptr);
+			batch.pool = nullptr;
+		}
+	}
 	for (const auto& pair: m_pairs) {
 		device.destroyAccelerationStructureKHR(pair.structure.handle, nullptr);
 	}
@@ -317,10 +369,13 @@ void RayTracing::Create(Structure& structure,
 	structure.address        = m_graphics.device.getAccelerationStructureAddressKHR(&address);
 	structure.build_scratch  = sizes.buildScratchSize;
 	structure.update_scratch = sizes.updateScratchSize;
+	structure.allocated_size = structure.buffer->Size();
+	structure.as_size        = sizes.accelerationStructureSize;
 	structure.build_flags    = flags;
 	structure.capacity       = capacities.empty() ? 0u : capacities[0];
 	structure.capacity2      = capacities.size() > 1 ? capacities[1] : 0u;
 	structure.geometry_count = static_cast<uint32_t>(geometries.size());
+	structure.compacted      = false;
 }
 
 // Retired buffers and structures outlive the commands recorded so far.
@@ -338,10 +393,13 @@ void RayTracing::Retire(Structure& structure) {
 		});
 		structure.handle         = nullptr;
 		structure.address        = 0;
+		structure.allocated_size = 0;
+		structure.as_size        = 0;
 		structure.build_flags    = {};
 		structure.capacity       = 0;
 		structure.capacity2      = 0;
 		structure.geometry_count = 0;
+		structure.compacted      = false;
 	}
 }
 
@@ -408,6 +466,12 @@ void RayTracing::LogDiagSummary(const char* tag) const {
 	     m_diag.inv_used_ps_absent, m_diag.inv_used_ps_malformed, m_diag.inv_used_links_mismatch,
 	     m_diag.inv_used_topo_mismatch, m_diag.inv_used_geom_mismatch, m_diag.inv_used_geom_unknown,
 	     m_diag.inv_unmirrorable_or_tlas_absent);
+	const double from_mb = static_cast<double>(m_diag.blas_compacted_from_bytes) / (1024.0 * 1024.0);
+	const double to_mb   = static_cast<double>(m_diag.blas_compacted_to_bytes) / (1024.0 * 1024.0);
+	LOGF("KYTY_RT_DIAG[%s] compaction: enabled=%u queries=%" PRIu64 " compacted=%" PRIu64
+	     " saved=%.2f MB (from %.2f MB to %.2f MB)\n",
+	     tag, m_compaction_enabled ? 1u : 0u, m_diag.blas_compaction_queries,
+	     m_diag.blas_compactions, from_mb - to_mb, from_mb, to_mb);
 }
 
 void RayTracing::DrainMemoryWrites() {
@@ -492,9 +556,93 @@ void RayTracing::Collect() {
 			continue;
 		}
 		if (!m_scheduler.IsFree(area.tick)) {
-			return;
+			break;
 		}
 		Apply(area);
+	}
+	CollectCompactions();
+}
+
+bool RayTracing::IsPairCompactionEligible(const Pair& pair, uint64_t update_serial,
+                                          vk::AccelerationStructureKHR src_handle) const {
+	if (src_handle == nullptr || pair.structure.handle != src_handle ||
+	    pair.update_serial != update_serial || !pair.built || pair.structure.compacted ||
+	    pair.dynamic || pair.reshaped || !pair.geometry_known) {
+		return false;
+	}
+	if (pair.trinity) {
+		return !pair.dirty && !pair.malformed && pair.active && pair.walked && !pair.walking;
+	}
+	if (pair.blas >= m_blases.size()) {
+		return false;
+	}
+	const auto& blas = m_blases[pair.blas];
+	if (blas.dynamic || blas.reshaped || !blas.known || pair.topology != blas.topology) {
+		return false;
+	}
+	if ((pair.root & ~1u) == RootLink &&
+	    (pair.count != blas.end - blas.begin || pair.first != blas.begin)) {
+		return false;
+	}
+	return true;
+}
+
+bool RayTracing::HasEligibleReadyCompactions() const {
+	for (const auto& rc: m_ready_compactions) {
+		const auto it = m_pair_index.find({rc.blas_address, rc.root});
+		if (it != m_pair_index.end() &&
+		    IsPairCompactionEligible(m_pairs[it->second], rc.update_serial, rc.src_handle)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RayTracing::CollectCompactions() {
+	if (!m_compaction_enabled) {
+		return;
+	}
+	for (auto& batch: m_compact_batches) {
+		if (batch.tick == 0 || !m_scheduler.IsFree(batch.tick)) {
+			continue;
+		}
+		batch.tick = 0;
+		if (batch.entries.empty() || batch.pool == nullptr) {
+			batch.entries.clear();
+			continue;
+		}
+		std::vector<uint64_t> sizes(batch.entries.size(), 0);
+		const auto            res = m_graphics.device.getQueryPoolResults(
+            batch.pool, 0, static_cast<uint32_t>(batch.entries.size()),
+            sizes.size() * sizeof(uint64_t), sizes.data(), sizeof(uint64_t),
+            vk::QueryResultFlagBits::e64);
+		if (res == vk::Result::eSuccess) {
+			for (size_t i = 0; i < batch.entries.size(); ++i) {
+				const auto& entry = batch.entries[i];
+				const auto  it    = m_pair_index.find({entry.blas_address, entry.root});
+				if (it == m_pair_index.end()) {
+					continue;
+				}
+				const auto& pair = m_pairs[it->second];
+				if (!IsPairCompactionEligible(pair, entry.update_serial, entry.src_handle)) {
+					continue;
+				}
+				const uint64_t compacted_size  = sizes[i];
+				const uint64_t compacted_alloc = Common::AlignUp(compacted_size, 256ull);
+				if (compacted_size > 0 && compacted_size < pair.structure.as_size &&
+				    compacted_alloc + MinCompactableBytes <= pair.structure.allocated_size &&
+				    compacted_alloc * 10ull <= pair.structure.allocated_size * 9ull) {
+					m_ready_compactions.push_back({
+					    .blas_address   = entry.blas_address,
+					    .root           = entry.root,
+					    .update_serial  = entry.update_serial,
+					    .src_handle     = entry.src_handle,
+					    .compacted_size = compacted_size,
+					});
+				}
+			}
+		}
+		batch.entries.clear();
 	}
 }
 
@@ -1002,7 +1150,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	    top_it != m_tlases.end() && top_it->second.trinity && top_it->second.byte_size != 0 &&
 	    !top_it->second.dirty && top_it->second.last_valid && m_last_prepared_tlas == tlas &&
 	    m_last_prepared_state != 0 && m_state != nullptr &&
-	    m_last_prepared_state == m_state->BufferDeviceAddress() && !m_last_had_pending) {
+	    m_last_prepared_state == m_state->BufferDeviceAddress() && !m_last_had_pending &&
+	    !HasEligibleReadyCompactions()) {
 		const bool any_dirty_or_unready = std::ranges::any_of(m_pairs, [](const Pair& p) {
 			if (!p.trinity || !p.active) {
 				return false;
@@ -1043,6 +1192,72 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		m_next_area = (m_next_area + 1) % Areas;
 	}
 	const auto serial = ++m_serial;
+
+	struct PendingCopy {
+		vk::AccelerationStructureKHR src = nullptr;
+		vk::AccelerationStructureKHR dst = nullptr;
+	};
+	std::vector<PendingCopy> pending_copies;
+	std::vector<Structure>   retired_compacted_sources;
+	if (m_compaction_enabled && !m_ready_compactions.empty()) {
+		std::vector<ReadyCompaction> remaining;
+		remaining.reserve(m_ready_compactions.size());
+		for (const auto& rc: m_ready_compactions) {
+			const auto it = m_pair_index.find({rc.blas_address, rc.root});
+			if (it == m_pair_index.end()) {
+				continue;
+			}
+			auto& pair = m_pairs[it->second];
+			if (!IsPairCompactionEligible(pair, rc.update_serial, rc.src_handle)) {
+				continue;
+			}
+			if (pending_copies.size() >= MaxCompactionsPerPrepare) {
+				remaining.push_back(rc);
+				continue;
+			}
+			const uint64_t compacted_alloc = Common::AlignUp(rc.compacted_size, 256ull);
+			auto           dst_buffer      = std::make_unique<Buffer>(
+                m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+                vk::BufferUsageFlagBits::eAccelerationStructureStorageKHR |
+                    vk::BufferUsageFlagBits::eShaderDeviceAddress,
+                compacted_alloc);
+			vk::AccelerationStructureCreateInfoKHR create {};
+			create.buffer = dst_buffer->Handle();
+			create.offset = 0;
+			create.size   = rc.compacted_size;
+			create.type   = vk::AccelerationStructureTypeKHR::eBottomLevel;
+			vk::AccelerationStructureKHR dst_handle = nullptr;
+			RequireVulkanSuccess(
+			    m_graphics.device.createAccelerationStructureKHR(&create, nullptr, &dst_handle),
+			    "create compacted BLAS");
+			const vk::AccelerationStructureDeviceAddressInfoKHR addr_info {.accelerationStructure =
+			                                                                   dst_handle};
+			const auto dst_addr = m_graphics.device.getAccelerationStructureAddressKHR(&addr_info);
+
+			Structure      old_structure = std::move(pair.structure);
+			const uint64_t old_alloc     = old_structure.allocated_size;
+			pair.structure.buffer        = std::move(dst_buffer);
+			pair.structure.handle        = dst_handle;
+			pair.structure.address       = dst_addr;
+			pair.structure.build_scratch = old_structure.build_scratch;
+			pair.structure.update_scratch = old_structure.update_scratch;
+			pair.structure.allocated_size = compacted_alloc;
+			pair.structure.as_size        = rc.compacted_size;
+			pair.structure.build_flags    = old_structure.build_flags;
+			pair.structure.capacity       = old_structure.capacity;
+			pair.structure.capacity2      = old_structure.capacity2;
+			pair.structure.geometry_count = old_structure.geometry_count;
+			pair.structure.compacted      = true;
+
+			pending_copies.push_back({old_structure.handle, dst_handle});
+			retired_compacted_sources.push_back(std::move(old_structure));
+			++m_diag.blas_compactions;
+			m_diag.blas_compacted_from_bytes += old_alloc;
+			m_diag.blas_compacted_to_bytes += compacted_alloc;
+			m_last_prepared_tlas = 0;
+		}
+		m_ready_compactions = std::move(remaining);
+	}
 
 	auto& top = m_tlases[tlas];
 	top.used  = true;
@@ -1087,6 +1302,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	std::vector<GpuPair>                 pairs(m_pairs.size());
 	std::vector<std::array<uint32_t, 2>> trinity_tri_chunks;
 	std::vector<std::array<uint32_t, 2>> box_chunks;
+	std::vector<CompactPending>          new_compact_queries;
 	area.walks.clear();
 	area.walk_is_inline.clear();
 	area.verified.clear();
@@ -1287,12 +1503,16 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			    (has_tracked_range && !pair.dirty &&
 			     ((ready && pair.built && pair.geometry_known) || empty)) ||
 			    pending_clean;
-			const bool rebuild = ready && !pair.built;
-			const bool update =
-			    ready && !rebuild && !clean &&
+			const bool want_update =
+			    ready && pair.built && !clean &&
 			    (pair.dynamic || (!pair.geometry_known && m_applied >= pair.update_serial));
-			const uint32_t geo_count = pair.nonopaque_count > 0 ? 2u : 1u;
-			if (rebuild && (pair.structure.build_flags != BlasFlags ||
+			const bool rebuild =
+			    ready && (!pair.built || (want_update && pair.structure.compacted));
+			const bool     update        = want_update && !rebuild;
+			const uint32_t geo_count     = pair.nonopaque_count > 0 ? 2u : 1u;
+			const auto     desired_flags = StaticBlasFlags(m_compaction_enabled && !pair.dynamic);
+			if (rebuild && (pair.structure.compacted ||
+			                pair.structure.build_flags != desired_flags ||
 			                pair.structure.geometry_count != geo_count ||
 			                pair.structure.capacity < pair.opaque_count ||
 			                pair.structure.capacity2 < pair.nonopaque_count)) {
@@ -1303,7 +1523,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				const std::array<uint32_t, 2> create_counts {pair.opaque_count,
 				                                             pair.nonopaque_count};
 				Create(pair.structure, std::span {create_geos.data(), geo_count},
-				       vk::AccelerationStructureTypeKHR::eBottomLevel, BlasFlags,
+				       vk::AccelerationStructureTypeKHR::eBottomLevel, desired_flags,
 				       std::span {create_counts.data(), geo_count});
 			}
 			vk::DeviceAddress tri_write_addr = 0;
@@ -1311,7 +1531,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				pair.built          = true;
 				pair.update_serial  = serial;
 				pair.geometry_known = false;
-				tri_write_addr      = pair.triangles->BufferDeviceAddress();
+				if (rebuild) {
+					pair.compaction_queried = false;
+				}
+				tri_write_addr           = pair.triangles->BufferDeviceAddress();
 				const size_t first_geo   = geometries.size();
 				const size_t first_range = ranges.size();
 				geometries.push_back(TriangleGeometry(tri_write_addr, pair.opaque_count, true));
@@ -1339,6 +1562,18 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 				                                m_scratch_alignment);
 				builds.push_back(info);
 				range_pointers.push_back(&ranges[first_range]);
+				if (m_compaction_enabled && readback && !update && !pair.dynamic &&
+				    !pair.reshaped && !pair.structure.compacted && !pair.compaction_queried &&
+				    (pair.structure.build_flags &
+				     vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction) &&
+				    pair.structure.allocated_size >= MinCompactableBytes) {
+					new_compact_queries.push_back({
+					    .blas_address  = pair.blas_address,
+					    .root          = pair.root,
+					    .update_serial = serial,
+					    .src_handle    = pair.structure.handle,
+					});
+				}
 				if (m_diag_enabled) {
 					if (update) {
 						++m_diag.blas_updates;
@@ -1402,27 +1637,37 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		const bool ready   = current && pair.count != 0 && pair.first >= blas.begin &&
 		                     pair.first - blas.begin + uint64_t {pair.count} <= blas.capacity &&
 		                     pair.first < (1u << 24);
-		const bool rebuild = ready && (!pair.built || (whole && blas.reshaped));
-		const bool update =
-		    ready && !rebuild &&
+		const bool want_update =
+		    ready && pair.built && !(whole && blas.reshaped) &&
 		    (blas.dynamic || (!pair.geometry_known && m_applied >= pair.update_serial));
-		if (rebuild && pair.structure.capacity < pair.count) {
+		const bool rebuild =
+		    ready && (!pair.built || (whole && blas.reshaped) ||
+		              (want_update && pair.structure.compacted));
+		const bool update = want_update && !rebuild;
+		const auto desired_flags =
+		    StaticBlasFlags(m_compaction_enabled && !blas.dynamic && !blas.reshaped);
+		if (rebuild && (pair.structure.compacted ||
+		                pair.structure.build_flags != desired_flags ||
+		                pair.structure.capacity < pair.count)) {
 			const auto geo = TriangleGeometry(0, pair.count, false);
 			Create(pair.structure, std::span {&geo, 1},
-			       vk::AccelerationStructureTypeKHR::eBottomLevel, BlasFlags,
+			       vk::AccelerationStructureTypeKHR::eBottomLevel, desired_flags,
 			       std::span {&pair.count, 1});
 		}
 		if (rebuild || update) {
-			pair.built                  = true;
-			pair.update_serial          = serial;
-			pair.geometry_known         = false;
+			pair.built          = true;
+			pair.update_serial  = serial;
+			pair.geometry_known = false;
+			if (rebuild) {
+				pair.compaction_queried = false;
+			}
 			blases[pair.blas].triangles = blas.triangles->BufferDeviceAddress();
 			geometries.push_back(TriangleGeometry(blases[pair.blas].triangles +
 			                                          TriangleSize * (pair.first - blas.begin),
 			                                      pair.count, false));
 			vk::AccelerationStructureBuildGeometryInfoKHR info {};
 			info.type                      = vk::AccelerationStructureTypeKHR::eBottomLevel;
-			info.flags                     = BlasFlags;
+			info.flags                     = pair.structure.build_flags;
 			info.mode                      = update ? vk::BuildAccelerationStructureModeKHR::eUpdate
 			                                        : vk::BuildAccelerationStructureModeKHR::eBuild;
 			info.srcAccelerationStructure  = update ? pair.structure.handle : nullptr;
@@ -1436,6 +1681,18 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			builds.push_back(info);
 			ranges.push_back({pair.count, 0, 0, 0});
 			range_pointers.push_back(&ranges.back());
+			if (m_compaction_enabled && readback && !update && !blas.dynamic && !blas.reshaped &&
+			    !pair.structure.compacted && !pair.compaction_queried &&
+			    (pair.structure.build_flags &
+			     vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction) &&
+			    pair.structure.allocated_size >= MinCompactableBytes) {
+				new_compact_queries.push_back({
+				    .blas_address  = blas.address,
+				    .root          = pair.root,
+				    .update_serial = serial,
+				    .src_handle    = pair.structure.handle,
+				});
+			}
 		}
 		if (ready) {
 			area.verified.push_back(index);
@@ -1531,6 +1788,28 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	StageBarrier(command_buffer, Stage::eAllCommands, Access::eMemoryWrite,
 	             Stage::eTransfer | Stage::eComputeShader | Stage::eAccelerationStructureBuildKHR,
 	             Access::eMemoryRead | Access::eMemoryWrite);
+	if (!pending_copies.empty()) {
+		StageBarrier(command_buffer, Stage::eAccelerationStructureBuildKHR,
+		             Access::eAccelerationStructureWriteKHR, Stage::eAccelerationStructureBuildKHR,
+		             Access::eAccelerationStructureReadKHR);
+		const auto command = command_buffer.Handle();
+		for (const auto& cp: pending_copies) {
+			vk::CopyAccelerationStructureInfoKHR copy_info {};
+			copy_info.src  = cp.src;
+			copy_info.dst  = cp.dst;
+			copy_info.mode = vk::CopyAccelerationStructureModeKHR::eCompact;
+			command.copyAccelerationStructureKHR(&copy_info);
+		}
+		StageBarrier(command_buffer, Stage::eAccelerationStructureBuildKHR,
+		             Access::eAccelerationStructureWriteKHR,
+		             Stage::eAccelerationStructureBuildKHR | Stage::eComputeShader |
+		                 Stage::eAllGraphics,
+		             Access::eAccelerationStructureReadKHR);
+		for (auto& old_structure: retired_compacted_sources) {
+			Retire(old_structure);
+		}
+		retired_compacted_sources.clear();
+	}
 	const Context header {
 	    .valid     = 1,
 	    .structure = top.structure.address,
@@ -1630,6 +1909,46 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	             Stage::eAccelerationStructureBuildKHR,
 	             Access::eAccelerationStructureReadKHR | Access::eAccelerationStructureWriteKHR |
 	                 Access::eShaderRead);
+	if (m_compaction_enabled && !new_compact_queries.empty()) {
+		CompactBatch* free_batch = nullptr;
+		for (auto& batch: m_compact_batches) {
+			if (batch.tick == 0) {
+				free_batch = &batch;
+				break;
+			}
+		}
+		if (free_batch != nullptr) {
+			if (free_batch->pool == nullptr) {
+				vk::QueryPoolCreateInfo pool_info {};
+				pool_info.queryType  = vk::QueryType::eAccelerationStructureCompactedSizeKHR;
+				pool_info.queryCount = CompactBatchSlots;
+				RequireVulkanSuccess(
+				    m_graphics.device.createQueryPool(&pool_info, nullptr, &free_batch->pool),
+				    "create BLAS compaction query pool");
+			}
+			if (new_compact_queries.size() > CompactBatchSlots) {
+				new_compact_queries.resize(CompactBatchSlots);
+			}
+			std::vector<vk::AccelerationStructureKHR> query_handles;
+			query_handles.reserve(new_compact_queries.size());
+			for (const auto& entry: new_compact_queries) {
+				query_handles.push_back(entry.src_handle);
+				if (const auto pit = m_pair_index.find({entry.blas_address, entry.root});
+				    pit != m_pair_index.end()) {
+					m_pairs[pit->second].compaction_queried = true;
+				}
+			}
+			const auto command = command_buffer.Handle();
+			command.resetQueryPool(free_batch->pool, 0,
+			                       static_cast<uint32_t>(query_handles.size()));
+			command.writeAccelerationStructuresPropertiesKHR(
+			    static_cast<uint32_t>(query_handles.size()), query_handles.data(),
+			    vk::QueryType::eAccelerationStructureCompactedSizeKHR, free_batch->pool, 0);
+			free_batch->entries = std::move(new_compact_queries);
+			free_batch->tick    = m_scheduler.CurrentTick();
+			m_diag.blas_compaction_queries += free_batch->entries.size();
+		}
+	}
 
 	const auto instances = InstanceGeometry(parameters.instances);
 	vk::AccelerationStructureBuildGeometryInfoKHR info {};
@@ -1767,6 +2086,7 @@ void RayTracing::RunGarbageCollector() {
 		return;
 	}
 	m_last_prepared_tlas = 0;
+	m_ready_compactions.clear();
 	m_pairs.resize(live);
 
 	// Base BLASes left without pairs go too. The readbacks in flight, with the walks they carry,

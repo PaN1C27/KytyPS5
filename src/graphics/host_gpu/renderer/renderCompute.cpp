@@ -411,6 +411,26 @@ static bool HasBufferOrSharedWrites(const ShaderComputeInputInfo& input_info,
 	return bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage);
 }
 
+static void ClampComputeWorkGroupCounts(const GraphicContext& graphics, uint32_t& x, uint32_t& y,
+                                        uint32_t& z, uint64_t shader_hash) {
+	const auto&    limits    = graphics.GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
+	const uint32_t clamped_x = std::min(x, limits[0]);
+	const uint32_t clamped_y = std::min(y, limits[1]);
+	const uint32_t clamped_z = std::min(z, limits[2]);
+	if (clamped_x != x || clamped_y != y || clamped_z != z) {
+		static std::atomic<uint32_t> logged_clamps {0};
+		if (logged_clamps.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("GraphicsRenderCompute: clamping dispatch workgroups shader=0x%016" PRIx64
+			     " requested=%ux%ux%u clamped=%ux%ux%u limits=%ux%ux%u\n",
+			     shader_hash, x, y, z, clamped_x, clamped_y, clamped_z, limits[0], limits[1],
+			     limits[2]);
+		}
+		x = clamped_x;
+		y = clamped_y;
+		z = clamped_z;
+	}
+}
+
 void RenderExecutor::FlushPendingIndirectDispatches(const CommandBuffer& buffer) {
 	if (m_pending_indirect_dispatches.empty()) {
 		return;
@@ -453,15 +473,25 @@ void RenderExecutor::FlushPendingIndirectDispatches(const CommandBuffer& buffer)
 	struct DispatchThreadBatchParams {
 		uint64_t entries_address;
 		uint32_t count;
-		uint32_t reserved;
+		uint32_t max_x;
+		uint32_t max_y;
+		uint32_t max_z;
+		uint32_t reserved0;
+		uint32_t reserved1;
 	};
-	static_assert(sizeof(DispatchThreadBatchParams) == 16);
+	static_assert(sizeof(DispatchThreadBatchParams) == 32);
 
 	buffer.EndRendering();
+	const auto& max_workgroups =
+	    graphics.GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
 	const DispatchThreadBatchParams params {
 	    .entries_address = entries_address,
 	    .count           = count,
-	    .reserved        = 0,
+	    .max_x           = max_workgroups[0],
+	    .max_y           = max_workgroups[1],
+	    .max_z           = max_workgroups[2],
+	    .reserved0       = 0,
+	    .reserved1       = 0,
 	};
 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_dispatch_threads_pipeline);
 	buffer.StateHandle().pushConstants(m_dispatch_threads_pipeline_layout,
@@ -476,17 +506,18 @@ void RenderExecutor::FlushPendingIndirectDispatches(const CommandBuffer& buffer)
 		min_offset = std::min(min_offset, d.indirect_offset);
 		max_end    = std::max(max_end, d.indirect_offset + sizeof(vk::DispatchIndirectCommand));
 	}
-	vk::BufferMemoryBarrier indirect_barrier {};
-	indirect_barrier.srcAccessMask       = vk::AccessFlagBits::eShaderWrite;
-	indirect_barrier.dstAccessMask       = vk::AccessFlagBits::eIndirectCommandRead;
+	vk::BufferMemoryBarrier2 indirect_barrier {};
+	indirect_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+	indirect_barrier.srcAccessMask       = vk::AccessFlagBits2::eShaderWrite;
+	indirect_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eDrawIndirect;
+	indirect_barrier.dstAccessMask       = vk::AccessFlagBits2::eIndirectCommandRead;
 	indirect_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	indirect_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	indirect_barrier.buffer              = m_indirect_dispatch_buffer->Handle();
 	indirect_barrier.offset              = min_offset;
 	indirect_barrier.size                = max_end - min_offset;
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                          vk::PipelineStageFlagBits::eDrawIndirect, vk::DependencyFlags {}, 0,
-	                          nullptr, 1, &indirect_barrier, 0, nullptr);
+	buffer.QueueBufferBarrier(indirect_barrier);
+	buffer.FlushBarriers();
 
 	const uint64_t current_tick = scheduler.CurrentTick();
 	const auto     indirect_handle = m_indirect_dispatch_buffer->Handle();
@@ -734,6 +765,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_y = input_info.workgroup_counts[1];
 		thread_group_z = input_info.workgroup_counts[2];
 	}
+	ClampComputeWorkGroupCounts(m_context.GetGraphics(), thread_group_x, thread_group_y,
+	                            thread_group_z, program.shader_hash);
+	input_info.workgroup_counts[0] = thread_group_x;
+	input_info.workgroup_counts[1] = thread_group_y;
+	input_info.workgroup_counts[2] = thread_group_z;
 
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -942,6 +978,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 	}
 	if (cpu_known) {
+		ClampComputeWorkGroupCounts(m_context.GetGraphics(), input_info.workgroup_counts[0],
+		                            input_info.workgroup_counts[1], input_info.workgroup_counts[2],
+		                            program.shader_hash);
 		FlushPendingIndirectDispatches(buffer);
 		buffer.EndRendering();
 		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -1026,7 +1065,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (use_thread_dimensions) {
 		auto& graphics = m_context.GetGraphics();
 		if (m_dispatch_threads_pipeline == nullptr) {
-			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 16u};
+			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 32u};
 			vk::PipelineLayoutCreateInfo layout_info {};
 			layout_info.pushConstantRangeCount = 1;
 			layout_info.pPushConstantRanges    = &push;

@@ -59,8 +59,12 @@ public:
 private:
 	friend struct RayTracingTestAccess;
 
-	static constexpr uint32_t Areas       = 8;
-	static constexpr uint32_t EvictFrames = 512;
+	static constexpr uint32_t Areas                    = 8;
+	static constexpr uint32_t EvictFrames              = 512;
+	static constexpr uint32_t CompactBatches           = 4;
+	static constexpr uint32_t CompactBatchSlots        = 64;
+	static constexpr uint32_t MaxCompactionsPerPrepare = 16;
+	static constexpr uint64_t MinCompactableBytes      = 4096;
 
 	struct Structure {
 		std::unique_ptr<Buffer>                buffer;
@@ -68,10 +72,13 @@ private:
 		vk::DeviceAddress                      address        = 0;
 		vk::DeviceSize                         build_scratch  = 0;
 		vk::DeviceSize                         update_scratch = 0;
+		vk::DeviceSize                         allocated_size = 0;
+		vk::DeviceSize                         as_size        = 0;
 		vk::BuildAccelerationStructureFlagsKHR build_flags {};
 		uint32_t                               capacity       = 0; // Primitives (geometry 0) or instances.
 		uint32_t                               capacity2      = 0; // Primitives (geometry 1, Trinity non-opaque).
 		uint32_t                               geometry_count = 0;
+		bool                                   compacted      = false;
 	};
 
 	struct Blas {
@@ -120,9 +127,10 @@ private:
 		bool     walked         = false;
 		bool     walking        = false;
 		bool     geometry_known = false;
-		bool     used           = true; // Since the last eviction pass.
-		bool     active         = true; // False once an unused Trinity pair changed or failed.
-		bool     dirty          = true; // Trinity: guest bytes may have changed since last verify.
+		bool     used               = true; // Since the last eviction pass.
+		bool     active             = true; // False once an unused Trinity pair changed or failed.
+		bool     dirty              = true; // Trinity: guest bytes may have changed since last verify.
+		bool     compaction_queried = false;
 	};
 
 	struct Tlas {
@@ -174,6 +182,10 @@ private:
 		uint64_t tracked_pairs_dirtied          = 0;
 		uint64_t blas_builds                    = 0;
 		uint64_t blas_updates                   = 0;
+		uint64_t blas_compaction_queries        = 0;
+		uint64_t blas_compactions               = 0;
+		uint64_t blas_compacted_from_bytes      = 0;
+		uint64_t blas_compacted_to_bytes        = 0;
 		uint64_t walk_dispatches                = 0;
 		uint64_t inline_walks                   = 0;
 		uint64_t inline_walk_overflows          = 0;
@@ -220,9 +232,34 @@ private:
 		std::vector<DiagPairSnapshot> diag_pairs; // Populated only when KYTY_RT_DIAG is enabled.
 	};
 
+	struct CompactPending {
+		uint64_t                     blas_address  = 0;
+		uint32_t                     root          = 0;
+		uint64_t                     update_serial = 0;
+		vk::AccelerationStructureKHR src_handle    = nullptr;
+	};
+
+	struct CompactBatch {
+		vk::QueryPool               pool = nullptr;
+		uint64_t                    tick = 0;
+		std::vector<CompactPending> entries;
+	};
+
+	struct ReadyCompaction {
+		uint64_t                     blas_address   = 0;
+		uint32_t                     root           = 0;
+		uint64_t                     update_serial  = 0;
+		vk::AccelerationStructureKHR src_handle     = nullptr;
+		uint64_t                     compacted_size = 0;
+	};
+
 	void LogDiagSummary(const char* tag) const;
 
 	void Collect();
+	void CollectCompactions();
+	[[nodiscard]] bool IsPairCompactionEligible(const Pair& pair, uint64_t update_serial,
+	                                            vk::AccelerationStructureKHR src_handle) const;
+	[[nodiscard]] bool HasEligibleReadyCompactions() const;
 	void DrainMemoryWrites();
 	void Apply(Area& area);
 	void AddPair(uint64_t blas, uint32_t root, bool trinity = false);
@@ -253,6 +290,8 @@ private:
 	std::unique_ptr<Buffer>                           m_state;
 	std::unique_ptr<Buffer>                           m_scratch;
 	std::array<Area, Areas>                           m_areas;
+	std::array<CompactBatch, CompactBatches>          m_compact_batches;
+	std::vector<ReadyCompaction>                      m_ready_compactions;
 	uint32_t                                          m_next_area = 0;
 	uint64_t                                          m_serial    = 0;
 	uint64_t                                          m_applied = 0; // Serial of the last readback.
@@ -264,6 +303,7 @@ private:
 	uint64_t                                          m_last_prepared_tlas  = 0;
 	vk::DeviceAddress                                 m_last_prepared_state = 0;
 	bool                                              m_last_had_pending    = true;
+	bool                                              m_compaction_enabled  = true;
 	bool                                              m_diag_enabled        = false;
 	DiagStats                                         m_diag {};
 };

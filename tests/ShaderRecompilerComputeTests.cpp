@@ -9,6 +9,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_dispatch_indirect_threads_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
 #include "gpu_test_shaders/gpu_test_ray_query_spv.h"
@@ -266,10 +267,32 @@ struct RecordedCommandCounter {
       indirect_barriers += std::get<2>(std::tie(args...)) == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
       pipeline_barrier(args...);
     });
-    pipeline_barrier2 = std::exchange(dispatcher.vkCmdPipelineBarrier2, [](auto... args) {
-      ++barriers;
-      pipeline_barrier2(args...);
-    });
+    pipeline_barrier2 = std::exchange(
+        dispatcher.vkCmdPipelineBarrier2,
+        [](VkCommandBuffer command, const VkDependencyInfo *dep) {
+          ++barriers;
+          if (dep != nullptr) {
+            bool any_barrier = false;
+            bool indirect_only = true;
+            for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+              any_barrier = true;
+              indirect_only &=
+                  dep->pMemoryBarriers[i].dstStageMask == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            }
+            for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+              any_barrier = true;
+              indirect_only &= dep->pBufferMemoryBarriers[i].dstStageMask ==
+                               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            }
+            for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+              any_barrier = true;
+              indirect_only &= dep->pImageMemoryBarriers[i].dstStageMask ==
+                               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            }
+            indirect_barriers += (any_barrier && indirect_only) ? 1u : 0u;
+          }
+          pipeline_barrier2(command, dep);
+        });
     copy_image = std::exchange(dispatcher.vkCmdCopyImage, [](auto... args) {
       ++image_copies;
       copy_image(args...);
@@ -304,6 +327,17 @@ struct RayTracingTestAccess {
     for (uint32_t frame = 0; frame < RayTracing::EvictFrames; ++frame) {
       mirror.RunGarbageCollector();
     }
+  }
+  static size_t CompactedPairs(const RayTracing &mirror) {
+    return static_cast<size_t>(std::ranges::count_if(
+        mirror.m_pairs, [](const auto &p) { return p.structure.compacted; }));
+  }
+  static uint64_t AllocatedBlasBytes(const RayTracing &mirror) {
+    uint64_t total = 0;
+    for (const auto &p : mirror.m_pairs) {
+      total += p.structure.allocated_size;
+    }
+    return total;
   }
 };
 
@@ -29020,6 +29054,131 @@ public:
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
+
+  void CheckIndirectDispatchWorkgroupClamp() {
+    const char *name = "IndirectDispatch Workgroup Clamp";
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    {
+      constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
+      Libs::Graphics::Buffer src_buf(m_runtime_context, scheduler, MemoryUsage::Upload, 0, usage,
+                                     64);
+      Libs::Graphics::Buffer entries_buf(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+                                         usage, 96);
+      Libs::Graphics::Buffer dst_buf(m_runtime_context, scheduler, MemoryUsage::Download, 0, usage,
+                                     64);
+
+      auto *src = reinterpret_cast<uint32_t *>(src_buf.Mapped().data());
+      std::fill_n(src, 16, 0u);
+      // Entry 0: threads {1000, 100, 50}, group {8, 4, 2} -> {125, 25, 25} clamped to {4, 2, 1}.
+      src[0] = 1000u;
+      src[1] = 100u;
+      src[2] = 50u;
+      // Entry 1: threads {0, 100, 50} -> {0, 0, 0}.
+      src[4] = 0u;
+      src[5] = 100u;
+      src[6] = 50u;
+      // Entry 2: threads {16, 4, 2}, group {8, 4, 2} -> {2, 1, 1} (unclamped, within {4, 2, 1}).
+      src[8] = 16u;
+      src[9] = 4u;
+      src[10] = 2u;
+      src_buf.Flush(0, src_buf.Size());
+
+      auto *dst_init = reinterpret_cast<uint32_t *>(dst_buf.Mapped().data());
+      std::fill_n(dst_init, 16, 0xdeadbeefu);
+      dst_buf.Flush(0, dst_buf.Size());
+
+      struct DispatchEntry {
+        uint64_t src_address;
+        uint64_t dst_address;
+        uint32_t group_size_x;
+        uint32_t group_size_y;
+        uint32_t group_size_z;
+        uint32_t reserved;
+      };
+      static_assert(sizeof(DispatchEntry) == 32);
+      auto *entries = reinterpret_cast<DispatchEntry *>(entries_buf.Mapped().data());
+      for (uint32_t i = 0; i < 3; ++i) {
+        entries[i] = {
+            .src_address = src_buf.BufferDeviceAddress() + i * 16ull,
+            .dst_address = dst_buf.BufferDeviceAddress() + i * 16ull,
+            .group_size_x = 8u,
+            .group_size_y = 4u,
+            .group_size_z = 2u,
+            .reserved = 0u,
+        };
+      }
+      entries_buf.Flush(0, entries_buf.Size());
+
+      const vk::PushConstantRange push_range{vk::ShaderStageFlagBits::eCompute, 0, 32u};
+      vk::PipelineLayoutCreateInfo layout_info{};
+      layout_info.pushConstantRangeCount = 1;
+      layout_info.pPushConstantRanges = &push_range;
+      vk::PipelineLayout layout = nullptr;
+      RequireVk(name, "pipeline layout", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+                "vkCreatePipelineLayout");
+      const auto pipeline = CreateComputePipeline(m_device, GPU_DISPATCH_INDIRECT_THREADS_SPV,
+                                                  layout, "create indirect dispatch clamp test");
+
+      struct DispatchThreadBatchParams {
+        uint64_t entries_address;
+        uint32_t count;
+        uint32_t max_x;
+        uint32_t max_y;
+        uint32_t max_z;
+        uint32_t reserved0;
+        uint32_t reserved1;
+      };
+      static_assert(sizeof(DispatchThreadBatchParams) == 32);
+      const DispatchThreadBatchParams params{
+          .entries_address = entries_buf.BufferDeviceAddress(),
+          .count = 3u,
+          .max_x = 4u,
+          .max_y = 2u,
+          .max_z = 1u,
+          .reserved0 = 0u,
+          .reserved1 = 0u,
+      };
+
+      const auto &cmd = scheduler.Current();
+      cmd.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+      cmd.StateHandle().pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params),
+                                      &params);
+      cmd.Handle().dispatch(1, 1, 1);
+      vk::BufferMemoryBarrier2 barrier{};
+      barrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+      barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+      barrier.dstStageMask = vk::PipelineStageFlagBits2::eHost;
+      barrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = dst_buf.Handle();
+      barrier.offset = 0;
+      barrier.size = dst_buf.Size();
+      cmd.QueueBufferBarrier(barrier);
+      cmd.FlushBarriers();
+      scheduler.Finish();
+
+      dst_buf.Invalidate(0, dst_buf.Size());
+      const auto *out = reinterpret_cast<const uint32_t *>(dst_buf.Mapped().data());
+      Require(name, "clamped entry", out[0] == 4u && out[1] == 2u && out[2] == 1u,
+              "indirect dispatch shader did not clamp workgroups to maxComputeWorkGroupCount");
+      Require(name, "zero entry", out[4] == 0u && out[5] == 0u && out[6] == 0u,
+              "indirect dispatch shader did not zero out dispatch with a zero thread dimension");
+      Require(name, "in-bounds entry", out[8] == 2u && out[9] == 1u && out[10] == 1u,
+              "indirect dispatch shader altered in-bounds workgroup counts");
+
+      m_device.destroyPipeline(pipeline, nullptr);
+      m_device.destroyPipelineLayout(layout, nullptr);
+    }
+    scheduler.Finish();
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
 
 private:
   bool m_rasterization_supported = true;
@@ -68358,6 +68517,12 @@ int main(int argc, char **argv) {
     CheckVodkaShaderOptPasses(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vodka-rt-compact-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStaticBlasCompaction();
+    vulkan.CheckIndirectDispatchWorkgroupClamp();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
@@ -68562,6 +68727,7 @@ int main(int argc, char **argv) {
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
+  vulkan.CheckIndirectDispatchWorkgroupClamp();
   vulkan.CheckComputeBarrierSync();
   vulkan.CheckSubpageCleanFaults();
   vulkan.CheckSubpageCleanWriteFaults();

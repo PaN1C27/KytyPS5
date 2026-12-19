@@ -95,6 +95,231 @@
       CheckBvhMirror(format);
     }
     CheckBvhMirrorTrinity();
+    CheckStaticBlasCompaction();
+  }
+
+  // Builds a 512-triangle format-10 static BLAS (>16 KiB uncompacted), verifies async
+  // compaction shrinks allocated BLAS VRAM while preserving bit-exact ray hits, and
+  // verifies a subsequent vertex mutation falls back cleanly to an uncompacted dynamic rebuild.
+  void CheckStaticBlasCompaction() {
+    using G = GuestBvh;
+    const char *name = "BvhMirror Static BLAS Compaction";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr u32 Miss = ~0u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    bool allocated =
+        LibKernel::Memory::KernelAllocateDirectMemory(
+            0, LibKernel::Memory::KernelGetDirectMemorySize(), 4 * page, page, 0, &direct) == 0;
+    if (allocated) {
+      allocated =
+          LibKernel::Memory::KernelMapDirectMemory(&mapped, 4 * page, 0x3, 0, direct, page) == 0;
+    }
+    Require(name, "allocation", allocated, "guest allocation failed");
+    const auto blas = reinterpret_cast<uint64_t>(mapped);
+    const auto tlas = blas + 2 * page;
+    auto *words = static_cast<u32 *>(mapped);
+    std::fill_n(words, 4 * page / sizeof(u32), 0u);
+
+    // 16x16 grid of 2-triangle fans (256 fans = 512 triangles) under root box (unit 4) ->
+    // 4 sub-boxes (units 6, 8, 10, 12) -> 16 row leaf chains (32 records each).
+    constexpr u32 FirstFanUnit = 14;
+    constexpr u32 FanCount = 256;
+    constexpr u32 TotalNodes = FirstFanUnit + FanCount; // 270 units = 17,280 B
+    constexpr u32 RecBegin = TotalNodes * 8;            // 2160
+    constexpr u32 RecCount = FanCount * 2;              // 512
+    constexpr u32 RecEnd = RecBegin + RecCount;         // 2672 -> 21,376 B < 64 KiB
+    const G bottom{words, 10u};
+    bottom.Header(0x40, RecEnd * 8);
+    bottom.Records(TotalNodes, RecBegin, RecEnd);
+    bottom.Children(4, {G::Link(6, 5), G::Link(8, 5), G::Link(10, 5), G::Link(12, 5)});
+    for (u32 b = 0; b < 4; ++b) {
+      const float y0 = static_cast<float>(b * 4);
+      const float y1 = static_cast<float>((b + 1) * 4);
+      bottom.Bounds(4, b, {0.0f, y0, 4.5f, 16.0f, y1, 5.5f});
+      const u32 sub_unit = 6 + b * 2;
+      std::array<u32, 4> row_links{};
+      for (u32 c = 0; c < 4; ++c) {
+        const u32 gy = b * 4 + c;
+        const u32 row_rec_begin = RecBegin + gy * 32;
+        row_links[c] = G::Link(row_rec_begin, 0);
+        bottom.Bounds(sub_unit, c,
+                      {0.0f, static_cast<float>(gy), 4.5f, 16.0f, static_cast<float>(gy + 1),
+                       5.5f});
+        for (u32 gx = 0; gx < 16; ++gx) {
+          const u32 fan_idx = gy * 16 + gx;
+          const u32 fan_unit = FirstFanUnit + fan_idx;
+          const float fx = static_cast<float>(gx);
+          const float fy = static_cast<float>(gy);
+          bottom.Fan(fan_unit,
+                     {fx, fy, fx + 1.0f, fy, fx, fy + 1.0f, fx + 1.0f, fy + 1.0f, 99.0f, 99.0f},
+                     0x02 | (0x04 << 8));
+          const u32 rec = row_rec_begin + gx * 2;
+          bottom.Record(rec, fan_unit, 0, false);
+          bottom.Record(rec + 1, fan_unit, 1, gx == 15);
+        }
+      }
+      bottom.Children(sub_unit, row_links);
+    }
+
+    const G top{words + (2 * page) / sizeof(u32), 10u};
+    top.Header(0x2c, 0x100 + 128);
+    top.Instances(0x100, 1);
+    constexpr std::array<float, 12> identity{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    top.Instance(0x100, blas, G::Link(4, 5), 0xff01, identity);
+
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(blas, 4 * page);
+    {
+      RayTracing mirror(context);
+      constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
+      Libs::Graphics::Buffer origins(m_runtime_context, scheduler, MemoryUsage::Upload, 0, usage,
+                                     16 * 8);
+      Libs::Graphics::Buffer output(m_runtime_context, scheduler, MemoryUsage::Download, 0, usage,
+                                    4 * (2 + 6 * 8));
+      const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, 32};
+      vk::PipelineLayoutCreateInfo layout_info{};
+      layout_info.pushConstantRangeCount = 1;
+      layout_info.pPushConstantRanges = &range;
+      vk::PipelineLayout layout = nullptr;
+      RequireVk(name, "pipeline", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+                "vkCreatePipelineLayout");
+      const auto pipeline = CreateComputePipeline(m_device, GPU_TEST_RAY_QUERY_SPV, layout,
+                                                  "create ray-query compaction test pipeline");
+
+      struct Hit {
+        std::array<float, 2> origin;
+        u32 record = Miss;
+        u32 index = 0;
+        float t = 0, u = 0, v = 0;
+      };
+      const auto trace = [&](std::span<const Hit> hits) {
+        auto *origin = reinterpret_cast<float *>(origins.Mapped().data());
+        for (size_t i = 0; i < hits.size(); ++i) {
+          origin[i * 4] = hits[i].origin[0];
+          origin[i * 4 + 1] = hits[i].origin[1];
+          origin[i * 4 + 2] = 0.0f;
+        }
+        origins.Flush(0, origins.Size());
+        context.PrepareBda();
+        const auto read = mirror.Prepare(tlas);
+        const struct {
+          vk::DeviceAddress context, origins, output;
+          u32 count, unused;
+        } push{read, origins.BufferDeviceAddress(), output.BufferDeviceAddress(),
+               static_cast<u32>(hits.size()), 0};
+        const auto command = scheduler.Current().Handle();
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        command.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        command.dispatch(1, 1, 1);
+        const vk::MemoryBarrier barrier{.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+                                nullptr);
+        scheduler.Finish();
+        cache.ProcessFaultBuffer();
+        scheduler.Finish();
+        output.Invalidate(0, output.Size());
+        std::vector<u32> result(2 + 6 * hits.size());
+        std::memcpy(result.data(), output.Mapped().data(), result.size() * sizeof(u32));
+        return result;
+      };
+      const auto expect = [&](const char *step, const std::vector<u32> &result,
+                              std::span<const Hit> hits) {
+        Require(name, step, result[0] == 1 && result[1] == 1, "the mirror is not valid");
+        const auto close_to = [](u32 value, float wanted) {
+          return std::abs(std::bit_cast<float>(value) - wanted) < 1e-4f;
+        };
+        for (size_t i = 0; i < hits.size(); ++i) {
+          const u32 *hit = result.data() + 2 + 6 * i;
+          const auto &wanted = hits[i];
+          const bool ok = wanted.record == Miss
+                              ? hit[0] == 0
+                              : hit[0] == 1 && hit[4] == wanted.index && hit[5] == wanted.record &&
+                                    close_to(hit[1], wanted.t) && close_to(hit[2], wanted.u) &&
+                                    close_to(hit[3], wanted.v);
+          if (!ok) {
+            std::printf("[gpu]     %s ray %zu: hit %u t %f u %f v %f index %u record %u\n", step,
+                        i, hit[0], std::bit_cast<float>(hit[1]), std::bit_cast<float>(hit[2]),
+                        std::bit_cast<float>(hit[3]), hit[4], hit[5]);
+          }
+          Require(name, step, ok, "a ray hit the wrong triangle, instance or barycentrics");
+        }
+      };
+
+      std::array<Hit, 4> hits{{
+          {{0.2f, 0.3f}, RecBegin, 0, 5.0f, 0.3f, 0.5f},                // Fan (0,0) tri 0
+          {{0.9f, 0.6f}, RecBegin + 1, 0, 5.0f, 0.4f, 0.5f},            // Fan (0,0) tri 1
+          {{15.2f, 15.3f}, RecBegin + 255 * 2, 0, 5.0f, 0.3f, 0.5f},    // Fan (15,15) tri 0
+          {{17.5f, 17.5f}},                                             // Outside grid -> miss
+      }};
+
+      // Step 1: Settle until the initial uncompacted static BLAS build completes.
+      std::vector<u32> res;
+      for (u32 call = 0; call < 12; ++call) {
+        res = trace(hits);
+        if (res[0] == 1) {
+          break;
+        }
+      }
+      expect("initial static build", res, hits);
+      const uint64_t uncompacted_bytes = RayTracingTestAccess::AllocatedBlasBytes(mirror);
+      Require(name, "initial uncompacted",
+              RayTracingTestAccess::CompactedPairs(mirror) == 0 && uncompacted_bytes >= 16384ull,
+              "expected an uncompacted static BLAS >= 16 KiB after initial build");
+
+      // Step 2: Next trace collects the completed compaction query and compacts the BLAS.
+      const auto compacted_res = trace(hits);
+      expect("compacted trace", compacted_res, hits);
+      const size_t compacted_pairs = RayTracingTestAccess::CompactedPairs(mirror);
+      const uint64_t compacted_bytes = RayTracingTestAccess::AllocatedBlasBytes(mirror);
+      Require(name, "compaction shrink",
+              compacted_pairs >= 1 && compacted_bytes < uncompacted_bytes,
+              "static BLAS did not compact or did not reduce allocated VRAM");
+      expect("compacted reuse", trace(hits), hits);
+      Require(name, "compacted stable", RayTracingTestAccess::CompactedPairs(mirror) == compacted_pairs,
+              "compacted static BLAS unexpectedly uncompacted on clean reuse");
+
+      // Step 3: Mutate fan (0,0) vertices from z=5 to z=7 -> must fall back from compacted
+      // static BLAS to full uncompacted dynamic rebuild (never eUpdate a compacted BLAS).
+      cache.InvalidateMemory(blas, 2 * page);
+      for (u32 v = 0; v < 4; ++v) {
+        bottom.Node(FirstFanUnit)[v * 3 + 2] = std::bit_cast<u32>(7.0f);
+      }
+      hits[0].t = 7.0f;
+      hits[1].t = 7.0f;
+      res = trace(hits);
+      Require(name, "dynamic detect", res[0] == 0,
+              "compacted BLAS stayed valid over a geometry mutation");
+      for (u32 call = 0; call < 8 && res[0] == 0; ++call) {
+        res = trace(hits);
+      }
+      expect("compacted->dynamic rebuild", res, hits);
+      Require(name, "uncompacted after dynamic",
+              RayTracingTestAccess::CompactedPairs(mirror) == 0,
+              "dynamic BLAS remained marked compacted after geometry mutation");
+      expect("dynamic reuse", trace(hits), hits);
+
+      scheduler.Finish();
+      m_device.destroyPipeline(pipeline, nullptr);
+      m_device.destroyPipelineLayout(layout, nullptr);
+    }
+    context.UnmapMemory(blas, 4 * page);
+    scheduler.Finish();
+    bool released = LibKernel::Memory::KernelMunmap(blas, 4 * page) == 0;
+    if (released) {
+      released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 4 * page) == 0;
+    }
+    Require(name, "release", released, "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // Writes a Format 10 Trinity BVH8 at `words` with a 256-byte header followed by 64-byte nodes.
