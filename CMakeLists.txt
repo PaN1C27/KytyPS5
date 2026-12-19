@@ -55,6 +55,9 @@ include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
 option(KYTY_ENABLE_LTO "Enable ThinLTO on Kyty targets in Release builds" ON)
+set(KYTY_PGO_MODE "OFF" CACHE STRING "LLVM Profile-Guided Optimization mode (OFF, GENERATE, USE)")
+set_property(CACHE KYTY_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(KYTY_PGO_PROFILE_PATH "${CMAKE_BINARY_DIR}/pgo/kyty.profdata" CACHE FILEPATH "Path to merged LLVM PGO profdata file")
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -465,6 +468,7 @@ target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
 configure_macos_guest_address_space(kyty_emulator_core)
 kyty_apply_thin_lto(kyty_emulator_core)
+kyty_apply_pgo(kyty_emulator_core)
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
@@ -1046,6 +1050,7 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp")
 kyty_apply_thin_lto(kyty_emulator)
+kyty_apply_pgo(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

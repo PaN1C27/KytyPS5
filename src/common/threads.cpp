@@ -13,6 +13,10 @@
 #include <thread>
 #include <tuple>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 #ifdef __linux__
 #include <fstream>
 #include <map>
@@ -265,6 +269,58 @@ static const std::vector<ULONG>& GetBackgroundEfficiencyCpuSets() {
 	return e_sets;
 }
 
+static const std::vector<ULONG>& GetAudioPerformanceCpuSets() {
+	static const std::vector<ULONG> p_sets = []() -> std::vector<ULONG> {
+		DWORD_PTR process_mask = 0;
+		DWORD_PTR system_mask  = 0;
+		if (GetActiveProcessorGroupCount() != 1 ||
+		    GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0) {
+			return {};
+		}
+		ULONG size = 0;
+		GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+		if (size == 0) {
+			return {};
+		}
+		std::vector<uint8_t> buffer(size);
+		if (GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()),
+		                               size, &size, GetCurrentProcess(), 0) == 0) {
+			return {};
+		}
+		using CpuSet = decltype(SYSTEM_CPU_SET_INFORMATION::CpuSet);
+		std::vector<const CpuSet*> available;
+		BYTE                       min_eff = 255;
+		BYTE                       max_eff = 0;
+		for (ULONG offset = 0; offset < size;) {
+			const auto& entry =
+			    *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(&buffer[offset]);
+			offset += entry.Size;
+			if (entry.Type != CpuSetInformation ||
+			    (entry.CpuSet.Allocated != 0 && entry.CpuSet.AllocatedToTargetProcess == 0)) {
+				continue;
+			}
+			if (entry.CpuSet.Group != 0 || entry.CpuSet.LogicalProcessorIndex >= 64 ||
+			    (process_mask & (DWORD_PTR {1} << entry.CpuSet.LogicalProcessorIndex)) == 0) {
+				continue;
+			}
+			available.push_back(&entry.CpuSet);
+			min_eff = std::min(min_eff, entry.CpuSet.EfficiencyClass);
+			max_eff = std::max(max_eff, entry.CpuSet.EfficiencyClass);
+		}
+		if (available.empty() || min_eff == max_eff) {
+			return {};
+		}
+		std::vector<ULONG> p_ids;
+		for (const auto* set: available) {
+			if (set->EfficiencyClass == max_eff) {
+				p_ids.push_back(set->Id);
+			}
+		}
+		return p_ids;
+	}();
+	return p_sets;
+}
+
 // High-resolution waitable timers need Windows 10 1803, the floor MapViewOfFile3 already sets.
 static void SleepHighResolution100ns(uint64_t units_100ns) {
 	if (units_100ns == 0) {
@@ -434,6 +490,57 @@ void Thread::BindBackgroundToEfficiencyCores() {
 		                               static_cast<ULONG>(e_sets.size()));
 		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	}
+#endif
+}
+
+void Thread::DisableCurrentThreadEcoQoS() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	THREAD_POWER_THROTTLING_STATE state {};
+	state.Version     = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+	state.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+	state.StateMask   = 0;
+	(void)SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &state, sizeof(state));
+#endif
+}
+
+void Thread::BindAudioToPerformanceCores() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DisableCurrentThreadEcoQoS();
+	const char* env = std::getenv("KYTY_AUDIO_CORES");
+	if (env != nullptr && std::strcmp(env, "all") == 0) {
+		return;
+	}
+	ULONG existing_count = 0;
+	if (GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &existing_count) != 0 &&
+	    existing_count != 0) {
+		return;
+	}
+	const auto& p_sets = GetAudioPerformanceCpuSets();
+	if (!p_sets.empty()) {
+		(void)SetThreadSelectedCpuSets(GetCurrentThread(), p_sets.data(),
+		                               static_cast<ULONG>(p_sets.size()));
+	}
+#endif
+}
+
+void Thread::EnableCurrentThreadFtzDaz() {
+#if defined(__x86_64__) || defined(_M_X64)
+	constexpr unsigned int kMxcsrFtzDaz = 0x8040u;
+	_mm_setcsr(_mm_getcsr() | kMxcsrFtzDaz);
+#endif
+}
+
+Thread::ScopedFtzDazGuard::ScopedFtzDazGuard() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+	constexpr unsigned int kMxcsrFtzDaz = 0x8040u;
+	m_saved_mxcsr                       = _mm_getcsr();
+	_mm_setcsr(m_saved_mxcsr | kMxcsrFtzDaz);
+#endif
+}
+
+Thread::ScopedFtzDazGuard::~ScopedFtzDazGuard() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+	_mm_setcsr(m_saved_mxcsr);
 #endif
 }
 

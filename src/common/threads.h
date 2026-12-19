@@ -26,6 +26,26 @@ int ReserveCoreForCurrentThread();
 // Pins background helper threads to efficiency cores on hybrid Windows CPUs when enough P- and
 // E-core threads are available; no-op on uniform CPUs, non-Windows, or when KYTY_BG_ECORES=0.
 void BindBackgroundToEfficiencyCores();
+// Opts the calling thread out of Windows 11 EcoQoS execution-speed throttling.
+void DisableCurrentThreadEcoQoS();
+// Pins audio/DSP threads to performance cores on hybrid Windows CPUs (unless KYTY_AUDIO_CORES=all)
+// and disables EcoQoS throttling. No-op on non-Windows.
+void BindAudioToPerformanceCores();
+// Enables x86-64 MXCSR FTZ+DAZ (0x8040) permanently on dedicated host-only audio worker threads.
+void EnableCurrentThreadFtzDaz();
+// RAII guard enabling x86-64 MXCSR FTZ+DAZ within a host-only DSP scope and restoring exact MXCSR.
+class ScopedFtzDazGuard {
+public:
+	ScopedFtzDazGuard() noexcept;
+	~ScopedFtzDazGuard() noexcept;
+
+	KYTY_CLASS_NO_COPY(ScopedFtzDazGuard);
+
+private:
+#if defined(__x86_64__) || defined(_M_X64)
+	unsigned int m_saved_mxcsr = 0;
+#endif
+};
 // RAII guard registering the calling thread with Windows MMCSS (avrt.dll) for low-latency
 // scheduling (e.g. "Games", "Pro Audio"). Passing nullptr or running on non-Windows is a no-op.
 class MmcssGuard {

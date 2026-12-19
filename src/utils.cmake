@@ -74,6 +74,48 @@ function(kyty_apply_thin_lto target)
 	endif()
 endfunction()
 
+function(kyty_apply_pgo target)
+	if(NOT KYTY_PGO_MODE OR KYTY_PGO_MODE STREQUAL "OFF")
+		return()
+	endif()
+	set(_kyty_pgo_cfg "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
+	get_target_property(_kyty_target_type ${target} TYPE)
+	if(_kyty_target_type STREQUAL "EXECUTABLE")
+		set(_kyty_link_scope PRIVATE)
+	else()
+		set(_kyty_link_scope INTERFACE)
+	endif()
+	if(KYTY_PGO_MODE STREQUAL "GENERATE")
+		if(KYTY_CLANG_CL)
+			target_compile_options(${target} PRIVATE "$<${_kyty_pgo_cfg}:/clang:-fprofile-instr-generate>")
+			target_link_options(${target} ${_kyty_link_scope} "$<${_kyty_pgo_cfg}:/clang:-fprofile-instr-generate>")
+		elseif(CLANG)
+			target_compile_options(${target} PRIVATE "$<${_kyty_pgo_cfg}:-fprofile-instr-generate>")
+			target_link_options(${target} ${_kyty_link_scope} "$<${_kyty_pgo_cfg}:-fprofile-instr-generate>")
+		endif()
+	elseif(KYTY_PGO_MODE STREQUAL "USE")
+		if(EXISTS "${KYTY_PGO_PROFILE_PATH}")
+			if(KYTY_CLANG_CL)
+				target_compile_options(${target} PRIVATE
+					"$<${_kyty_pgo_cfg}:/clang:-fprofile-instr-use=${KYTY_PGO_PROFILE_PATH}>"
+					"$<${_kyty_pgo_cfg}:/clang:-Wno-profile-instr-unprofiled>"
+					"$<${_kyty_pgo_cfg}:/clang:-Wno-profile-instr-out-of-date>"
+				)
+			elseif(CLANG)
+				target_compile_options(${target} PRIVATE
+					"$<${_kyty_pgo_cfg}:-fprofile-instr-use=${KYTY_PGO_PROFILE_PATH}>"
+					"$<${_kyty_pgo_cfg}:-Wno-profile-instr-unprofiled>"
+					"$<${_kyty_pgo_cfg}:-Wno-profile-instr-out-of-date>"
+				)
+			endif()
+		else()
+			message(WARNING "KYTY_PGO_MODE=USE requested, but profile file not found: ${KYTY_PGO_PROFILE_PATH}")
+		endif()
+	else()
+		message(FATAL_ERROR "Invalid KYTY_PGO_MODE='${KYTY_PGO_MODE}' (expected OFF, GENERATE, or USE)")
+	endif()
+endfunction()
+
 macro(config_compiler_and_linker)
 
 set(KYTY_WARNINGS_ARE_ERRORS OFF)

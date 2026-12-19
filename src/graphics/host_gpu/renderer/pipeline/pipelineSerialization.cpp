@@ -4,6 +4,7 @@
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/driverCacheTrim.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -225,9 +226,10 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		}
 	}
 	{
-		std::atomic_size_t next   = 0;
-		const size_t       count  = jobs.size();
-		const auto         worker = [&](size_t worker_index) {
+		std::atomic_size_t next           = 0;
+		std::atomic<bool>  warmup_trimmed = false;
+		const size_t       count          = jobs.size();
+		const auto         worker         = [&](size_t worker_index) {
 			for (;;) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 				if (worker_index >= 1) {
@@ -238,6 +240,22 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 					if (GlobalMemoryStatusEx(&mem) != 0 &&
 					    (mem.ullAvailPhys < kPauseThreshold ||
 					     mem.ullAvailPageFile < kPauseThreshold)) {
+						if (mem.ullAvailPhys < kPauseThreshold &&
+						    mem.ullAvailPageFile >= kPauseThreshold &&
+						    !warmup_trimmed.exchange(true, std::memory_order_acq_rel)) {
+							(void)DriverCacheTrimmer::TrimNowForWarmup();
+							mem.dwLength = sizeof(mem);
+							if (GlobalMemoryStatusEx(&mem) != 0 &&
+							    mem.ullAvailPhys >= kPauseThreshold &&
+							    mem.ullAvailPageFile >= kPauseThreshold) {
+								const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+								if (i >= count) {
+									break;
+								}
+								jobs[i]();
+								continue;
+							}
+						}
 						while (next.load(std::memory_order_relaxed) < count) {
 							std::this_thread::sleep_for(std::chrono::milliseconds(50));
 							mem.dwLength = sizeof(mem);

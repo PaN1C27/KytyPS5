@@ -3,9 +3,12 @@
 
 #include "common/emulatorConfig.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
+#include <span>
 
 namespace Libs::Graphics {
 
@@ -57,6 +60,7 @@ public:
 	}
 	[[nodiscard]] uint64_t ActiveSimId() const noexcept { return m_active_sim_id; }
 	[[nodiscard]] uint64_t ActiveSubmitId() const noexcept { return m_active_submit_id; }
+	[[nodiscard]] uint64_t LastPresentedId() const noexcept { return m_last_presented_id; }
 
 private:
 	uint64_t AllocateId() noexcept { return m_next_id++; }
@@ -70,6 +74,57 @@ private:
 	std::deque<uint64_t> m_submit_to_present;
 };
 
+enum class CpuSleepPolicy : uint8_t { Auto, Always, Never };
+
+// Vulkan-header-free subset of VkLatencyTimingsFrameReportNV used for GPU-busy calculation.
+struct TimingReport {
+	uint64_t present_id   = 0;
+	uint64_t gpu_start_us = 0;
+	uint64_t gpu_end_us   = 0;
+};
+
+// Computes GPU busy percentage (0..100) from up to the last 4 consecutive completed frame reports
+// with present_id > min_present_id. Returns std::nullopt when no valid consecutive pair exists.
+[[nodiscard]] std::optional<uint64_t> ComputeGpuBusyPercent(std::span<const TimingReport> reports,
+                                                            uint64_t min_present_id) noexcept;
+
+// Pure, unit-testable CPU-bound hysteresis detector (VODKA reflex.rs 88%/96% hysteresis).
+// Pauses Reflex sleep and driver low-latency mode during sustained CPU-bound stretches while
+// keeping latency markers active so GPU-bound transitions resume immediately.
+class CpuBoundDetector {
+public:
+	static constexpr size_t   WINDOW             = 4;
+	static constexpr uint32_t CALM_FRAMES        = 16;
+	static constexpr uint32_t SHORT_STRETCH      = 240;
+	static constexpr uint32_t CALM_MOST          = 512;
+	static constexpr uint64_t BUSY_ENTER_PERCENT = 88;
+	static constexpr uint64_t BUSY_EXIT_PERCENT  = 96;
+	static constexpr uint64_t PRESENT_ENTER_US   = 2000;
+	static constexpr uint64_t PRESENT_EXIT_US    = 5000;
+
+	struct FrameSample {
+		uint64_t                present_us = 0;
+		std::optional<uint64_t> gpu_busy_percent;
+		bool                    held_for_pacing = false;
+	};
+
+	enum class Transition : uint8_t { None, EnteredCpuBound, ExitedCpuBound };
+
+	[[nodiscard]] Transition ObserveFrame(const FrameSample& sample) noexcept;
+	void                     Reset() noexcept;
+
+	[[nodiscard]] bool     IsCpuBound() const noexcept { return m_cpu_bound; }
+	[[nodiscard]] uint32_t NeededCalmFrames() const noexcept { return m_need; }
+
+private:
+	std::array<uint64_t, WINDOW> m_presents {};
+	size_t                       m_at             = 0;
+	uint32_t                     m_calm           = 0;
+	uint32_t                     m_need           = CALM_FRAMES;
+	uint32_t                     m_stretch_frames = 0;
+	bool                         m_cpu_bound      = false;
+};
+
 // Installs swapchain/present Vulkan dispatcher hooks when VK_NV_low_latency2 is enabled.
 // Must be called immediately after VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.device)
 // and before swapchain creation.
@@ -80,6 +135,12 @@ void Shutdown(GraphicContext& graphics);
 
 // Returns true when VK_NV_low_latency2 has an active swapchain with sleep mode configured.
 [[nodiscard]] bool IsActive() noexcept;
+
+// Latest observed GPU busy percentage (0..100) from vkGetLatencyTimingsNV, if available.
+[[nodiscard]] std::optional<uint64_t> GetGpuBusyPercent() noexcept;
+
+// Returns true when VK_NV_low_latency2 sleep is currently paused due to CPU-bound detection or policy.
+[[nodiscard]] bool IsCpuBoundPaused() noexcept;
 
 // Associates a vkQueueSubmit with the active frame's present ID and emits RENDERSUBMIT_START
 // on the first main-scheduler submission of a frame. Returns 0 when inactive.

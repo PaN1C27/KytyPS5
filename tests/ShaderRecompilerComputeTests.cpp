@@ -61402,6 +61402,115 @@ void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
             "ResetInFlight did not clear queues while preserving monotonic IDs");
   }
 
+  // 2b. LowLatency::CpuBoundDetector & ComputeGpuBusyPercent pure tests.
+  {
+    LowLatency::CpuBoundDetector det;
+    // Unread GPU busy or pacing hold never enters CPU-bound.
+    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::CALM_FRAMES + 4; ++i) {
+      Require(name, "cpu-bound unread stays active",
+              det.ObserveFrame({.present_us = 300,
+                                .gpu_busy_percent = std::nullopt,
+                                .held_for_pacing = false}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector entered pause with unread GPU busy");
+    }
+    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::CALM_FRAMES + 4; ++i) {
+      Require(name, "cpu-bound pacing stays active",
+              det.ObserveFrame({.present_us = 300,
+                                .gpu_busy_percent = 40,
+                                .held_for_pacing = true}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector entered pause while held_for_pacing");
+    }
+    // Enters CPU-bound after exactly CALM_FRAMES calm frames.
+    for (uint32_t i = 0; i + 1 < LowLatency::CpuBoundDetector::CALM_FRAMES; ++i) {
+      Require(name, "cpu-bound calm ramp",
+              det.ObserveFrame({.present_us = 400,
+                                .gpu_busy_percent = 50,
+                                .held_for_pacing = false}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector entered too early");
+    }
+    Require(name, "cpu-bound enter",
+            det.ObserveFrame({.present_us = 400,
+                              .gpu_busy_percent = 50,
+                              .held_for_pacing = false}) ==
+                    LowLatency::CpuBoundDetector::Transition::EnteredCpuBound &&
+                det.IsCpuBound(),
+            "CpuBoundDetector did not enter CPU-bound at CALM_FRAMES");
+    // Hysteresis: brief spike between 88% and 95% stays paused.
+    Require(name, "cpu-bound hysteresis hold",
+            det.ObserveFrame({.present_us = 800,
+                              .gpu_busy_percent = 94,
+                              .held_for_pacing = false}) ==
+                    LowLatency::CpuBoundDetector::Transition::None &&
+                det.IsCpuBound(),
+            "CpuBoundDetector exited below 96% hysteresis threshold");
+    // Short stretch exit at >= 96% doubles NeededCalmFrames (16 -> 32).
+    Require(name, "cpu-bound exit doubles need",
+            det.ObserveFrame({.present_us = 800,
+                              .gpu_busy_percent = 96,
+                              .held_for_pacing = false}) ==
+                    LowLatency::CpuBoundDetector::Transition::ExitedCpuBound &&
+                !det.IsCpuBound() && det.NeededCalmFrames() == 32,
+            "CpuBoundDetector did not exit at 96% or double NeededCalmFrames");
+    // Re-enter takes 32 calm frames, and >= SHORT_STRETCH calm frames resets need to 16.
+    for (uint32_t i = 0; i + 1 < 32; ++i) {
+      Require(name, "cpu-bound doubled ramp",
+              det.ObserveFrame({.present_us = 400,
+                                .gpu_busy_percent = 50,
+                                .held_for_pacing = false}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector re-entered before doubled NeededCalmFrames");
+    }
+    Require(name, "cpu-bound re-enter",
+            det.ObserveFrame({.present_us = 400,
+                              .gpu_busy_percent = 50,
+                              .held_for_pacing = false}) ==
+                LowLatency::CpuBoundDetector::Transition::EnteredCpuBound,
+            "CpuBoundDetector did not re-enter at 32 calm frames");
+    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::SHORT_STRETCH; ++i) {
+      Require(name, "cpu-bound long stretch",
+              det.ObserveFrame({.present_us = 400,
+                                .gpu_busy_percent = 50,
+                                .held_for_pacing = false}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector unexpectedly exited during calm stretch");
+    }
+    Require(name, "cpu-bound long stretch resets need",
+            det.NeededCalmFrames() == LowLatency::CpuBoundDetector::CALM_FRAMES,
+            "CpuBoundDetector did not reset NeededCalmFrames after SHORT_STRETCH");
+    // Present spike >= 5000 us mean exits CPU-bound.
+    LowLatency::CpuBoundDetector::Transition pres_tr =
+        LowLatency::CpuBoundDetector::Transition::None;
+    for (size_t i = 0; i < LowLatency::CpuBoundDetector::WINDOW; ++i) {
+      pres_tr = det.ObserveFrame({.present_us = 6000,
+                                  .gpu_busy_percent = 50,
+                                  .held_for_pacing = false});
+      if (pres_tr == LowLatency::CpuBoundDetector::Transition::ExitedCpuBound) {
+        break;
+      }
+    }
+    Require(name, "cpu-bound present spike exit",
+            pres_tr == LowLatency::CpuBoundDetector::Transition::ExitedCpuBound &&
+                !det.IsCpuBound(),
+            "CpuBoundDetector did not exit on >=5ms Present spike");
+
+    // ComputeGpuBusyPercent filters min_present_id, huge gaps, and computes exact ratio.
+    const std::array<LowLatency::TimingReport, 5> reports {{
+        {.present_id = 1, .gpu_start_us = 1000, .gpu_end_us = 9000},   // ignored (<= min_id)
+        {.present_id = 2, .gpu_start_us = 10000, .gpu_end_us = 20000}, // base
+        {.present_id = 3, .gpu_start_us = 30000, .gpu_end_us = 40000}, // 10ms active / 20ms frame = 50%
+        {.present_id = 4, .gpu_start_us = 55000, .gpu_end_us = 60000}, // 5ms active / 20ms frame = 25%
+        {.present_id = 5, .gpu_start_us = 900000, .gpu_end_us = 910000}, // huge gap (>500ms), ignored
+    }};
+    const auto busy = LowLatency::ComputeGpuBusyPercent(reports, 1);
+    // Combined valid pairs: (10000 + 5000) / (20000 + 20000) = 15000 / 40000 = 37.5% -> 38%
+    Require(name, "compute gpu busy percent",
+            busy.has_value() && *busy == 38,
+            "ComputeGpuBusyPercent did not compute expected rounded GPU busy percentage");
+  }
+
   // 3. BarrierBatch pure + Image::AppendBarriers + live CommandBuffer coalescing tests.
   const auto MakeInfo = [](uint32_t levels, uint32_t layers) {
     ImageInfo info{};

@@ -1,5 +1,6 @@
 #include "libs/audio3d.h"
 
+#include "common/threads.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
 #include "libs/spatialRenderer.h"
@@ -44,6 +45,8 @@ struct Port {
 	std::thread                      worker;
 
 	void Play() {
+		Common::Thread::BindAudioToPerformanceCores();
+		Common::Thread::EnableCurrentThreadFtzDaz();
 		std::unique_lock lock(mutex);
 		while (true) {
 			changed.wait(lock, [&] { return closed || playable; });

@@ -21,6 +21,8 @@
 #include <cwctype>
 #include <fmt/format.h>
 #include <string>
+#include <string_view>
+#include <vector>
 #endif
 
 namespace Libs::Graphics {
@@ -28,16 +30,22 @@ namespace Libs::Graphics {
 namespace {
 
 std::atomic<uint64_t> g_compile_epoch {0};
+std::atomic<bool>     g_pressure_wake {false};
+std::mutex            g_wake_mutex;
+std::condition_variable_any g_wake_cv;
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-constexpr uint32_t kNvidiaVendorId         = 0x10DEu;
-constexpr size_t   kMinRegionBytes         = 4ull * 1024 * 1024;
-constexpr size_t   kTrimChunkBytes         = 64ull * 1024 * 1024;
-constexpr uint32_t kMaxScheduledLooks      = 5;
-constexpr auto     kScheduledInterval      = std::chrono::seconds(60);
-constexpr auto     kBurstDebounceQuiet     = std::chrono::seconds(10);
-constexpr auto     kMinBurstTrimGap        = std::chrono::seconds(30);
-constexpr auto     kPollSlice              = std::chrono::seconds(2);
+constexpr uint32_t  kNvidiaVendorId        = 0x10DEu;
+constexpr size_t    kMinRegionBytes        = 4ull * 1024 * 1024;
+constexpr size_t    kTrimChunkBytes        = 64ull * 1024 * 1024;
+constexpr uint32_t  kMaxScheduledLooks     = 5;
+constexpr DWORDLONG kPressureRamFloorBytes = 3ull * 1024 * 1024 * 1024;
+constexpr auto      kStartupSettleDelay    = std::chrono::seconds(2);
+constexpr auto      kScheduledInterval     = std::chrono::seconds(60);
+constexpr auto      kBurstDebounceQuiet    = std::chrono::seconds(10);
+constexpr auto      kMinBurstTrimGap       = std::chrono::seconds(30);
+constexpr auto      kMinPressureTrimGap    = std::chrono::seconds(10);
+constexpr auto      kPollSlice             = std::chrono::seconds(2);
 
 using QueryVirtualMemoryInfoFn = BOOL(WINAPI*)(HANDLE, const void*, WIN32_MEMORY_INFORMATION_CLASS,
                                                PVOID, SIZE_T, PSIZE_T);
@@ -71,6 +79,61 @@ TrimApis ResolveTrimApis() {
 	return apis;
 }
 
+std::wstring ResolveCachePrefixNt(const std::wstring& dir) {
+	HANDLE handle = CreateFileW(dir.c_str(), 0,
+	                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return {};
+	}
+	wchar_t     buf[1024] {};
+	const DWORD len =
+	    GetFinalPathNameByHandleW(handle, buf, static_cast<DWORD>(std::size(buf)), VOLUME_NAME_NT);
+	CloseHandle(handle);
+	if (len == 0 || len >= std::size(buf)) {
+		return {};
+	}
+	std::wstring lower(buf, len);
+	while (!lower.empty() && lower.back() == L'\\') {
+		lower.pop_back();
+	}
+	for (auto& ch: lower) {
+		ch = static_cast<wchar_t>(std::towlower(ch));
+	}
+	constexpr std::wstring_view kDevicePrefix = L"\\device\\";
+	if (!lower.starts_with(kDevicePrefix)) {
+		return {};
+	}
+	// Require at least volume + one subdirectory so a bare volume root is never matched.
+	const auto rest = std::wstring_view(lower).substr(kDevicePrefix.size());
+	if (rest.find(L'\\') == std::wstring_view::npos) {
+		return {};
+	}
+	lower.push_back(L'\\');
+	return lower;
+}
+
+const std::vector<std::wstring>& GetResolvedNvidiaCachePrefixes() {
+	static const std::vector<std::wstring> prefixes = [] {
+		std::vector<std::wstring> out;
+		wchar_t                   local_app[MAX_PATH] {};
+		const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+		if (len == 0 || len >= MAX_PATH) {
+			return out;
+		}
+		const std::wstring base(local_app, len);
+		for (const wchar_t* sub: {L"\\NVIDIA\\GLCache", L"\\NVIDIA\\NV_Cache", L"\\NVIDIA\\DXCache"}) {
+			auto resolved = ResolveCachePrefixNt(base + sub);
+			if (!resolved.empty() &&
+			    std::find(out.begin(), out.end(), resolved) == out.end()) {
+				out.push_back(std::move(resolved));
+			}
+		}
+		return out;
+	}();
+	return prefixes;
+}
+
 bool IsNvidiaShaderCachePath(const wchar_t* path, DWORD len) {
 	if (path == nullptr || len == 0) {
 		return false;
@@ -79,8 +142,27 @@ bool IsNvidiaShaderCachePath(const wchar_t* path, DWORD len) {
 	for (auto& ch: lower) {
 		ch = static_cast<wchar_t>(std::towlower(ch));
 	}
-	return lower.find(L"\\nvidia\\glcache\\") != std::wstring::npos ||
-	       lower.find(L"\\nvidia\\nv_cache\\") != std::wstring::npos;
+	if (lower.find(L"\\nvidia\\glcache\\") != std::wstring::npos ||
+	    lower.find(L"\\nvidia\\nv_cache\\") != std::wstring::npos ||
+	    lower.find(L"\\nvidia\\dxcache\\") != std::wstring::npos) {
+		return true;
+	}
+	for (const auto& prefix: GetResolvedNvidiaCachePrefixes()) {
+		if (lower.starts_with(prefix)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HasPhysicalRamPressure() noexcept {
+	MEMORYSTATUSEX mem {};
+	mem.dwLength = sizeof(mem);
+	if (GlobalMemoryStatusEx(&mem) == 0) {
+		return false;
+	}
+	return mem.ullAvailPhys < kPressureRamFloorBytes &&
+	       mem.ullAvailPageFile >= kPressureRamFloorBytes;
 }
 
 size_t TrimNvidiaCacheRegions(const TrimApis& apis, const std::stop_token& stop) {
@@ -141,6 +223,35 @@ DriverCacheTrimmer::~DriverCacheTrimmer() {
 
 void DriverCacheTrimmer::NotifyPipelineCompiled() noexcept {
 	g_compile_epoch.fetch_add(1, std::memory_order_relaxed);
+	g_wake_cv.notify_all();
+}
+
+void DriverCacheTrimmer::NotifyPressureOrLongWait() noexcept {
+	g_pressure_wake.store(true, std::memory_order_release);
+	g_wake_cv.notify_all();
+}
+
+size_t DriverCacheTrimmer::TrimNowForWarmup() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* env = std::getenv("KYTY_DRIVER_CACHE_TRIM");
+	if (env != nullptr && std::strcmp(env, "0") == 0) {
+		return 0;
+	}
+	const auto apis = ResolveTrimApis();
+	if (apis.query_vm_info == nullptr || apis.mapped_filename == nullptr) {
+		return 0;
+	}
+	const std::stop_token no_stop;
+	const size_t          trimmed = TrimNvidiaCacheRegions(apis, no_stop);
+	if (trimmed >= kTrimChunkBytes) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "GPU: warmup trimmed {:.1f} MiB of cold NVIDIA shader cache from working set\n",
+		    static_cast<double>(trimmed) / (1024.0 * 1024.0)));
+	}
+	return trimmed;
+#else
+	return 0;
+#endif
 }
 
 void DriverCacheTrimmer::Start(uint32_t vendor_id) {
@@ -161,20 +272,26 @@ void DriverCacheTrimmer::Start(uint32_t vendor_id) {
 		if (apis.query_vm_info == nullptr || apis.mapped_filename == nullptr) {
 			return;
 		}
+		// Resolve relocated junction/symlink cache prefixes once at startup.
+		(void)GetResolvedNvidiaCachePrefixes();
 
-		std::mutex                  wait_mutex;
-		std::condition_variable_any wait_cv;
-		uint32_t                    scheduled_done  = 0;
-		uint64_t                    last_seen_epoch = g_compile_epoch.load(std::memory_order_relaxed);
-		uint64_t                    last_trim_epoch = last_seen_epoch;
-		auto                        last_epoch_time = std::chrono::steady_clock::now();
-		auto                        next_scheduled  = last_epoch_time + kScheduledInterval;
-		auto                        last_burst_trim =
-		    last_epoch_time - kMinBurstTrimGap; // Allow first burst trim immediately after debounce.
+		uint32_t       scheduled_done    = 0;
+		bool           startup_trim_done = false;
+		bool           prev_low_ram      = false;
+		uint64_t       last_seen_epoch   = g_compile_epoch.load(std::memory_order_relaxed);
+		uint64_t       last_trim_epoch   = last_seen_epoch;
+		auto           start_time        = std::chrono::steady_clock::now();
+		auto           last_epoch_time   = start_time;
+		auto           next_scheduled    = start_time + kScheduledInterval;
+		auto           last_burst_trim   = start_time - kMinBurstTrimGap;
+		auto           last_press_trim   = start_time - kMinPressureTrimGap;
 
-		std::unique_lock lock(wait_mutex);
+		std::unique_lock lock(g_wake_mutex);
 		while (!stop.stop_requested()) {
-			wait_cv.wait_for(lock, stop, kPollSlice, [] { return false; });
+			g_wake_cv.wait_for(lock, stop, kPollSlice, [&] {
+				return g_pressure_wake.load(std::memory_order_acquire) ||
+				       g_compile_epoch.load(std::memory_order_relaxed) != last_seen_epoch;
+			});
 			if (stop.stop_requested()) {
 				break;
 			}
@@ -186,8 +303,22 @@ void DriverCacheTrimmer::Start(uint32_t vendor_id) {
 				last_epoch_time = now;
 			}
 
+			const bool pressure_now = HasPhysicalRamPressure();
+			const bool two_low_ram  = prev_low_ram && pressure_now;
+			prev_low_ram            = pressure_now;
+
 			bool do_trim = false;
-			if (scheduled_done < kMaxScheduledLooks && now >= next_scheduled) {
+			if (!startup_trim_done && (now - start_time) >= kStartupSettleDelay) {
+				startup_trim_done = true;
+				do_trim           = true;
+			} else if (g_pressure_wake.exchange(false, std::memory_order_acq_rel) &&
+			           (now - last_press_trim) >= kMinPressureTrimGap) {
+				last_press_trim = now;
+				do_trim         = true;
+			} else if (two_low_ram && (now - last_press_trim) >= kMinPressureTrimGap) {
+				last_press_trim = now;
+				do_trim         = true;
+			} else if (scheduled_done < kMaxScheduledLooks && now >= next_scheduled) {
 				++scheduled_done;
 				next_scheduled = now + kScheduledInterval;
 				do_trim        = true;
