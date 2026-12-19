@@ -16,6 +16,7 @@ struct Context;
 void SetCreation(ffxCreateContextDescUpscale& desc, const Dlss::Creation& creation);
 void SetDispatch(ffxDispatchDescUpscale& desc, const Pssr::Request& request,
                  const Dlss::Inputs& inputs, bool reset, float frame_time);
+[[nodiscard]] float ClampFrameTimeDeltaMs(float measured_ms, float fallback_ms) noexcept;
 
 // Call before the device.
 void Load();
@@ -27,7 +28,8 @@ void               Shutdown();
 // A null context or false means FSR can't take the request.
 [[nodiscard]] Context* CreateContext(const Dlss::Creation& creation);
 [[nodiscard]] bool Evaluate(vk::CommandBuffer command, Context* context,
-                            const Pssr::Request& request, const Dlss::Inputs& inputs, bool reset);
+                            const Pssr::Request& request, const Dlss::Inputs& inputs, bool reset,
+                            float frame_time_ms = 0.0f);
 void               ReleaseContext(Context* context);
 
 } // namespace Libs::Graphics::Fsr

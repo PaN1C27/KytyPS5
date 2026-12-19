@@ -26,6 +26,7 @@ class Shader;
 } // namespace HW
 
 struct GraphicContext;
+struct VulkanImage;
 struct DrawCallInfo;
 struct DrawEmitInfo;
 struct DrawIndexBufferSource;
@@ -219,6 +220,7 @@ public:
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
+	void TrimUpscalerResources();
 	[[nodiscard]] bool HasPendingComputeSync() const noexcept {
 		return m_compute_sync.sync_pending || !m_pending_indirect_dispatches.empty();
 	}
@@ -400,11 +402,14 @@ private:
 		}
 	};
 
-	// A null feature is one the upscaler refused or failed.
+	// A null feature with refused=true is one the upscaler refused or failed.
 	struct UpscalerContext {
-		uint64_t                           context;
-		Dlss::Creation                     creation;
-		std::unique_ptr<Upscaler::Feature> feature;
+		uint64_t                              context = 0;
+		Dlss::Creation                        creation {};
+		std::unique_ptr<Upscaler::Feature>    feature;
+		bool                                  refused           = false;
+		uint64_t                              last_used_gc_tick = 0;
+		std::chrono::steady_clock::time_point last_used_time {};
 	};
 
 	// GET_LOD_STATS counters since their last reset. With --lod-stats a bound T# with counting
@@ -436,9 +441,24 @@ private:
 	std::vector<vk::ImageMemoryBarrier2>  m_pending_image_barriers;
 	std::vector<uint32_t>                 m_rebind_slot_of;
 	std::vector<TextureResolveCacheEntry> m_texture_resolve_cache;
+	void EnsurePssrDescriptorLayout();
+	bool EnsurePssrSharpenScratch(vk::Format format, uint32_t width, uint32_t height);
+	void ReleasePssrSharpenScratch(bool defer);
+	void DispatchPssrSharpen(CommandBuffer& buffer, vk::ImageView source_view,
+	                         vk::ImageView dest_view, vk::Format output_format, uint32_t width,
+	                         uint32_t height, float strength, Config::PssrSharpenMode mode,
+	                         const uint32_t (&output_channels)[4]);
+
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	vk::PipelineLayout                    m_pssr_sharpen_pipeline_layout = nullptr;
+	std::array<vk::Pipeline, 4>           m_pssr_sharpen_pipelines {};
+	std::unique_ptr<VulkanImage>          m_pssr_sharpen_scratch;
+	vk::ImageView                         m_pssr_sharpen_scratch_view = nullptr;
+	uint64_t                              m_pssr_sharpen_last_used_gc_tick = 0;
+	uint64_t                              m_upscaler_gc_tick = 0;
+	Upscaler::BudgetPolicy                m_upscaler_budget;
 	vk::PipelineLayout                    m_dispatch_threads_pipeline_layout = nullptr;
 	vk::Pipeline                          m_dispatch_threads_pipeline        = nullptr;
 	std::unique_ptr<StreamBuffer>         m_indirect_dispatch_buffer;

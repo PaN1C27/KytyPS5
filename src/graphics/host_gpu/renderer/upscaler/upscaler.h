@@ -3,10 +3,103 @@
 
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 // PSSR's temporal upscaler: DLSS or FSR, whichever the config selects and loads.
 namespace Libs::Graphics::Upscaler {
+
+// Pure, unit-testable VRAM-budget-aware idle eviction and thrash-backoff policy
+// modeled on VODKA v0.8.1 (dlss.rs).
+class BudgetPolicy {
+public:
+	static constexpr uint64_t                  kPressureHeadroomBytes = 1024ull * 1024 * 1024;
+	static constexpr uint64_t                  kPressureIdleGcTicks   = 180;
+	static constexpr uint64_t                  kOverBudgetIdleGcTicks = 2;
+	static constexpr std::chrono::milliseconds kPressureIdleDuration {3000};
+	static constexpr std::chrono::milliseconds kNormalIdleDuration {15000};
+	static constexpr std::chrono::milliseconds kThrashWindow {15000};
+
+	enum class Pressure : uint8_t { Normal, LowHeadroom, OverBudget };
+
+	[[nodiscard]] static constexpr Pressure ClassifyPressure(uint64_t budget_bytes,
+	                                                         uint64_t used_bytes) noexcept {
+		if (budget_bytes == 0) {
+			return Pressure::Normal;
+		}
+		if (used_bytes > budget_bytes) {
+			return Pressure::OverBudget;
+		}
+		if ((budget_bytes - used_bytes) < kPressureHeadroomBytes) {
+			return Pressure::LowHeadroom;
+		}
+		return Pressure::Normal;
+	}
+
+	[[nodiscard]] bool ShouldEvict(Pressure pressure, uint64_t idle_gc_ticks,
+	                               std::chrono::milliseconds idle_time) const noexcept {
+		if (pressure == Pressure::OverBudget) {
+			return idle_gc_ticks >= kOverBudgetIdleGcTicks;
+		}
+		if (m_eviction_suppressed) {
+			return false;
+		}
+		if (pressure == Pressure::LowHeadroom) {
+			return idle_gc_ticks >= kPressureIdleGcTicks && idle_time >= kPressureIdleDuration;
+		}
+		return idle_time >= kNormalIdleDuration;
+	}
+
+	void RecordEviction(uint64_t context_id, const Dlss::Creation& creation,
+	                    std::chrono::steady_clock::time_point now) noexcept {
+		m_recent[m_next_slot] = {context_id, creation, now, true};
+		m_next_slot           = (m_next_slot + 1u) % m_recent.size();
+	}
+
+	// Returns true on the transition that latches eviction suppression due to rapid re-creation.
+	[[nodiscard]] bool NoteCreation(uint64_t context_id, const Dlss::Creation& creation,
+	                                std::chrono::steady_clock::time_point now) noexcept {
+		if (m_eviction_suppressed) {
+			return false;
+		}
+		for (auto& entry: m_recent) {
+			if (!entry.valid || entry.context_id != context_id || !(entry.creation == creation)) {
+				continue;
+			}
+			entry.valid = false;
+			if (now >= entry.evicted_at &&
+			    std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.evicted_at) <
+			        kThrashWindow) {
+				m_eviction_suppressed = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	[[nodiscard]] bool EvictionSuppressed() const noexcept { return m_eviction_suppressed; }
+
+	void Reset() noexcept {
+		m_recent              = {};
+		m_next_slot           = 0;
+		m_eviction_suppressed = false;
+	}
+
+private:
+	struct EvictionRecord {
+		uint64_t                              context_id = 0;
+		Dlss::Creation                        creation {};
+		std::chrono::steady_clock::time_point evicted_at {};
+		bool                                  valid = false;
+	};
+
+	std::array<EvictionRecord, 8> m_recent {};
+	size_t                        m_next_slot           = 0;
+	bool                          m_eviction_suppressed = false;
+};
 
 // A PSSR context's history; destroying it releases the upscaler's resources.
 class Feature {

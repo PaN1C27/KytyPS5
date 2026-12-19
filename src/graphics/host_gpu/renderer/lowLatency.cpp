@@ -57,6 +57,8 @@ struct RuntimeState {
 	std::atomic<bool>      initialized              {false};
 	std::atomic<bool>      shutting_down            {false};
 	std::atomic<bool>      sleep_paused             {false};
+	std::atomic<bool>      pacing_held              {false};
+	std::atomic<uint32_t>  min_interval_us          {0};
 	std::atomic<int32_t>   last_gpu_busy_percent    {-1};
 	std::atomic<uint64_t>  sleep_value              {0};
 	std::atomic<uint32_t>  active_sleep_waits       {0};
@@ -139,7 +141,7 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateSwapchainKHR(
 	sleep_mode.lowLatencyMode    = start_paused ? VK_FALSE : VK_TRUE;
 	sleep_mode.lowLatencyBoost   =
 	    (!start_paused && g_state.mode == Config::LowLatencyMode::Boost) ? VK_TRUE : VK_FALSE;
-	sleep_mode.minimumIntervalUs = 0;
+	sleep_mode.minimumIntervalUs = g_state.min_interval_us.load(std::memory_order_acquire);
 
 	const VkResult mode_result = g_state.fn_set_sleep_mode(device, *pSwapchain, &sleep_mode);
 	if (mode_result == VK_SUCCESS) {
@@ -322,11 +324,14 @@ VKAPI_ATTR VkResult VKAPI_CALL HookQueuePresentKHR(VkQueue queue,
 		    raw_busy >= 0 ? std::optional<uint64_t>(static_cast<uint64_t>(raw_busy))
 		                  : std::nullopt;
 
+		const bool held_for_pacing = g_state.pacing_held.exchange(false, std::memory_order_acq_rel);
 		CpuBoundDetector::Transition transition = CpuBoundDetector::Transition::None;
 		{
 			std::lock_guard tracker_lock(g_state.tracker_mutex);
 			transition = g_state.cpu_bound.ObserveFrame(
-			    {.present_us = present_us, .gpu_busy_percent = busy_opt, .held_for_pacing = false});
+			    {.present_us       = present_us,
+			     .gpu_busy_percent = busy_opt,
+			     .held_for_pacing  = held_for_pacing});
 		}
 
 		if (g_state.cpu_sleep_policy == CpuSleepPolicy::Auto &&
@@ -339,7 +344,7 @@ VKAPI_ATTR VkResult VKAPI_CALL HookQueuePresentKHR(VkQueue queue,
 			sleep_mode.lowLatencyMode = pause ? VK_FALSE : VK_TRUE;
 			sleep_mode.lowLatencyBoost =
 			    (!pause && g_state.mode == Config::LowLatencyMode::Boost) ? VK_TRUE : VK_FALSE;
-			sleep_mode.minimumIntervalUs = 0;
+			sleep_mode.minimumIntervalUs = g_state.min_interval_us.load(std::memory_order_acquire);
 
 			if (g_state.fn_set_sleep_mode(g_state.device, target_swapchain, &sleep_mode) ==
 			    VK_SUCCESS) {
@@ -691,6 +696,8 @@ void Shutdown(GraphicContext& graphics) {
 	g_state.mode                   = Config::LowLatencyMode::Off;
 	g_state.cpu_sleep_policy       = CpuSleepPolicy::Auto;
 	g_state.sleep_paused.store(false, std::memory_order_relaxed);
+	g_state.pacing_held.store(false, std::memory_order_relaxed);
+	g_state.min_interval_us.store(0, std::memory_order_relaxed);
 	g_state.last_gpu_busy_percent.store(-1, std::memory_order_relaxed);
 	g_state.fn_set_sleep_mode      = nullptr;
 	g_state.fn_latency_sleep       = nullptr;
@@ -870,6 +877,32 @@ void OnFlipCompleted(int bus) {
 		EmitMarkerLocked(g_state.device, g_state.swapchain, plan.present_id,
 		                 VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 	}
+}
+
+void NotifyPacingHeld(bool held) noexcept {
+	if (held) {
+		g_state.pacing_held.store(true, std::memory_order_release);
+	}
+}
+
+void SetMinimumFrameIntervalUs(uint32_t min_interval_us) noexcept {
+	const uint32_t prev = g_state.min_interval_us.exchange(min_interval_us, std::memory_order_acq_rel);
+	if (prev == min_interval_us || !g_state.initialized.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::lock_guard lock(g_state.swapchain_mutex);
+	if (g_state.swapchain == VK_NULL_HANDLE || g_state.fn_set_sleep_mode == nullptr) {
+		return;
+	}
+	const bool               paused = g_state.sleep_paused.load(std::memory_order_acquire);
+	VkLatencySleepModeInfoNV sleep_mode {};
+	sleep_mode.sType          = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+	sleep_mode.pNext          = nullptr;
+	sleep_mode.lowLatencyMode = paused ? VK_FALSE : VK_TRUE;
+	sleep_mode.lowLatencyBoost =
+	    (!paused && g_state.mode == Config::LowLatencyMode::Boost) ? VK_TRUE : VK_FALSE;
+	sleep_mode.minimumIntervalUs = min_interval_us;
+	(void)g_state.fn_set_sleep_mode(g_state.device, g_state.swapchain, &sleep_mode);
 }
 
 } // namespace Libs::Graphics::LowLatency

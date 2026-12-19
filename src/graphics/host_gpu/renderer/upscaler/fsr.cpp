@@ -7,6 +7,9 @@
 
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <mutex>
 #include <string_view>
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -34,12 +37,58 @@ struct Api {
 	PfnFfxDispatch       dispatch;
 };
 
-SDL_SharedObject*      g_module = nullptr;
-Api                    g_api {};
-ffxCreateBackendVKDesc g_backend {};
+std::mutex                            g_init_mutex;
+SDL_SharedObject*                     g_module = nullptr;
+Api                                   g_api {};
+ffxCreateBackendVKDesc                g_backend {};
+bool                                  g_initialized    = false;
+bool                                  g_init_attempted = false;
+std::chrono::steady_clock::time_point g_last_eval_time {};
 
 void Warn(std::string_view text) {
 	Log::WriteToConsoleAndLog(fmt::format("WARNING: FSR: {}; PSSR scales linearly.\n", text));
+}
+
+void ShutdownLocked() {
+	if (g_module != nullptr) {
+		SDL_UnloadObject(g_module);
+		g_module = nullptr;
+	}
+	g_backend        = {};
+	g_initialized    = false;
+	g_init_attempted = false;
+	g_last_eval_time = {};
+}
+
+bool EnsureInitialized() {
+	std::lock_guard lock(g_init_mutex);
+	if (g_initialized) {
+		return true;
+	}
+	if (g_init_attempted || g_module == nullptr ||
+	    g_backend.deviceContext.vkDevice == VK_NULL_HANDLE) {
+		return false;
+	}
+	g_init_attempted = true;
+	// The first version is the one contexts get.
+	uint64_t                count   = 1;
+	const char*             version = nullptr;
+	ffxQueryDescGetVersions versions {{FFX_API_QUERY_DESC_TYPE_GET_VERSIONS, nullptr},
+	                                  FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
+	                                  &g_backend.deviceContext,
+	                                  &count,
+	                                  nullptr,
+	                                  &version};
+	if (g_api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0 ||
+	    version == nullptr) {
+		Warn("amd_fidelityfx_upscaler_vk.dll is missing or has no upscaler for this GPU");
+		ShutdownLocked();
+		return false;
+	}
+	g_initialized = true;
+	Log::WriteToConsoleAndLog(fmt::format("FSR: upscaling PSSR with FSR {} from the DLLs in {}\n",
+	                                      version, Common::PathToString(Config::GetFsrFolder())));
+	return true;
 }
 
 template <typename Function>
@@ -135,6 +184,14 @@ void SetDispatch(ffxDispatchDescUpscale& desc, const Pssr::Request& request, con
 	desc.viewSpaceToMetersFactor = 1.0f;
 }
 
+float ClampFrameTimeDeltaMs(float measured_ms, float fallback_ms) noexcept {
+	float delta = (std::isfinite(measured_ms) && measured_ms > 0.0f) ? measured_ms : fallback_ms;
+	if (!std::isfinite(delta) || delta <= 0.0f) {
+		delta = 1000.0f / 60.0f;
+	}
+	return std::clamp(delta, 1.0f, 100.0f);
+}
+
 void Load() {
 	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::FSR) {
 		return;
@@ -159,39 +216,26 @@ void Load() {
 }
 
 void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr) {
+	std::lock_guard lock(g_init_mutex);
 	if (g_module == nullptr) {
 		return;
 	}
+	// Defer FidelityFX version probing until the first PSSR dispatch.
 	g_backend = {{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, nullptr},
 	             {static_cast<VkDevice>(graphics.device),
 	              static_cast<VkPhysicalDevice>(graphics.physical_device), get_device_proc_addr}};
-	// The first version is the one contexts get.
-	uint64_t                count   = 1;
-	const char*             version = nullptr;
-	ffxQueryDescGetVersions versions {{FFX_API_QUERY_DESC_TYPE_GET_VERSIONS, nullptr},
-	                                  FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
-	                                  &g_backend.deviceContext,
-	                                  &count,
-	                                  nullptr,
-	                                  &version};
-	if (g_api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0 ||
-	    version == nullptr) {
-		Warn("amd_fidelityfx_upscaler_vk.dll is missing or has no upscaler for this GPU");
-		Shutdown();
-		return;
-	}
-	Log::WriteToConsoleAndLog(fmt::format("FSR: upscaling PSSR with FSR {} from the DLLs in {}\n",
-	                                      version, Common::PathToString(Config::GetFsrFolder())));
+	g_initialized    = false;
+	g_init_attempted = false;
+	g_last_eval_time = {};
 }
 
 void Shutdown() {
-	SDL_UnloadObject(g_module);
-	g_module  = nullptr;
-	g_backend = {};
+	std::lock_guard lock(g_init_mutex);
+	ShutdownLocked();
 }
 
 bool Enabled() {
-	return g_module != nullptr;
+	return EnsureInitialized();
 }
 
 Context* CreateContext(const Creation& creation) {
@@ -212,10 +256,22 @@ Context* CreateContext(const Creation& creation) {
 }
 
 bool Evaluate(vk::CommandBuffer command, Context* context, const Pssr::Request& request,
-              const Inputs& inputs, bool reset) {
-	// PSSR has no frame time; the vblank period stands in. FidelityFX reuses a dispatch's views
-	// three dispatches later, which one PSSR dispatch a frame keeps clear of the GPU.
-	const float            frame_time = 1000.0f / static_cast<float>(Config::GetVblankFrequency());
+              const Inputs& inputs, bool reset, float frame_time_ms) {
+	// Measure actual frame delta (clamped to [1, 100] ms per FidelityFX guidance), falling back to
+	// the vblank period on reset or the first dispatch.
+	const float fallback_ms = 1000.0f / static_cast<float>(Config::GetVblankFrequency());
+	float       measured_ms = frame_time_ms;
+	if (measured_ms <= 0.0f) {
+		const auto now = std::chrono::steady_clock::now();
+		if (!reset && g_last_eval_time != std::chrono::steady_clock::time_point {}) {
+			measured_ms =
+			    std::chrono::duration<float, std::milli>(now - g_last_eval_time).count();
+		} else {
+			measured_ms = fallback_ms;
+		}
+		g_last_eval_time = now;
+	}
+	const float            frame_time = ClampFrameTimeDeltaMs(measured_ms, fallback_ms);
 	ffxDispatchDescUpscale desc {{FFX_API_DISPATCH_DESC_TYPE_UPSCALE, nullptr},
 	                             static_cast<VkCommandBuffer>(command)};
 	SetDispatch(desc, request, inputs, reset, frame_time);

@@ -5,6 +5,7 @@
 #include <api/include/vk/ffx_api_vk.h>
 #include <cstdint>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <upscalers/include/ffx_upscale.h>
@@ -133,6 +134,17 @@ TEST(FsrTest, LoadsOnlyWhenSelectedWithTheLoader) {
 		Fsr::Shutdown();
 	}
 	Config::Shutdown();
+}
+
+TEST(FsrTest, FrameTimeDeltaClampsInvalidAndExtremeValues) {
+	constexpr float fallback = 16.6667f;
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(0.0f, fallback), fallback);
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(-5.0f, fallback), fallback);
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(std::numeric_limits<float>::quiet_NaN(), fallback),
+	                fallback);
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(0.25f, fallback), 1.0f);
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(16.67f, fallback), 16.67f);
+	EXPECT_FLOAT_EQ(Fsr::ClampFrameTimeDeltaMs(500.0f, fallback), 100.0f);
 }
 
 } // namespace

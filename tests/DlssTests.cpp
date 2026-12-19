@@ -247,11 +247,12 @@ TEST(DlssTest, CreationSetsTheModeAndFlags) {
 	EXPECT_EQ(values["PerfQualityValue"], Value(2));
 	EXPECT_EQ(values["DLSS.Feature.Create.Flags"],
 	          Value((1 << 0) | (1 << 1) | (1 << 3) | (1 << 6)));
+	EXPECT_EQ(values["FreeMemOnReleaseFeature"], Value(1));
 	for (const char* mode:
 	     {"DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"}) {
 		EXPECT_EQ(values[std::string("DLSS.Hint.Render.Preset.") + mode], Value(11u)) << mode;
 	}
-	EXPECT_EQ(values.size(), 14u);
+	EXPECT_EQ(values.size(), 15u);
 
 	Dlss::SetCreation(recorder, {3840, 2160, 0, 2, 1707, 960, 2560, 1440}, 0);
 	EXPECT_EQ(values["DLSS.Feature.Create.Flags"], Value((1 << 0) | (1 << 1)));
@@ -326,6 +327,14 @@ TEST(DlssTest, LoadsOnlyWhenSelectedWithAFolder) {
 		Dlss::Shutdown();
 	}
 	Config::Shutdown();
+}
+
+TEST(DlssTest, LazyInitDoesNotInitAtStartupAndShutdownIsSafe) {
+	Dlss::Shutdown();
+	EXPECT_FALSE(Dlss::Configured());
+	EXPECT_EQ(Dlss::Capabilities(), nullptr);
+	Dlss::Shutdown();
+	EXPECT_FALSE(Dlss::Configured());
 }
 
 } // namespace

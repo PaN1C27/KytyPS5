@@ -30,6 +30,8 @@ enum class LowLatencyMode { Off, On, Boost };
 
 enum class PssrUpscaler { Linear, DLSS, FSR };
 
+enum class PssrSharpenMode { Rcas, Cas };
+
 // Values are the speaker types games read.
 enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
@@ -78,6 +80,8 @@ struct ConfigOptions {
 	bool                   vr_enabled                  = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
+	float                  pssr_sharpness              = 0.0f;
+	PssrSharpenMode        pssr_sharpen_mode           = PssrSharpenMode::Rcas;
 	std::filesystem::path  dlss_folder;
 	uint32_t               dlss_preset                 = 0; // 0 is the model default
 	std::filesystem::path  fsr_folder;
@@ -86,6 +90,7 @@ struct ConfigOptions {
 	bool                   network_connected           = false;
 	bool                   psn_emulation_enabled       = false;
 	uint32_t               vblank_frequency            = 60;
+	uint32_t               fps_cap                     = 0; // 0 is off
 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
 	bool                   shader_validation_enabled   = false;
@@ -155,6 +160,8 @@ bool     StretchEnabled();
 bool     VrEnabled();
 bool     Ps5ProEnabled();
 PssrUpscaler GetPssrUpscaler();
+float GetPssrSharpness();
+PssrSharpenMode GetPssrSharpenMode();
 const std::filesystem::path& GetDlssFolder();
 uint32_t GetDlssPreset();
 const std::filesystem::path& GetFsrFolder();
@@ -163,6 +170,7 @@ bool     GuestTscEnabled();
 bool     IsNetworkConnected();
 bool     PsnEmulationEnabled();
 uint32_t GetVblankFrequency();
+uint32_t GetFpsCap();
 uint32_t GetConsoleLanguage();
 bool     VulkanValidationEnabled();
 

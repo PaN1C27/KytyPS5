@@ -1,0 +1,223 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+#ifndef SHARPEN_HDR
+#define SHARPEN_HDR 1
+#endif
+
+#ifndef SHARPEN_CAS
+#define SHARPEN_CAS 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D source;
+layout(binding = 1) writeonly uniform image2D destination;
+layout(push_constant, std430) uniform Parameters {
+	uvec2 size;
+	float strength;
+	uint  reserved;
+	uvec4 output_channels;
+} parameters;
+
+vec3 sanitize(vec3 c) {
+	return vec3(
+	    (c.r > 0.0) ? min(c.r, 65504.0) : 0.0,
+	    (c.g > 0.0) ? min(c.g, 65504.0) : 0.0,
+	    (c.b > 0.0) ? min(c.b, 65504.0) : 0.0
+	);
+}
+
+float max3(vec3 v) {
+	return max(v.r, max(v.g, v.b));
+}
+
+vec4 load_clamped(ivec2 p) {
+	ivec2 max_coord = max(ivec2(parameters.size) - 1, ivec2(0));
+	ivec2 q         = clamp(p, ivec2(0), max_coord);
+	return texelFetch(source, q, 0);
+}
+
+#if SHARPEN_HDR
+// Hue-preserving log/sqrt mapping for the full finite FP16 HDR range into [0, 1).
+// Returns vec4(work_rgb, max3(sanitized_rgb)) so tiled RCAS reuses both across neighbors.
+vec4 to_work_hdr_and_max(vec3 raw_rgb) {
+	vec3  c  = sanitize(raw_rgb);
+	float m  = max3(c);
+	float tm = sqrt(log2(1.0 + m) * (1.0 / 16.0));
+	vec3  w  = (m > 0.0) ? c * (tm / m) : vec3(0.0);
+	return vec4(w, m);
+}
+#endif
+
+vec3 to_work(vec3 c) {
+#if SHARPEN_HDR
+	return to_work_hdr_and_max(c).rgb;
+#else
+	return clamp(sanitize(c), 0.0, 1.0);
+#endif
+}
+
+vec3 from_work(vec3 t, float max_linear) {
+#if SHARPEN_HDR
+	t        = max(t, vec3(0.0));
+	float tm = max3(t);
+	if (tm <= 1e-7) {
+		return vec3(0.0);
+	}
+	float u = min(tm, 1.0);
+	float m = exp2(u * u * 16.0) - 1.0;
+	// Limit overshoot both locally and at the FP16 storage ceiling.
+	m = min(m, max_linear * 1.25 + 0.25);
+	m = min(m, 65504.0);
+	return t * (m / tm);
+#else
+	return clamp(t, 0.0, 1.0);
+#endif
+}
+
+float fast_luma(vec3 c) {
+	return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+}
+
+#if !SHARPEN_CAS
+vec3 rcas_filter(vec3 b, vec3 d, vec3 e, vec3 f, vec3 h, float s) {
+	// AMD FidelityFX RCAS with single-pixel noise damping and analytical anti-ringing bounds.
+	float bL = fast_luma(b);
+	float dL = fast_luma(d);
+	float eL = fast_luma(e);
+	float fL = fast_luma(f);
+	float hL = fast_luma(h);
+
+	float nz   = 0.25 * (bL + dL + fL + hL) - eL;
+	float maxL = max(max(max(bL, dL), max(fL, hL)), eL);
+	float minL = min(min(min(bL, dL), min(fL, hL)), eL);
+	nz         = clamp(abs(nz) / max(maxL - minL, 1e-5), 0.0, 1.0);
+	nz         = -0.5 * nz + 1.0;
+
+	vec3 mn4 = min(min(b, d), min(f, h));
+	vec3 mx4 = max(max(b, d), max(f, h));
+
+	vec3 hitMin  = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+	vec3 hitMax  = (vec3(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-5));
+	vec3 lobeRGB = max(-hitMin, hitMax);
+
+	float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+	return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+}
+#endif
+
+void store_swizzled(ivec2 pos, vec4 color) {
+	vec4 stored = vec4(0.0);
+	for (uint channel = 0u; channel < 4u; ++channel) {
+		uint selected = parameters.output_channels[channel];
+		if (selected < 4u) {
+			stored[channel] = color[selected];
+		}
+	}
+	imageStore(destination, pos, stored);
+}
+
+#if SHARPEN_HDR && !SHARPEN_CAS
+// 10x10 work-space tile for an 8x8 workgroup plus its 1-pixel cross halo.
+// Each cell stores vec4(to_work_hdr(rgb), max3(sanitize(rgb))) so log2/sqrt runs once per pixel.
+shared vec4 g_tile[10][10];
+
+void main() {
+	uvec2 tid          = gl_GlobalInvocationID.xy;
+	uvec2 gid          = gl_WorkGroupID.xy;
+	uvec2 gtid         = gl_LocalInvocationID.xy;
+	uint  gi           = gl_LocalInvocationIndex;
+	ivec2 group_origin = ivec2(gid * 8u);
+	ivec2 pos          = ivec2(tid);
+
+	// All 64 threads participate unconditionally before barrier().
+	vec4 center                      = load_clamped(pos);
+	vec4 e_tap                       = to_work_hdr_and_max(center.rgb);
+	g_tile[gtid.y + 1u][gtid.x + 1u] = e_tap;
+
+	// Lanes 0..31 load the 32 cross-neighborhood halo pixels.
+	if (gi < 32u) {
+		uint  is_vertical            = (gi >> 4u) & 1u;
+		uint  is_far                 = (gi >> 3u) & 1u;
+		uint  lane                   = gi & 7u;
+		uint  side                   = is_far * 9u;
+		uvec2 tile_xy                = (is_vertical != 0u) ? uvec2(side, lane + 1u)
+		                                                   : uvec2(lane + 1u, side);
+		ivec2 halo_offset            = ivec2(tile_xy) - ivec2(1, 1);
+		g_tile[tile_xy.y][tile_xy.x] = to_work_hdr_and_max(
+		    load_clamped(group_origin + halo_offset).rgb);
+	}
+
+	barrier();
+
+	if (any(greaterThanEqual(tid, parameters.size))) {
+		return;
+	}
+
+	vec4 b_tap = g_tile[gtid.y     ][gtid.x + 1u];
+	vec4 d_tap = g_tile[gtid.y + 1u][gtid.x     ];
+	vec4 f_tap = g_tile[gtid.y + 1u][gtid.x + 2u];
+	vec4 h_tap = g_tile[gtid.y + 2u][gtid.x + 1u];
+
+	float max_lin = max(max(max(b_tap.w, d_tap.w), max(f_tap.w, h_tap.w)), e_tap.w);
+	float s       = clamp(parameters.strength, 0.0, 1.0);
+	vec3  outRGB  = rcas_filter(b_tap.rgb, d_tap.rgb, e_tap.rgb, f_tap.rgb, h_tap.rgb, s);
+
+	store_swizzled(pos, vec4(from_work(outRGB, max_lin), center.a));
+}
+#else
+void main() {
+	uvec2 tid = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(tid, parameters.size))) {
+		return;
+	}
+	ivec2 pos    = ivec2(tid);
+	vec4  center = load_clamped(pos);
+	vec3  b_lin  = sanitize(load_clamped(pos + ivec2( 0, -1)).rgb);
+	vec3  d_lin  = sanitize(load_clamped(pos + ivec2(-1,  0)).rgb);
+	vec3  e_lin  = sanitize(center.rgb);
+	vec3  f_lin  = sanitize(load_clamped(pos + ivec2( 1,  0)).rgb);
+	vec3  h_lin  = sanitize(load_clamped(pos + ivec2( 0,  1)).rgb);
+
+	vec3 b = to_work(b_lin);
+	vec3 d = to_work(d_lin);
+	vec3 e = to_work(e_lin);
+	vec3 f = to_work(f_lin);
+	vec3 h = to_work(h_lin);
+
+	float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))),
+	                    max3(e_lin));
+	float s       = clamp(parameters.strength, 0.0, 1.0);
+
+#if SHARPEN_CAS
+	// AMD FidelityFX CAS with 3x3 soft min/max.
+	vec3 a_lin = sanitize(load_clamped(pos + ivec2(-1, -1)).rgb);
+	vec3 c_lin = sanitize(load_clamped(pos + ivec2( 1, -1)).rgb);
+	vec3 g_lin = sanitize(load_clamped(pos + ivec2(-1,  1)).rgb);
+	vec3 i_lin = sanitize(load_clamped(pos + ivec2( 1,  1)).rgb);
+	vec3 a     = to_work(a_lin);
+	vec3 c     = to_work(c_lin);
+	vec3 g     = to_work(g_lin);
+	vec3 i     = to_work(i_lin);
+	max_lin    = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+
+	vec3 mnRGB  = min(min(min(d, e), min(f, b)), h);
+	vec3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
+	mnRGB += mnRGB2;
+
+	vec3 mxRGB  = max(max(max(d, e), max(f, b)), h);
+	vec3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
+	mxRGB += mxRGB2;
+
+	vec3 rcpMRGB      = 1.0 / max(mxRGB, vec3(1e-5));
+	vec3 ampRGB       = sqrt(clamp(min(mnRGB, vec3(2.0) - mxRGB) * rcpMRGB, 0.0, 1.0));
+	vec3 wRGB         = ampRGB * (-0.2 * s);
+	vec3 rcpWeightRGB = 1.0 / (vec3(1.0) + 4.0 * wRGB);
+	vec3 outRGB       = ((b + d + f + h) * wRGB + e) * rcpWeightRGB;
+#else
+	vec3 outRGB = rcas_filter(b, d, e, f, h, s);
+#endif
+
+	store_swizzled(pos, vec4(from_work(outRGB, max_lin), center.a));
+}
+#endif

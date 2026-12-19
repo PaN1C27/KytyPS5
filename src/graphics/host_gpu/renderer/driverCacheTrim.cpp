@@ -50,10 +50,28 @@ constexpr auto      kPollSlice             = std::chrono::seconds(2);
 using QueryVirtualMemoryInfoFn = BOOL(WINAPI*)(HANDLE, const void*, WIN32_MEMORY_INFORMATION_CLASS,
                                                PVOID, SIZE_T, PSIZE_T);
 using GetMappedFileNameWFn     = DWORD(WINAPI*)(HANDLE, LPVOID, LPWSTR, DWORD);
+using EmptyWorkingSetFn        = BOOL(WINAPI*)(HANDLE);
+
+struct ProcessMemoryCountersEx {
+	DWORD  cb;
+	DWORD  PageFaultCount;
+	SIZE_T PeakWorkingSetSize;
+	SIZE_T WorkingSetSize;
+	SIZE_T QuotaPeakPagedPoolUsage;
+	SIZE_T QuotaPagedPoolUsage;
+	SIZE_T QuotaPeakNonPagedPoolUsage;
+	SIZE_T QuotaNonPagedPoolUsage;
+	SIZE_T PagefileUsage;
+	SIZE_T PeakPagefileUsage;
+	SIZE_T PrivateUsage;
+};
+using GetProcessMemoryInfoFn = BOOL(WINAPI*)(HANDLE, ProcessMemoryCountersEx*, DWORD);
 
 struct TrimApis {
 	QueryVirtualMemoryInfoFn query_vm_info   = nullptr;
 	GetMappedFileNameWFn     mapped_filename = nullptr;
+	GetProcessMemoryInfoFn   get_mem_info    = nullptr;
+	EmptyWorkingSetFn        empty_ws        = nullptr;
 };
 
 TrimApis ResolveTrimApis() {
@@ -69,14 +87,67 @@ TrimApis ResolveTrimApis() {
 		}
 		apis.mapped_filename = reinterpret_cast<GetMappedFileNameWFn>(
 		    GetProcAddress(k32, "K32GetMappedFileNameW"));
+		apis.get_mem_info = reinterpret_cast<GetProcessMemoryInfoFn>(
+		    GetProcAddress(k32, "K32GetProcessMemoryInfo"));
+		apis.empty_ws =
+		    reinterpret_cast<EmptyWorkingSetFn>(GetProcAddress(k32, "K32EmptyWorkingSet"));
 	}
-	if (apis.mapped_filename == nullptr) {
+	if (apis.mapped_filename == nullptr || apis.get_mem_info == nullptr || apis.empty_ws == nullptr) {
 		if (HMODULE psapi = LoadLibraryW(L"psapi.dll")) {
-			apis.mapped_filename =
-			    reinterpret_cast<GetMappedFileNameWFn>(GetProcAddress(psapi, "GetMappedFileNameW"));
+			if (apis.mapped_filename == nullptr) {
+				apis.mapped_filename = reinterpret_cast<GetMappedFileNameWFn>(
+				    GetProcAddress(psapi, "GetMappedFileNameW"));
+			}
+			if (apis.get_mem_info == nullptr) {
+				apis.get_mem_info = reinterpret_cast<GetProcessMemoryInfoFn>(
+				    GetProcAddress(psapi, "GetProcessMemoryInfo"));
+			}
+			if (apis.empty_ws == nullptr) {
+				apis.empty_ws =
+				    reinterpret_cast<EmptyWorkingSetFn>(GetProcAddress(psapi, "EmptyWorkingSet"));
+			}
 		}
 	}
 	return apis;
+}
+
+size_t MaybeTrimWarmupWorkingSetOnce(const TrimApis& apis) noexcept {
+	if (apis.get_mem_info == nullptr || apis.empty_ws == nullptr) {
+		return 0;
+	}
+	static std::atomic<bool> s_ws_trimmed {false};
+	if (s_ws_trimmed.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	const HANDLE            proc = GetCurrentProcess();
+	ProcessMemoryCountersEx before {};
+	before.cb = sizeof(before);
+	if (apis.get_mem_info(proc, &before, before.cb) == 0) {
+		return 0;
+	}
+	constexpr SIZE_T kMinFileBackedBloat = 2ull * 1024 * 1024 * 1024;
+	if (before.WorkingSetSize <= before.PrivateUsage ||
+	    (before.WorkingSetSize - before.PrivateUsage) < kMinFileBackedBloat ||
+	    before.PrivateUsage > (before.WorkingSetSize / 4u)) {
+		return 0;
+	}
+	if (s_ws_trimmed.exchange(true, std::memory_order_acq_rel)) {
+		return 0;
+	}
+	if (apis.empty_ws(proc) == 0) {
+		return 0;
+	}
+	ProcessMemoryCountersEx after {};
+	after.cb = sizeof(after);
+	if (apis.get_mem_info(proc, &after, after.cb) == 0 ||
+	    before.WorkingSetSize <= after.WorkingSetSize) {
+		return 0;
+	}
+	const size_t freed = static_cast<size_t>(before.WorkingSetSize - after.WorkingSetSize);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "GPU: warmup one-shot working-set trim freed {:.1f} MiB of clean file-backed pages\n",
+	    static_cast<double>(freed) / (1024.0 * 1024.0)));
+	return freed;
 }
 
 std::wstring ResolveCachePrefixNt(const std::wstring& dir) {
@@ -242,12 +313,13 @@ size_t DriverCacheTrimmer::TrimNowForWarmup() noexcept {
 		return 0;
 	}
 	const std::stop_token no_stop;
-	const size_t          trimmed = TrimNvidiaCacheRegions(apis, no_stop);
+	size_t                trimmed = TrimNvidiaCacheRegions(apis, no_stop);
 	if (trimmed >= kTrimChunkBytes) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: warmup trimmed {:.1f} MiB of cold NVIDIA shader cache from working set\n",
 		    static_cast<double>(trimmed) / (1024.0 * 1024.0)));
 	}
+	trimmed += MaybeTrimWarmupWorkingSetOnce(apis);
 	return trimmed;
 #else
 	return 0;

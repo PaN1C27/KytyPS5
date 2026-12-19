@@ -51,8 +51,10 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include <vulkan/vulkan_format_traits.hpp>
+#include "graphics/presentation/framePacer.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -618,6 +620,11 @@ struct RenderExecutorTestAccess {
 
   static bool NonComputeActive(const RenderExecutor &executor) {
     return executor.m_compute_sync.non_compute_active;
+  }
+
+  static bool HasPssrSharpenScratch(const RenderExecutor &executor) {
+    return executor.m_pssr_sharpen_scratch != nullptr &&
+           executor.m_pssr_sharpen_scratch_view != nullptr;
   }
 
   static bool TryConsumeComputeFill(RenderExecutor &executor,
@@ -29600,6 +29607,449 @@ public:
         scheduler.Finish();
       }
       scheduler.Finish();
+    }
+
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckVodkaUpscalerAndPacer() {
+    constexpr const char *name = "VodkaUpscalerAndPacer";
+
+    // 1. FramePacer deterministic unit checks (synthetic clock).
+    {
+      using namespace std::chrono;
+      using Libs::VideoOut::FramePacer;
+
+      // ParseRebaseEnv defaults true except explicit opt-out tokens.
+      Require(name, "ParseRebaseEnv defaults",
+              FramePacer::ParseRebaseEnv(nullptr) &&
+                  FramePacer::ParseRebaseEnv("") &&
+                  FramePacer::ParseRebaseEnv("1") &&
+                  FramePacer::ParseRebaseEnv("true") &&
+                  FramePacer::ParseRebaseEnv("on"),
+              "ParseRebaseEnv should default to true");
+      Require(name, "ParseRebaseEnv opt-outs",
+              !FramePacer::ParseRebaseEnv("0") &&
+                  !FramePacer::ParseRebaseEnv("off") &&
+                  !FramePacer::ParseRebaseEnv("OFF") &&
+                  !FramePacer::ParseRebaseEnv("false") &&
+                  !FramePacer::ParseRebaseEnv("no") &&
+                  !FramePacer::ParseRebaseEnv(" 0 "),
+              "ParseRebaseEnv did not recognize opt-out value");
+
+      // SplitWait 1.5 ms spin margin.
+      const auto s0 = FramePacer::SplitWait(nanoseconds{0});
+      const auto s1 = FramePacer::SplitWait(microseconds{500});
+      const auto s2 = FramePacer::SplitWait(microseconds{1500});
+      const auto s3 = FramePacer::SplitWait(microseconds{16667});
+      Require(name, "SplitWait boundaries",
+              s0.coarse_sleep == nanoseconds{0} && s0.spin_tail == nanoseconds{0} &&
+                  s1.coarse_sleep == nanoseconds{0} && s1.spin_tail == microseconds{500} &&
+                  s2.coarse_sleep == nanoseconds{0} && s2.spin_tail == microseconds{1500} &&
+                  s3.coarse_sleep == microseconds{15167} && s3.spin_tail == microseconds{1500},
+              "SplitWait did not split coarse sleep and 1.5 ms spin tail accurately");
+
+      // Zero cumulative drift over 3,600 ticks at 60 Hz.
+      const auto origin = steady_clock::time_point{seconds{1000}};
+      constexpr auto period_60 = nanoseconds{16'666'666};
+      FramePacer pacer_60(true);
+      pacer_60.Reset(origin, period_60);
+      auto sim_now = origin;
+      for (uint64_t i = 1; i <= 3600; ++i) {
+        const auto plan = pacer_60.PlanNextTick(sim_now);
+        Require(name, "zero drift tick",
+                !plan.missed && !plan.rebased && plan.tick == i &&
+                    plan.deadline == origin + period_60 * static_cast<int64_t>(i),
+                "absolute tick grid drifted or missed on synthetic 60 Hz schedule");
+        sim_now = plan.deadline;
+      }
+
+      // Multi-tick hitch collapse & rebase ON (77 ms stall on 10 ms grid).
+      constexpr auto period_10 = milliseconds{10};
+      FramePacer rebase_on(true);
+      rebase_on.Reset(origin, period_10);
+      const auto hitch = origin + milliseconds{77};
+      const auto late_on = rebase_on.PlanNextTick(hitch);
+      Require(name, "hitch rebase ON",
+              late_on.missed && late_on.rebased && late_on.wait == nanoseconds{0} &&
+                  late_on.tick == 7u && late_on.skipped_ticks == 6u,
+              "hitch collapse with rebase ON produced wrong plan");
+      const auto after_on = rebase_on.PlanNextTick(hitch + milliseconds{1});
+      Require(name, "post-hitch full interval ON",
+              !after_on.missed && after_on.tick == 8u && after_on.wait == milliseconds{9} &&
+                  after_on.deadline == hitch + period_10,
+              "rebase ON did not schedule next tick a full period after hitch");
+
+      // Rebase OFF preserves fixed grid phase after backlog collapse.
+      FramePacer rebase_off(false);
+      rebase_off.Reset(origin, period_10);
+      const auto late_off = rebase_off.PlanNextTick(hitch);
+      Require(name, "hitch rebase OFF",
+              late_off.missed && !late_off.rebased && late_off.wait == nanoseconds{0} &&
+                  late_off.tick == 7u && late_off.skipped_ticks == 6u,
+              "hitch collapse with rebase OFF produced wrong plan");
+      const auto after_off = rebase_off.PlanNextTick(hitch + milliseconds{1});
+      Require(name, "post-hitch fixed grid OFF",
+              !after_off.missed && after_off.tick == 8u && after_off.wait == milliseconds{2} &&
+                  after_off.deadline == origin + milliseconds{80},
+              "rebase OFF did not align back to original fixed grid");
+
+      // WaitUntilDeadline synthetic clock verification.
+      auto clock_cur = origin;
+      nanoseconds slept{0};
+      uint32_t spin_polls = 0;
+      const auto target = origin + milliseconds{10};
+      FramePacer::WaitUntilDeadline(
+          target,
+          [&] {
+            if (slept.count() > 0 && clock_cur < target) {
+              clock_cur += microseconds{500};
+              ++spin_polls;
+            }
+            return clock_cur;
+          },
+          [&](nanoseconds d) {
+            slept = d;
+            clock_cur += d;
+          });
+      Require(name, "WaitUntilDeadline split and spin",
+              slept == microseconds{8500} && clock_cur >= target && spin_polls == 3u,
+              "WaitUntilDeadline did not sleep coarse portion and spin to exact deadline");
+    }
+
+    // 2. LowLatency CpuBoundDetector held_for_pacing & safe inactive hooks.
+    {
+      LowLatency::CpuBoundDetector det;
+      for (uint32_t i = 0; i < 64; ++i) {
+        const auto t = det.ObserveFrame(
+            {.present_us = 100, .gpu_busy_percent = 30u, .held_for_pacing = true});
+        Require(name, "held_for_pacing stays awake",
+                t == LowLatency::CpuBoundDetector::Transition::None && !det.IsCpuBound(),
+                "pacing-held frames should not trigger CPU-bound Reflex sleep pause");
+      }
+      LowLatency::NotifyPacingHeld(true);
+      LowLatency::SetMinimumFrameIntervalUs(16667u);
+      LowLatency::SetMinimumFrameIntervalUs(0u);
+    }
+
+    // 3. Upscaler::BudgetPolicy VRAM pressure & 15 s thrash backoff.
+    {
+      using namespace std::chrono;
+      using BP = Upscaler::BudgetPolicy;
+      constexpr uint64_t GiB = 1024ull * 1024 * 1024;
+      Require(name, "BudgetPolicy ClassifyPressure",
+              BP::ClassifyPressure(0, 0) == BP::Pressure::Normal &&
+                  BP::ClassifyPressure(16 * GiB, 10 * GiB) == BP::Pressure::Normal &&
+                  BP::ClassifyPressure(16 * GiB, 15 * GiB + 512 * 1024 * 1024) ==
+                      BP::Pressure::LowHeadroom &&
+                  BP::ClassifyPressure(16 * GiB, 16 * GiB + 1) == BP::Pressure::OverBudget,
+              "Upscaler::BudgetPolicy pressure classification mismatch");
+
+      BP policy;
+      Require(name, "BudgetPolicy ShouldEvict thresholds",
+              !policy.ShouldEvict(BP::Pressure::Normal, 300, milliseconds{14999}) &&
+                  policy.ShouldEvict(BP::Pressure::Normal, 10, milliseconds{15000}) &&
+                  !policy.ShouldEvict(BP::Pressure::LowHeadroom, 179, milliseconds{5000}) &&
+                  !policy.ShouldEvict(BP::Pressure::LowHeadroom, 180, milliseconds{2999}) &&
+                  policy.ShouldEvict(BP::Pressure::LowHeadroom, 180, milliseconds{3000}) &&
+                  !policy.ShouldEvict(BP::Pressure::OverBudget, 1, milliseconds{0}) &&
+                  policy.ShouldEvict(BP::Pressure::OverBudget, 2, milliseconds{0}),
+              "Upscaler::BudgetPolicy eviction threshold mismatch");
+
+      const Dlss::Creation creation{3840, 2160, Pssr::kReverseDepth, 0, 1280, 720, 2560, 1440};
+      const auto t0 = steady_clock::time_point{seconds{100}};
+      policy.RecordEviction(1u, creation, t0);
+      // Recreating after >15 s does NOT suppress eviction.
+      Require(name, "BudgetPolicy slow recreate ok",
+              !policy.NoteCreation(1u, creation, t0 + seconds{20}) && !policy.EvictionSuppressed(),
+              "re-creation after thrash window unexpectedly suppressed eviction");
+      // Recreating within 15 s latches eviction suppression.
+      policy.RecordEviction(1u, creation, t0 + seconds{30});
+      Require(name, "BudgetPolicy fast recreate suppresses",
+              policy.NoteCreation(1u, creation, t0 + seconds{35}) && policy.EvictionSuppressed(),
+              "rapid re-creation within 15 s did not suppress idle eviction");
+      Require(name, "BudgetPolicy suppressed skips idle but allows over-budget",
+              !policy.ShouldEvict(BP::Pressure::Normal, 1000, milliseconds{60000}) &&
+                  !policy.ShouldEvict(BP::Pressure::LowHeadroom, 1000, milliseconds{60000}) &&
+                  policy.ShouldEvict(BP::Pressure::OverBudget, 2, milliseconds{0}),
+              "suppressed BudgetPolicy did not respect normal vs over-budget eviction rules");
+    }
+
+    // 4. Live GPU ProcessPssr + Linear-HDR RCAS / CAS sharpening + swizzle + scratch release.
+    {
+      constexpr uintptr_t base = 0x0000000207000000ull;
+      constexpr uint64_t size = 0x200000;
+      constexpr auto linear = Prospero::TileMode::kLinear;
+      constexpr auto tiled = Prospero::TileMode::kStandard256B;
+      constexpr auto f16x4 = Prospero::BufferFormat::k16_16_16_16Float;
+      constexpr auto r11g11b10 = Prospero::BufferFormat::k11_11_10Float;
+      constexpr auto b10g11r11_swz = Prospero::BufferFormat::k10_11_11Float;
+
+      const auto half_to_float = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exp = (h >> 10) & 0x1fu;
+        const uint32_t mant = h & 0x3ffu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+          if (mant == 0) {
+            bits = sign;
+          } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0) {
+              m <<= 1;
+              --e;
+            }
+            m &= 0x3ffu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+          }
+        } else if (exp == 31) {
+          bits = sign | 0x7f800000u | (mant << 13);
+        } else {
+          bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+      };
+      const auto pack_f16x4 = [](uint16_t r, uint16_t g, uint16_t b, uint16_t a) {
+        return std::array<u32, 2>{static_cast<u32>(r) | (static_cast<u32>(g) << 16),
+                                  static_cast<u32>(b) | (static_cast<u32>(a) << 16)};
+      };
+      const auto descriptor = [](uint64_t address, u32 width, u32 height,
+                                 Prospero::BufferFormat format, Prospero::TileMode tile,
+                                 u32 swizzle = DstSel(4, 5, 6, 7)) {
+        ShaderTextureResource result{};
+        result.fields[0] = static_cast<u32>(address >> 8);
+        result.fields[1] = static_cast<u32>(address >> 40) |
+                           (static_cast<u32>(format) << 20) | (((width - 1) & 3) << 30);
+        result.fields[2] = ((width - 1) >> 2) | ((height - 1) << 14);
+        result.fields[3] = swizzle | (static_cast<u32>(tile) << 20) |
+                           (static_cast<u32>(Prospero::ImageType::kColor2D) << 28);
+        result.fields[5] = 0x00700000;
+        return result;
+      };
+
+      EnsureRuntimeContext();
+      int64_t physical = -1;
+      Require(name, "allocate direct mem",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &physical) ==
+                  0,
+              "PSSR sharpen test allocation failed");
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "map direct mem",
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, physical,
+                                                       0x10000) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "PSSR sharpen test mapping failed");
+      std::memset(mapped, 0, size);
+
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        context.MapMemory(base, size);
+        auto &executor = context.GetRenderExecutor();
+        auto &scheduler = context.GetCommandScheduler();
+
+        const auto resolve = [&](const ShaderTextureResource &texture) {
+          ShaderRecompiler::IR::ImageResource resource{};
+          resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+          resource.numeric_class = Prospero::TextureNumericClass::Float;
+          resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+          resource.read = true;
+          ShaderRecompiler::IR::DescriptorValue value{};
+          value.dword_count = 8;
+          std::copy_n(texture.fields, 8, value.dwords.begin());
+          return executor.ResolveTexture(resource, value);
+        };
+        const auto write_linear = [&](const ShaderTextureResource &texture,
+                                      std::span<const u32> texels) {
+          auto info = MakeTilingImage(texture.Format(), texture.Width5() + 1u,
+                                      texture.Height5() + 1u, 1, 1, linear, 0, false);
+          const u32 words_per_texel = info.bytes_per_block / sizeof(u32);
+          std::vector<u32> words(info.data.size / sizeof(u32));
+          for (u32 y = 0; y < info.extent.height; ++y) {
+            std::copy_n(texels.begin() + y * info.extent.width * words_per_texel,
+                        info.extent.width * words_per_texel,
+                        words.begin() + y * info.mip_layout[0].pitch * words_per_texel);
+          }
+          Require(name, "invalidate source",
+                  context.InvalidateMemory(texture.Base40(), info.data.size),
+                  "source fixture outside mapped memory");
+          LibKernel::Memory::WriteBacking(texture.Base40(), words.data(), info.data.size);
+        };
+        const auto run_pssr = [&](const ShaderTextureResource &input,
+                                  const ShaderTextureResource &output, u32 width, u32 height) {
+          Pssr::Request request{};
+          std::copy_n(input.fields, 8, request.input);
+          std::copy_n(output.fields, 8, request.output);
+          request.width = width;
+          request.height = height;
+          constexpr u32 reserved_words = Pssr::RequestDwords + 9;
+          std::vector<u32> packet(reserved_words, 0xdeadbeef);
+          packet[0] = KYTY_PM4(reserved_words, Pm4::IT_NOP, Pm4::R_PSSR);
+          std::memcpy(packet.data() + 1, &request, sizeof(request));
+          Pm4Execution execution;
+          Require(name, "dispatch PSSR packet",
+                  processor.Process(execution, packet) == Pm4ProcessResult::Complete,
+                  "PSSR packet execution failed");
+          const auto binding = resolve(output);
+          return ReadCachedTexel(name, context, binding.image_id, {},
+                                 {output.Width5() + 1u, output.Height5() + 1u, 1},
+                                 binding.desc.view_info.base_layer,
+                                 binding.desc.view_info.base_level);
+        };
+        const auto set_sharpen = [](float strength, Config::PssrSharpenMode mode) {
+          Config::ConfigOptions opts{};
+          opts.pssr_sharpness = strength;
+          opts.pssr_sharpen_mode = mode;
+          Config::Load(opts);
+        };
+
+        // 4a. Flat constant HDR image (4.0, 2.0, 1.0, 0.75) with sharpness=0.0 -> identity & 0 scratch.
+        constexpr uint16_t kH_0_5 = 0x3800u;
+        constexpr uint16_t kH_0_625 = 0x3900u;
+        constexpr uint16_t kH_0_75 = 0x3a00u;
+        constexpr uint16_t kH_1_0 = 0x3c00u;
+        constexpr uint16_t kH_2_0 = 0x4000u;
+        constexpr uint16_t kH_4_0 = 0x4400u;
+        constexpr uint16_t kH_Neg5 = 0xc500u;
+        constexpr uint16_t kH_PosInf = 0x7c00u;
+        constexpr uint16_t kH_NaN = 0x7e00u;
+
+        auto in_flat = descriptor(base, 8, 8, f16x4, linear);
+        auto out_flat = descriptor(base + 0x10000, 8, 8, f16x4, tiled);
+        const auto flat_px = pack_f16x4(kH_4_0, kH_2_0, kH_1_0, kH_0_75);
+        std::vector<u32> flat_data(64 * 2);
+        for (size_t i = 0; i < 64; ++i) {
+          flat_data[i * 2] = flat_px[0];
+          flat_data[i * 2 + 1] = flat_px[1];
+        }
+        write_linear(in_flat, flat_data);
+
+        set_sharpen(0.0f, Config::PssrSharpenMode::Rcas);
+        const auto out_off = run_pssr(in_flat, out_flat, 8, 8);
+        Require(name, "disabled sharpening identity and zero scratch",
+                out_off == flat_data && !RenderExecutorTestAccess::HasPssrSharpenScratch(executor),
+                "sharpness=0 did not match identity or allocated scratch image");
+
+        // 4b. Flat HDR with RCAS sharpness=1.0 -> unchanged within FP16 tolerance & alpha exact.
+        set_sharpen(1.0f, Config::PssrSharpenMode::Rcas);
+        const auto out_flat_rcas = run_pssr(in_flat, out_flat, 8, 8);
+        Require(name, "scratch allocated when sharpening active",
+                RenderExecutorTestAccess::HasPssrSharpenScratch(executor),
+                "sharpened PSSR did not allocate scratch image");
+        for (size_t i = 0; i < 64; ++i) {
+          const float r = half_to_float(static_cast<uint16_t>(out_flat_rcas[i * 2] & 0xffffu));
+          const float g = half_to_float(static_cast<uint16_t>(out_flat_rcas[i * 2] >> 16));
+          const float b = half_to_float(static_cast<uint16_t>(out_flat_rcas[i * 2 + 1] & 0xffffu));
+          const uint16_t a_raw = static_cast<uint16_t>(out_flat_rcas[i * 2 + 1] >> 16);
+          Require(name, "flat HDR RCAS invariant",
+                  std::fabs(r - 4.0f) <= 0.05f && std::fabs(g - 2.0f) <= 0.05f &&
+                      std::fabs(b - 1.0f) <= 0.05f && a_raw == kH_0_75,
+                  "flat HDR region or alpha was distorted by RCAS");
+        }
+
+        // 4c. High-contrast HDR step edge (left=0.5, right=4.0, alpha=0.625) with RCAS & CAS.
+        auto in_edge = descriptor(base + 0x20000, 8, 8, f16x4, linear);
+        auto out_edge = descriptor(base + 0x30000, 8, 8, f16x4, tiled);
+        const auto dark_px = pack_f16x4(kH_0_5, kH_0_5, kH_0_5, kH_0_625);
+        const auto bright_px = pack_f16x4(kH_4_0, kH_4_0, kH_4_0, kH_0_625);
+        std::vector<u32> edge_data(64 * 2);
+        for (u32 y = 0; y < 8; ++y) {
+          for (u32 x = 0; x < 8; ++x) {
+            const auto &px = (x < 4) ? dark_px : bright_px;
+            edge_data[(y * 8 + x) * 2] = px[0];
+            edge_data[(y * 8 + x) * 2 + 1] = px[1];
+          }
+        }
+        write_linear(in_edge, edge_data);
+
+        const auto check_edge = [&](const char *label, const std::vector<u32> &pixels) {
+          constexpr float kCeiling = 4.0f * 1.25f + 0.25f + 0.05f;
+          for (size_t i = 0; i < 64; ++i) {
+            const float r = half_to_float(static_cast<uint16_t>(pixels[i * 2] & 0xffffu));
+            const float g = half_to_float(static_cast<uint16_t>(pixels[i * 2] >> 16));
+            const float b = half_to_float(static_cast<uint16_t>(pixels[i * 2 + 1] & 0xffffu));
+            const uint16_t a_raw = static_cast<uint16_t>(pixels[i * 2 + 1] >> 16);
+            Require(name, label,
+                    std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && r >= 0.0f &&
+                        g >= 0.0f && b >= 0.0f && r <= kCeiling && g <= kCeiling &&
+                        b <= kCeiling && a_raw == kH_0_625,
+                    "sharpened edge pixel violated finiteness, radiance ceiling, or alpha");
+          }
+          // Boundary row y=4: x=3 is dark side, x=4 is bright side.
+          const float dark_edge =
+              half_to_float(static_cast<uint16_t>(pixels[(4 * 8 + 3) * 2] & 0xffffu));
+          const float bright_edge =
+              half_to_float(static_cast<uint16_t>(pixels[(4 * 8 + 4) * 2] & 0xffffu));
+          Require(name, label, (bright_edge - dark_edge) > (4.0f - 0.5f),
+                  "sharpening did not increase edge contrast across HDR step boundary");
+        };
+
+        set_sharpen(0.75f, Config::PssrSharpenMode::Rcas);
+        check_edge("RCAS HDR edge", run_pssr(in_edge, out_edge, 8, 8));
+
+        // 3 consecutive dispatches exercise eGeneral -> eGeneral scratch WAR barrier.
+        set_sharpen(0.75f, Config::PssrSharpenMode::Cas);
+        check_edge("CAS HDR edge 1", run_pssr(in_edge, out_edge, 8, 8));
+        check_edge("CAS HDR edge 2", run_pssr(in_edge, out_edge, 8, 8));
+        check_edge("CAS HDR edge 3", run_pssr(in_edge, out_edge, 8, 8));
+
+        // 4d. NaN / negative / +Inf input sanitization under RCAS HDR.
+        auto in_dirty = descriptor(base + 0x40000, 8, 8, f16x4, linear);
+        auto out_dirty = descriptor(base + 0x50000, 8, 8, f16x4, tiled);
+        std::vector<u32> dirty_data = flat_data;
+        const auto bad_px = pack_f16x4(kH_NaN, kH_Neg5, kH_PosInf, kH_1_0);
+        dirty_data[(3 * 8 + 3) * 2] = bad_px[0];
+        dirty_data[(3 * 8 + 3) * 2 + 1] = bad_px[1];
+        write_linear(in_dirty, dirty_data);
+        set_sharpen(1.0f, Config::PssrSharpenMode::Rcas);
+        const auto out_sanitized = run_pssr(in_dirty, out_dirty, 8, 8);
+        for (size_t i = 0; i < 64; ++i) {
+          const float r = half_to_float(static_cast<uint16_t>(out_sanitized[i * 2] & 0xffffu));
+          const float g = half_to_float(static_cast<uint16_t>(out_sanitized[i * 2] >> 16));
+          const float b = half_to_float(static_cast<uint16_t>(out_sanitized[i * 2 + 1] & 0xffffu));
+          Require(name, "NaN/Inf/negative sanitization",
+                  std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && r >= 0.0f &&
+                      g >= 0.0f && b >= 0.0f && r <= 65504.0f && g <= 65504.0f && b <= 65504.0f,
+                  "sharpen shader leaked NaN, Inf, or negative radiance");
+        }
+
+        // 4e. k10_11_11Float (BGRA storage swizzle) preserves RGB channel order with RCAS.
+        constexpr u32 red = 0x000003c0u, green = 0x001e0000u, blue = 0x78000000u;
+        auto in_swz = descriptor(base + 0x60000, 2, 1, r11g11b10, linear);
+        auto out_swz = descriptor(base + 0x70000, 2, 1, b10g11r11_swz,
+                                  Prospero::TileMode::kStandard64KB, DstSel(4, 5, 6, 1));
+        write_linear(in_swz, std::array<u32, 2>{red, red});
+        set_sharpen(0.5f, Config::PssrSharpenMode::Rcas);
+        const auto swz_res = run_pssr(in_swz, out_swz, 2, 1);
+        Require(name, "k10_11_11Float sharpened swizzle",
+                swz_res == std::vector<u32>{blue, blue},
+                "sharpened k10_11_11Float lost ColorMappingBgra output channel swizzle");
+
+        // 4f. Disabling sharpening releases scratch image immediately (0 VRAM retained).
+        set_sharpen(0.0f, Config::PssrSharpenMode::Rcas);
+        (void)run_pssr(in_flat, out_flat, 8, 8);
+        executor.TrimUpscalerResources();
+        scheduler.Finish();
+        Require(name, "scratch released on disable",
+                !RenderExecutorTestAccess::HasPssrSharpenScratch(executor),
+                "PSSR sharpen scratch was not released after disabling sharpening");
+
+        context.UnmapMemory(base, size);
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      Require(name, "release direct mem",
+              LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+              "PSSR sharpen test allocation release failed");
+      Config::Load(Config::ConfigOptions{});
     }
 
     std::printf("[gpu]     %-32s ok\n", name);
@@ -68953,6 +69403,11 @@ int main(int argc, char **argv) {
     vulkan.CheckVodkaMemoryAndCacheOpts();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vodka-upscaler-pacer-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckVodkaUpscalerAndPacer();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
@@ -69157,6 +69612,7 @@ int main(int argc, char **argv) {
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckVodkaMemoryAndCacheOpts();
+  vulkan.CheckVodkaUpscalerAndPacer();
   vulkan.CheckNativeIndirectDispatch();
   vulkan.CheckIndirectDispatchWorkgroupClamp();
   vulkan.CheckComputeBarrierSync();

@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace Config {
@@ -137,6 +138,15 @@ PssrUpscaler GetPssrUpscaler() {
 	return g_config->pssr_upscaler;
 }
 
+float GetPssrSharpness() {
+	const float value = g_config->pssr_sharpness;
+	return (std::isfinite(value) && value > 0.0f) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+}
+
+PssrSharpenMode GetPssrSharpenMode() {
+	return g_config->pssr_sharpen_mode;
+}
+
 const std::filesystem::path& GetDlssFolder() {
 	return g_config->dlss_folder;
 }
@@ -159,6 +169,10 @@ bool GuestTscEnabled() {
 
 uint32_t GetVblankFrequency() {
 	return std::clamp(g_config->vblank_frequency, 30u, 360u);
+}
+
+uint32_t GetFpsCap() {
+	return g_config->fps_cap == 0 ? 0u : std::clamp(g_config->fps_cap, 15u, 360u);
 }
 
 uint32_t GetConsoleLanguage() {

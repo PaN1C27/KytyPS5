@@ -154,6 +154,11 @@ void MarkInputSample();
 void OnFlipReserved(int bus);
 void OnFlipCompleted(int bus);
 
+// Frame-pacing coordination hooks: tells CpuBoundDetector when a flip was held by an explicit
+// FPS cap and updates VkLatencySleepModeInfoNV::minimumIntervalUs without touching swapchain code.
+void NotifyPacingHeld(bool held) noexcept;
+void SetMinimumFrameIntervalUs(uint32_t min_interval_us) noexcept;
+
 } // namespace LowLatency
 
 } // namespace Libs::Graphics

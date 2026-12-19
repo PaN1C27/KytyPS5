@@ -26,9 +26,15 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <thread>
+
+#if defined(KYTY_PGO_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+#endif
 
 namespace Emulator {
 
@@ -131,11 +137,45 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 	}
 }
 
+#if defined(KYTY_PGO_GENERATE)
+static void FlushPgoProfile() noexcept {
+	static std::atomic<bool> flushing {false};
+	if (!flushing.exchange(true, std::memory_order_acq_rel)) {
+		(void)__llvm_profile_write_file();
+		flushing.store(false, std::memory_order_release);
+	}
+}
+
+static void StartPgoPeriodicFlusher() {
+	unsigned long long interval_sec = 30;
+	if (const char* env = std::getenv("KYTY_PGO_FLUSH_SEC"); env != nullptr && env[0] != '\0') {
+		char*                    end    = nullptr;
+		const unsigned long long parsed = std::strtoull(env, &end, 10);
+		if (end != env && *end == '\0') {
+			interval_sec = parsed;
+		}
+	}
+	if (interval_sec == 0) {
+		return;
+	}
+	std::thread([interval_sec] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(interval_sec));
+			FlushPgoProfile();
+		}
+	}).detach();
+}
+#endif
+
 static void Execute(const std::filesystem::path& game_patch) {
 	std::thread([game_patch] {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();
+#if defined(KYTY_PGO_GENERATE)
+	// std::quick_exit skips CRT atexit handlers where compiler-rt normally writes .profraw.
+	FlushPgoProfile();
+#endif
 	std::quick_exit(0);
 }
 
@@ -172,6 +212,11 @@ void Run(const RunOptions& options) {
 	// Guest threads are still running, so skip KytyClose() and only flush emergency state.
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
+#if defined(KYTY_PGO_GENERATE)
+	ok = at_quick_exit(FlushPgoProfile);
+	EXIT_NOT_IMPLEMENTED(ok != 0);
+	StartPgoPeriodicFlusher();
+#endif
 
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);

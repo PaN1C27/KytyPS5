@@ -87,10 +87,30 @@ function(kyty_apply_pgo target)
 	endif()
 	if(KYTY_PGO_MODE STREQUAL "GENERATE")
 		if(KYTY_CLANG_CL)
+			if(NOT DEFINED _KYTY_CLANG_PROFILE_LIB OR NOT EXISTS "${_KYTY_CLANG_PROFILE_LIB}")
+				execute_process(
+					COMMAND "${CMAKE_CXX_COMPILER}" --print-resource-dir
+					OUTPUT_VARIABLE _kyty_clang_res_dir
+					OUTPUT_STRIP_TRAILING_WHITESPACE
+					RESULT_VARIABLE _kyty_clang_res_rc
+				)
+				set(_kyty_profile_candidate "${_kyty_clang_res_dir}/lib/windows/clang_rt.profile-x86_64.lib")
+				if(_kyty_clang_res_rc EQUAL 0 AND EXISTS "${_kyty_profile_candidate}")
+					file(TO_CMAKE_PATH "${_kyty_profile_candidate}" _kyty_profile_lib_path)
+					set(_KYTY_CLANG_PROFILE_LIB "${_kyty_profile_lib_path}" CACHE FILEPATH "LLVM clang-cl PGO profile runtime library" FORCE)
+				else()
+					message(FATAL_ERROR "KYTY_PGO_MODE=GENERATE requires clang_rt.profile-x86_64.lib (probed: '${_kyty_profile_candidate}')")
+				endif()
+			endif()
 			target_compile_options(${target} PRIVATE "$<${_kyty_pgo_cfg}:/clang:-fprofile-instr-generate>")
-			target_link_options(${target} ${_kyty_link_scope} "$<${_kyty_pgo_cfg}:/clang:-fprofile-instr-generate>")
+			target_compile_definitions(${target} PRIVATE "$<${_kyty_pgo_cfg}:KYTY_PGO_GENERATE=1>")
+			target_link_options(${target} ${_kyty_link_scope}
+				"$<${_kyty_pgo_cfg}:${_KYTY_CLANG_PROFILE_LIB}>"
+				"$<${_kyty_pgo_cfg}:/INCLUDE:__llvm_profile_runtime>"
+			)
 		elseif(CLANG)
 			target_compile_options(${target} PRIVATE "$<${_kyty_pgo_cfg}:-fprofile-instr-generate>")
+			target_compile_definitions(${target} PRIVATE "$<${_kyty_pgo_cfg}:KYTY_PGO_GENERATE=1>")
 			target_link_options(${target} ${_kyty_link_scope} "$<${_kyty_pgo_cfg}:-fprofile-instr-generate>")
 		endif()
 	elseif(KYTY_PGO_MODE STREQUAL "USE")
@@ -109,7 +129,7 @@ function(kyty_apply_pgo target)
 				)
 			endif()
 		else()
-			message(WARNING "KYTY_PGO_MODE=USE requested, but profile file not found: ${KYTY_PGO_PROFILE_PATH}")
+			message(FATAL_ERROR "KYTY_PGO_MODE=USE requested, but profile file not found: ${KYTY_PGO_PROFILE_PATH}")
 		endif()
 	else()
 		message(FATAL_ERROR "Invalid KYTY_PGO_MODE='${KYTY_PGO_MODE}' (expected OFF, GENERATE, or USE)")

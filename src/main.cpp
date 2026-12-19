@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -63,12 +65,17 @@ static void PrintUsage() {
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
 	         "                                       DLSS, or FSR. Default: Linear.\n");
+	::printf("  --pssr-sharpness <0.0-1.0>           Optional linear-HDR PSSR sharpening strength\n"
+	         "                                       (0 = off). Default: 0.\n");
+	::printf("  --pssr-sharpen-mode <value>          PSSR sharpening filter: Rcas or Cas. Default: Rcas.\n");
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
+	::printf("  --fps-cap <num>                      Optional presentation frame-rate cap (15-360,\n"
+	         "                                       0 = off). Default: 0.\n");
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
@@ -148,6 +155,19 @@ static bool ParseUint32(const std::string& value, uint32_t& out) {
 	uint32_t number   = 0;
 	auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
 	if (error != std::errc {} || end != value.data() + value.size()) {
+		return false;
+	}
+	out = number;
+	return true;
+}
+
+static bool ParseFloat(const std::string& value, float& out) {
+	if (value.empty()) {
+		return false;
+	}
+	char*       end    = nullptr;
+	const float number = std::strtof(value.c_str(), &end);
+	if (end == value.c_str() || *end != '\0' || !std::isfinite(number)) {
 		return false;
 	}
 	out = number;
@@ -408,6 +428,18 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid PSSR upscaler: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--pssr-sharpness") {
+			float sharpness = 0.0f;
+			if (!ParseFloat(value, sharpness) || sharpness < 0.0f || sharpness > 1.0f) {
+				::printf("invalid PSSR sharpness (expected 0.0-1.0): %s\n", value.c_str());
+				return false;
+			}
+			options.config.pssr_sharpness = sharpness;
+		} else if (arg == "--pssr-sharpen-mode") {
+			if (!ParseEnum(value, options.config.pssr_sharpen_mode)) {
+				::printf("invalid PSSR sharpen mode: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--dlss-folder") {
 			options.config.dlss_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--dlss-preset") {
@@ -428,6 +460,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid vblank frequency: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--fps-cap") {
+			uint32_t cap = 0;
+			if (!ParseUint32(value, cap) || (cap != 0 && (cap < 15 || cap > 360))) {
+				::printf("invalid fps cap (expected 0 or 15-360): %s\n", value.c_str());
+				return false;
+			}
+			options.config.fps_cap = cap;
 		} else if (arg == "--flush-draws") {
 			if (!ParseUint32(value, options.config.flush_draws)) {
 				::printf("invalid draw count: %s\n", value.c_str());
