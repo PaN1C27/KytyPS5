@@ -28,7 +28,11 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Dis
 layout(push_constant, std430) uniform Parameters {
 	uint64_t entries_address;
 	uint     count;
-	uint     reserved;
+	uint     max_x;
+	uint     max_y;
+	uint     max_z;
+	uint     reserved0;
+	uint     reserved1;
 } params;
 
 void main() {
@@ -49,10 +53,13 @@ void main() {
 		dst.groups[2] = 0u;
 		return;
 	}
-	uint sx = entry.group_size_x;
-	uint sy = entry.group_size_y;
-	uint sz = entry.group_size_z;
-	dst.groups[0] = tx / sx + uint(tx % sx != 0u);
-	dst.groups[1] = ty / sy + uint(ty % sy != 0u);
-	dst.groups[2] = tz / sz + uint(tz % sz != 0u);
+	uint sx = max(entry.group_size_x, 1u);
+	uint sy = max(entry.group_size_y, 1u);
+	uint sz = max(entry.group_size_z, 1u);
+	uint gx = tx / sx + uint(tx % sx != 0u);
+	uint gy = ty / sy + uint(ty % sy != 0u);
+	uint gz = tz / sz + uint(tz % sz != 0u);
+	dst.groups[0] = min(gx, params.max_x);
+	dst.groups[1] = min(gy, params.max_y);
+	dst.groups[2] = min(gz, params.max_z);
 }
