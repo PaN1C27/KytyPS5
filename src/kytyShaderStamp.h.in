@@ -1,0 +1,5 @@
+#pragma once
+
+#include <cstdint>
+
+inline constexpr uint64_t KYTY_SHADER_SOURCE_STAMP = 0x@KYTY_SHADER_SOURCE_STAMP@ull;

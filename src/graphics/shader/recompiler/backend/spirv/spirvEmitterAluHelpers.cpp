@@ -113,14 +113,19 @@ static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, u
 }
 
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
+	uint32_t result = 0;
 	if (state.profile.native_float_min_max || state.profile.relaxed_float) {
-		const auto result = state.builder.AllocateId();
+		result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state),
 		                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
-		return result;
+	} else {
+		result = EmitMinMaxF32(state, lhs, rhs, EmitBitcastF32ToU32(state, lhs),
+		                       EmitBitcastF32ToU32(state, rhs), max_value);
 	}
-	return EmitMinMaxF32(state, lhs, rhs, EmitBitcastF32ToU32(state, lhs),
-	                     EmitBitcastF32ToU32(state, rhs), max_value);
+	if (state.known_non_denorm_f32.contains(lhs) && state.known_non_denorm_f32.contains(rhs)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
 }
 
 uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
@@ -147,7 +152,12 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 	};
 	const auto any_nan =
 	    EmitLogicalOrBool(state, EmitLogicalOrBool(state, is_nan(a), is_nan(b)), is_nan(c));
-	return Select(state, TypeF32(state), any_nan, min3, median);
+	const auto result = Select(state, TypeF32(state), any_nan, min3, median);
+	if (state.known_non_denorm_f32.contains(a) && state.known_non_denorm_f32.contains(b) &&
+	    state.known_non_denorm_f32.contains(c)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
 }
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
@@ -188,12 +198,30 @@ uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signe
 	              src, fract);
 }
 
+uint32_t EmitFNegateValue(EmitterState& state, uint32_t value) {
+	const auto result = EmitNative<spv::OpFNegate, IR::Type::F32>(state, value);
+	if (state.known_non_denorm_f32.contains(value)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
+}
+
+uint32_t EmitFAbsValue(EmitterState& state, uint32_t value) {
+	const auto result = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
+	if (state.known_non_denorm_f32.contains(value)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
+}
+
 uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits) {
 	const auto unpacked = state.builder.AllocateId();
 	const auto ret      = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 2), unpacked, GlslStd450(state),
 	                          GLSLstd450UnpackHalf2x16, bits);
 	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), ret, unpacked, 0);
+	// Even FP16 subnormals (min 2^-24) are strictly normal in F32 (min normal 2^-126).
+	state.known_non_denorm_f32.insert(ret);
 	return ret;
 }
 

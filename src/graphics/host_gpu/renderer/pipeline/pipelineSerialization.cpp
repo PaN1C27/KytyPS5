@@ -8,10 +8,12 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "kytyShaderStamp.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
@@ -22,8 +24,6 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
 #endif
 
 // The shader store: a header, then zstd-compressed records of everything a run created first.
@@ -45,24 +45,51 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
+// Changes only when shader compiler or cache serialization sources change, so unrelated
+// runtime rebuilds reuse the on-disk shader cache.
 uint64_t BuildStamp() {
+	return KYTY_SHADER_SOURCE_STAMP;
+}
+
+// Scales startup pipeline warmup threads up to min(hw_threads, 24) when RAM/pagefile headroom
+// is abundant, while allowing automatic shedding back to base_workers on cold driver compiles.
+size_t ComputeWarmupWorkerCount(size_t job_count, size_t base_workers, bool& allow_cold_shed) {
+	if (job_count == 0) {
+		allow_cold_shed = false;
+		return 0;
+	}
+	if (const char* env = std::getenv("KYTY_WARMUP_WORKERS"); env != nullptr && env[0] != '\0') {
+		char*                  end    = nullptr;
+		const unsigned long long parsed = std::strtoull(env, &end, 10);
+		if (end != env && parsed >= 1ull && parsed <= 64ull) {
+			allow_cold_shed = false;
+			return std::min<size_t>(job_count, static_cast<size_t>(parsed));
+		}
+	}
+	allow_cold_shed = true;
+	const size_t hw_threads =
+	    std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+	const size_t max_workers = std::min<size_t>(hw_threads, 24u);
+	size_t       target      = std::max<size_t>(1, base_workers);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	std::array<wchar_t, 32768> name {};
-	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
-	const std::filesystem::path path = name.data();
-#elif defined(__APPLE__)
-	std::array<char, 4096> name {};
-	auto size = static_cast<uint32_t>(name.size());
-	_NSGetExecutablePath(name.data(), &size);
-	const std::filesystem::path path = name.data();
+	MEMORYSTATUSEX mem {};
+	mem.dwLength = sizeof(mem);
+	if (GlobalMemoryStatusEx(&mem) != 0) {
+		const DWORDLONG avail = std::min(mem.ullAvailPhys, mem.ullAvailPageFile);
+		constexpr DWORDLONG kFloorBytes       = 3ull * 1024 * 1024 * 1024;
+		constexpr DWORDLONG kBaseWorkerBytes  = 1536ull * 1024 * 1024;
+		constexpr DWORDLONG kExtraWorkerBytes = 512ull * 1024 * 1024;
+		const DWORDLONG     reserved =
+		    kFloorBytes + static_cast<DWORDLONG>(target) * kBaseWorkerBytes;
+		if (avail > reserved) {
+			const size_t extra = static_cast<size_t>((avail - reserved) / kExtraWorkerBytes);
+			target             = std::min(max_workers, target + extra);
+		}
+	}
 #else
-	const std::filesystem::path path = "/proc/self/exe";
+	target = std::min(max_workers, target * 2u);
 #endif
-	std::error_code error;
-	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
-	return error ? 0 : static_cast<uint64_t>(time);
+	return std::min(job_count, std::max<size_t>(1, target));
 }
 
 // What every record depends on besides its own fields; empty when the build is unknown.
@@ -194,12 +221,10 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
 		bytes.resize(read);
 	}
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
-	auto       records = std::span<const uint8_t>(bytes);
-	const bool reusable =
+	const size_t base_workers    = std::max<size_t>(1, Common::ParallelThreads());
+	bool         allow_cold_shed = true;
+	auto         records         = std::span<const uint8_t>(bytes);
+	const bool   reusable =
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	if (reusable) {
 		records = records.subspan(header.size());
@@ -225,12 +250,37 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	{
-		std::atomic_size_t next           = 0;
-		std::atomic<bool>  warmup_trimmed = false;
-		const size_t       count          = jobs.size();
-		const auto         worker         = [&](size_t worker_index) {
+	const size_t count   = jobs.size();
+	const size_t workers = ComputeWarmupWorkerCount(count, base_workers, allow_cold_shed);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads (base {})\n",
+	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
+	    workers > 0 ? workers : base_workers, base_workers));
+	if (count > 0) {
+		std::atomic_size_t    next           = 0;
+		std::atomic<bool>     warmup_trimmed = false;
+		std::atomic<uint32_t> slow_compiles  = 0;
+		std::atomic<bool>     shed_extra     = false;
+		const auto            run_job        = [&](size_t i) {
+			if (!allow_cold_shed) {
+				jobs[i]();
+				return;
+			}
+			const auto t0 = std::chrono::steady_clock::now();
+			jobs[i]();
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			                    std::chrono::steady_clock::now() - t0)
+			                    .count();
+			if (ms > 15 && slow_compiles.fetch_add(1, std::memory_order_relaxed) + 1u > 8u) {
+				shed_extra.store(true, std::memory_order_relaxed);
+			}
+		};
+		const auto worker = [&](size_t worker_index) {
 			for (;;) {
+				if (allow_cold_shed && worker_index >= base_workers &&
+				    shed_extra.load(std::memory_order_relaxed)) {
+					break;
+				}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 				if (worker_index >= 1) {
 					constexpr DWORDLONG kPauseThreshold  = 2ull * 1024 * 1024 * 1024;
@@ -252,11 +302,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 								if (i >= count) {
 									break;
 								}
-								jobs[i]();
+								run_job(i);
 								continue;
 							}
 						}
 						while (next.load(std::memory_order_relaxed) < count) {
+							if (allow_cold_shed && worker_index >= base_workers &&
+							    shed_extra.load(std::memory_order_relaxed)) {
+								return;
+							}
 							std::this_thread::sleep_for(std::chrono::milliseconds(50));
 							mem.dwLength = sizeof(mem);
 							if (GlobalMemoryStatusEx(&mem) == 0 ||
@@ -274,11 +328,10 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 				if (i >= count) {
 					break;
 				}
-				jobs[i]();
+				run_job(i);
 			}
 		};
 		std::vector<std::jthread> helpers;
-		const size_t              workers = std::min(count, Common::ParallelThreads());
 		for (size_t w = 1; w < workers; ++w) {
 			helpers.emplace_back([&, w] { worker(w); });
 		}

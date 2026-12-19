@@ -37,6 +37,16 @@ void Block::AddBranch(Block* block) {
 	block->predecessors.push_back(this);
 }
 
+void Block::RemoveBranch(Block* block) {
+	EXIT_IF(block == nullptr);
+	const auto succ_it = std::ranges::find(successors, block);
+	EXIT_IF(succ_it == successors.end());
+	successors.erase(succ_it);
+	const auto pred_it = std::ranges::find(block->predecessors, this);
+	EXIT_IF(pred_it == block->predecessors.end());
+	block->predecessors.erase(pred_it);
+}
+
 Block::InstructionList& Block::Instructions() {
 	return instructions;
 }
@@ -67,6 +77,21 @@ Value Block::BranchArg(ValueOpcode opcode) const {
 
 void Block::SetCondition(Value value) {
 	SetBranch(ValueOpcode::Reference, value);
+}
+
+void Block::ClearCondition() {
+	if (branch == nullptr) {
+		return;
+	}
+	const auto target = branch;
+	branch            = nullptr;
+	target->Invalidate();
+	const auto it = std::ranges::find_if(instructions, [target](const Inst& i) {
+		return &i == target;
+	});
+	if (it != instructions.end()) {
+		instructions.erase(it);
+	}
 }
 
 void Block::SetIndirectTarget(Value value) {

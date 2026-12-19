@@ -176,6 +176,19 @@ add_custom_target(KytyGitVersion
 add_library(kyty_git_version INTERFACE)
 add_dependencies(kyty_git_version KytyGitVersion)
 
+add_custom_target(KytyShaderStamp
+	COMMAND ${CMAKE_COMMAND}
+		-D INPUT_FILE=${KYTY_SOURCE_DIR}/kytyShaderStamp.h.in
+		-D OUTPUT_FILE=${PROJECT_BINARY_DIR}/kytyShaderStamp.h
+		-D KYTY_SOURCE_DIR=${KYTY_SOURCE_DIR}
+		-P ${KYTY_SOURCE_DIR}/generate_shader_stamp.cmake
+	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyShaderStamp.h
+	COMMENT "Generate kytyShaderStamp.h"
+)
+
+add_library(kyty_shader_stamp INTERFACE)
+add_dependencies(kyty_shader_stamp KytyShaderStamp)
+
 if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 	list(APPEND KYTY_IWYU
 		kyty_emulator
@@ -399,7 +412,7 @@ list(REMOVE_ITEM kyty_emulator_src ${spatial_renderer_src})
 add_library(kyty_spatial_audio STATIC ${spatial_renderer_src})
 target_link_libraries(kyty_spatial_audio PRIVATE common OpenAL::OpenAL)
 
-set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version kyty_shader_stamp Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
 
 # Linux system libraries.
 if(LINUX)

@@ -39,4 +39,15 @@ bool OptimizeWaveOps(Program& program);
 // within a basic block into LoadBufferU32x2/x3/x4 + CompositeExtract.
 bool WidenContiguousBufferLoads(Program& program);
 
+// Unwraps LogicalNot on ConditionalBranch conditions by swapping true/false targets.
+bool CanonicalizePlainBranches(Program& program);
+
+// Drops redundant pixel null valid-mask exports with identical resolved predicates
+// and back-to-back Barrier instructions with no intervening memory/sync operation.
+bool DeduplicatePixelValidMaskExportsAndBarriers(Program& program);
+
+// Hoists expensive private dependency cones feeding contiguous Select groups into
+// structured fast-skip branches (wave-uniform direct branch or per-lane wave-any gate).
+bool GuardExpensiveSelects(Program& program);
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

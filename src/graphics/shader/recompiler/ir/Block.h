@@ -33,6 +33,7 @@ public:
 	iterator PrependNewInst(iterator insertion_point, ValueOpcode opcode,
 	                        std::initializer_list<Value> args = {}, uint64_t flags = 0);
 	void     AddBranch(Block* block);
+	void     RemoveBranch(Block* block);
 
 	[[nodiscard]] InstructionList&        Instructions();
 	[[nodiscard]] const InstructionList&  Instructions() const;
@@ -71,6 +72,7 @@ public:
 	[[nodiscard]] Value Condition() const;
 	[[nodiscard]] Value IndirectTarget() const;
 	void                SetCondition(Value value);
+	void                ClearCondition();
 	void                SetIndirectTarget(Value value);
 
 	// The SSA pass's definitions of SGPRs, their thread-bit and mask-tag views, VGPRs, SCC, EXEC,

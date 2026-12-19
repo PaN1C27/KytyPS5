@@ -15,8 +15,8 @@ inline constexpr auto EmitBitCastU16F16 = EmitIdentity;
 inline constexpr auto EmitBitCastF16U16 = EmitBitCastU16F16;
 inline constexpr auto EmitConvertU32U16 = EmitBitCastU16F16;
 inline constexpr auto EmitConvertU32U8  = EmitBitCastU16F16;
-EMIT_NATIVE(BitCastU32F32, OpBitcast, U32, uint32_t)
-EMIT_NATIVE(BitCastF32U32, OpBitcast, F32, uint32_t)
+uint32_t              EmitBitCastU32F32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitBitCastF32U32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(BitCastU64F64, OpBitcast, U64, uint32_t)
 EMIT_NATIVE(BitCastF64U64, OpBitcast, F64, uint32_t)
 uint32_t              EmitConvertU16U32(EmitterState& state, uint32_t arg0);
@@ -25,11 +25,11 @@ uint32_t              EmitConvertF16F32(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitConvertF32F16 = EmitF16BitsToF32;
 uint32_t              EmitConvertS32F32(EmitterState& state, uint32_t arg0);
 uint32_t              EmitConvertU32F32(EmitterState& state, uint32_t arg0);
-EMIT_NATIVE(ConvertF32S32, OpConvertSToF, F32, uint32_t)
+uint32_t              EmitConvertF32S32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(ConvertF64S32, OpConvertSToF, F64, uint32_t)
 uint32_t              EmitConvertF32F64(EmitterState& state, uint32_t arg0);
 uint32_t              EmitConvertF64F32(EmitterState& state, uint32_t arg0);
-EMIT_NATIVE(ConvertF32U32, OpConvertUToF, F32, uint32_t)
+uint32_t              EmitConvertF32U32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(ConvertF64U32, OpConvertUToF, F64, uint32_t)
 uint32_t EmitCompositeConstructU64(ValueEmitContext& ctx, uint32_t arg0, IR::Value arg1);
 EMIT_NATIVE(CompositeConstructU32x2, OpCompositeConstruct, U32x2, uint32_t, uint32_t)
@@ -54,8 +54,8 @@ EMIT_NATIVE(BitFieldInsert, OpBitFieldInsert, U32, uint32_t, uint32_t, uint32_t,
 EMIT_NATIVE(BitFieldUExtract, OpBitFieldUExtract, U32, uint32_t, uint32_t, uint32_t)
 EMIT_NATIVE(BitFieldSExtract, OpBitFieldSExtract, U32, uint32_t, uint32_t, uint32_t)
 EMIT_NATIVE(SelectU1, OpSelect, U1, uint32_t, uint32_t, uint32_t)
-EMIT_NATIVE(SelectU32, OpSelect, U32, uint32_t, uint32_t, uint32_t)
-EMIT_NATIVE(SelectF32, OpSelect, F32, uint32_t, uint32_t, uint32_t)
+uint32_t              EmitSelectU32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f);
+uint32_t              EmitSelectF32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f);
 EMIT_NATIVE(SelectF64, OpSelect, F64, uint32_t, uint32_t, uint32_t)
 EMIT_NATIVE(IAdd32, OpIAdd, U32, uint32_t, uint32_t)
 EMIT_NATIVE(ISub32, OpISub, U32, uint32_t, uint32_t)
@@ -193,10 +193,10 @@ uint32_t EmitFPSqrt(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1);
-inline constexpr auto EmitFPRoundEven32 = EmitGlsl<GLSLstd450RoundEven, IR::Type::F32, uint32_t>;
-inline constexpr auto EmitFPFloor32     = EmitGlsl<GLSLstd450Floor, IR::Type::F32, uint32_t>;
-inline constexpr auto EmitFPCeil32      = EmitGlsl<GLSLstd450Ceil, IR::Type::F32, uint32_t>;
-inline constexpr auto EmitFPTrunc32     = EmitGlsl<GLSLstd450Trunc, IR::Type::F32, uint32_t>;
+uint32_t              EmitFPRoundEven32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitFPFloor32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitFPCeil32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitFPTrunc32(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitFPFloor64     = EmitGlsl<GLSLstd450Floor, IR::Type::F64, uint32_t>;
 inline constexpr auto EmitFPCeil64      = EmitGlsl<GLSLstd450Ceil, IR::Type::F64, uint32_t>;
 inline constexpr auto EmitFPTrunc64     = EmitGlsl<GLSLstd450Trunc, IR::Type::F64, uint32_t>;
