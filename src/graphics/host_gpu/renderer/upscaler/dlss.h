@@ -93,7 +93,8 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
           PFN_vkGetDeviceProcAddr get_device_proc_addr);
 // Call after every feature is released and before the device is destroyed.
 void                     Shutdown();
-[[nodiscard]] Parameter* Capabilities(); // null while DLSS is off
+[[nodiscard]] bool       Configured();   // true when DLSS is loaded and ready for lazy init or active
+[[nodiscard]] Parameter* Capabilities(); // null while DLSS is off (lazily initializes NGX on first call)
 
 // Both record into command. A null feature or false means DLSS can't take the request.
 [[nodiscard]] Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation);

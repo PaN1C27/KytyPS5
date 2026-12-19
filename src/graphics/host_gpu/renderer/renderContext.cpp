@@ -340,6 +340,7 @@ void RenderContext::RunGarbageCollector() {
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}
+	m_render_executor.TrimUpscalerResources();
 }
 
 void RenderContext::AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {

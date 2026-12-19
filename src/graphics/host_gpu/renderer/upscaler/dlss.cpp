@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -9,6 +10,7 @@
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -60,11 +62,26 @@ struct Api {
 	Result (*evaluate)(VkCommandBuffer, const Feature*, Parameter*, void*);
 };
 
+struct PendingInit {
+	VkInstance                instance               = VK_NULL_HANDLE;
+	VkPhysicalDevice          physical_device        = VK_NULL_HANDLE;
+	VkDevice                  device                 = VK_NULL_HANDLE;
+	PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
+	PFN_vkGetDeviceProcAddr   get_device_proc_addr   = nullptr;
+};
+
+std::mutex        g_init_mutex;
 SDL_SharedObject* g_module = nullptr;
 Api               g_api {};
-VkDevice          g_device       = nullptr;
-Parameter*        g_capabilities = nullptr;
-Parameter*        g_parameters   = nullptr;
+PendingInit       g_pending {};
+bool              g_init_attempted = false;
+VkDevice          g_device         = nullptr;
+Parameter*        g_capabilities   = nullptr;
+Parameter*        g_parameters     = nullptr;
+// File-scope storage so NGX pointers remain valid until Shutdown() and reset cleanly between runs.
+std::wstring      g_folder_path;
+const wchar_t*    g_folder_paths[1] {};
+FeatureCommonInfo g_common_info {};
 
 bool Succeeded(Result result) {
 	return (static_cast<uint32_t>(result) & 0xfff00000u) != 0xbad00000u;
@@ -91,8 +108,76 @@ void OpenCore() {
 }
 
 void CloseCore() {
-	SDL_UnloadObject(g_module);
-	g_module = nullptr;
+	if (g_module != nullptr) {
+		SDL_UnloadObject(g_module);
+		g_module = nullptr;
+	}
+}
+
+void ShutdownLocked() {
+	if (g_parameters != nullptr) {
+		g_api.destroy(g_parameters);
+		g_parameters = nullptr;
+	}
+	if (g_capabilities != nullptr) {
+		g_api.destroy(g_capabilities);
+		g_capabilities = nullptr;
+	}
+	if (g_device != nullptr) {
+		int in_use = 0;
+		g_api.shutdown(g_device, &in_use);
+		g_device = nullptr;
+	}
+	g_pending        = {};
+	g_init_attempted = false;
+	g_folder_path.clear();
+	g_folder_paths[0] = nullptr;
+	g_common_info     = {};
+	CloseCore();
+}
+
+bool EnsureInitialized() {
+	std::lock_guard lock(g_init_mutex);
+	if (g_capabilities != nullptr && g_parameters != nullptr) {
+		return true;
+	}
+	if (g_init_attempted || g_module == nullptr || g_pending.device == VK_NULL_HANDLE) {
+		return false;
+	}
+	g_init_attempted  = true;
+	g_folder_path     = Config::GetDlssFolder().wstring();
+	g_folder_paths[0] = g_folder_path.c_str();
+	g_common_info     = {.paths = g_folder_paths, .path_count = 1};
+	const auto folder = Common::PathToString(Config::GetDlssFolder());
+	if (const auto result = g_api.init(
+	        PROJECT_ID, ENGINE_CUSTOM, "1.0", g_folder_paths[0], g_pending.instance,
+	        g_pending.physical_device, g_pending.device, g_pending.get_instance_proc_addr,
+	        g_pending.get_device_proc_addr, SDK_VERSION, &g_common_info);
+	    !Succeeded(result)) {
+		Warn(fmt::format("NGX did not start (0x{:08x})", static_cast<uint32_t>(result)));
+		ShutdownLocked();
+		return false;
+	}
+	g_device      = g_pending.device;
+	int available = 0;
+	int status    = 0;
+	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
+	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
+		if (g_capabilities != nullptr) {
+			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+		}
+		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
+		                 static_cast<uint32_t>(status), folder));
+		ShutdownLocked();
+		return false;
+	}
+	if (!Succeeded(g_api.allocate(&g_parameters))) {
+		Warn("NGX parameters could not be allocated");
+		ShutdownLocked();
+		return false;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("DLSS: upscaling PSSR with the model in {}\n", folder));
+	return true;
 }
 
 template <typename Function>
@@ -189,6 +274,7 @@ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t prese
 	parameters.Set("OutHeight", creation.output_height);
 	parameters.Set("PerfQualityValue", creation.mode);
 	parameters.Set("DLSS.Feature.Create.Flags", flags);
+	parameters.Set("FreeMemOnReleaseFeature", 1);
 	for (const char* hint:
 	     {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality",
 	      "DLSS.Hint.Render.Preset.Balanced", "DLSS.Hint.Render.Preset.Performance",
@@ -269,64 +355,35 @@ void AppendExtensions(std::vector<const char*>&                   out,
 
 void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance_proc_addr,
           PFN_vkGetDeviceProcAddr get_device_proc_addr) {
+	std::lock_guard lock(g_init_mutex);
 	if (g_module == nullptr) {
 		return;
 	}
-	// Static, since NGX may keep these pointers.
-	static const std::wstring      path = Config::GetDlssFolder().wstring();
-	static const wchar_t* const    paths[] {path.c_str()};
-	static const FeatureCommonInfo info {.paths = paths, .path_count = 1};
-	const auto                     folder = Common::PathToString(Config::GetDlssFolder());
-	if (const auto result = g_api.init(
-	        PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0], static_cast<VkInstance>(graphics.instance),
-	        static_cast<VkPhysicalDevice>(graphics.physical_device),
-	        static_cast<VkDevice>(graphics.device), get_instance_proc_addr, get_device_proc_addr,
-	        SDK_VERSION, &info);
-	    !Succeeded(result)) {
-		Warn(fmt::format("NGX did not start (0x{:08x})", static_cast<uint32_t>(result)));
-		CloseCore();
-		return;
-	}
-	g_device      = static_cast<VkDevice>(graphics.device);
-	int available = 0;
-	int status    = 0;
-	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
-	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
-		if (g_capabilities != nullptr) {
-			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
-		}
-		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
-		                 static_cast<uint32_t>(status), folder));
-		Shutdown();
-		return;
-	}
-	if (!Succeeded(g_api.allocate(&g_parameters))) {
-		Warn("NGX parameters could not be allocated");
-		Shutdown();
-		return;
-	}
-	Log::WriteToConsoleAndLog(fmt::format("DLSS: upscaling PSSR with the model in {}\n", folder));
+	// Defer NGX runtime initialization until the first PSSR dispatch so titles that never
+	// use PSSR incur zero NGX startup latency or VRAM allocation.
+	g_pending = {
+	    .instance               = static_cast<VkInstance>(graphics.instance),
+	    .physical_device        = static_cast<VkPhysicalDevice>(graphics.physical_device),
+	    .device                 = static_cast<VkDevice>(graphics.device),
+	    .get_instance_proc_addr = get_instance_proc_addr,
+	    .get_device_proc_addr   = get_device_proc_addr,
+	};
+	g_init_attempted = false;
 }
 
 void Shutdown() {
-	if (g_parameters != nullptr) {
-		g_api.destroy(g_parameters);
-		g_parameters = nullptr;
-	}
-	if (g_capabilities != nullptr) {
-		g_api.destroy(g_capabilities);
-		g_capabilities = nullptr;
-	}
-	if (g_device != nullptr) {
-		int in_use = 0;
-		g_api.shutdown(g_device, &in_use);
-		g_device = nullptr;
-	}
-	CloseCore();
+	std::lock_guard lock(g_init_mutex);
+	ShutdownLocked();
+}
+
+bool Configured() {
+	std::lock_guard lock(g_init_mutex);
+	return g_module != nullptr &&
+	       (g_capabilities != nullptr || (!g_init_attempted && g_pending.device != VK_NULL_HANDLE));
 }
 
 Parameter* Capabilities() {
-	return g_capabilities;
+	return EnsureInitialized() ? g_capabilities : nullptr;
 }
 
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {

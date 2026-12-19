@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/lowLatency.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/framePacer.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -29,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -804,30 +806,78 @@ void VideoOutDriver::Impl::VblankEnd() {
 }
 
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
-	using Clock       = std::chrono::steady_clock;
-	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
+	using Clock = std::chrono::steady_clock;
+	Common::Thread::DisableCurrentThreadEcoQoS();
 
-	std::chrono::nanoseconds total_wait {};
+	const auto period = std::chrono::nanoseconds(1'000'000'000ll) / Config::GetVblankFrequency();
+	FramePacer pacer(FramePacer::ParseRebaseEnv(std::getenv("KYTY_VBLANK_REBASE")));
+
+	uint32_t fps_cap = Config::GetFpsCap();
+	if (const char* cap_env = std::getenv("KYTY_FPS_CAP"); cap_env != nullptr && cap_env[0] != '\0') {
+		char*                    end    = nullptr;
+		const unsigned long long parsed = std::strtoull(cap_env, &end, 10);
+		if (end != cap_env && *end == '\0') {
+			fps_cap = (parsed == 0ull) ? 0u : static_cast<uint32_t>(std::clamp<unsigned long long>(parsed, 15ull, 360ull));
+		}
+	}
+	std::chrono::nanoseconds cap_period {};
+	Clock::time_point        next_flip_allowed {};
+	if (fps_cap > 0) {
+		const uint32_t cap_interval_us = (1'000'000u + fps_cap / 2u) / fps_cap;
+		cap_period                     = std::chrono::microseconds(cap_interval_us);
+		Graphics::LowLatency::SetMinimumFrameIntervalUs(cap_interval_us);
+	}
+
+	bool first_tick = true;
 	while (!token.stop_requested()) {
-		const auto sleep_begin = Clock::now();
-		if (total_wait.count() > 0) {
-			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
+		bool tick_missed = false;
+		if (first_tick) {
+			first_tick = false;
+			pacer.Reset(Clock::now(), period);
+		} else {
+			const auto plan = pacer.PlanNextTick(Clock::now());
+			tick_missed     = plan.missed;
+			if (plan.wait.count() > 0) {
+				FramePacer::WaitUntilDeadline(
+				    plan.deadline, &Clock::now,
+				    [](std::chrono::nanoseconds d) {
+					    Common::Thread::SleepNano(static_cast<uint64_t>(d.count()));
+				    },
+				    FramePacer::kSpinMargin, &token);
+			}
+			if (token.stop_requested()) {
+				break;
+			}
+			if (tick_missed) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
+			}
 		}
-		if (token.stop_requested()) {
-			break;
-		}
-		const auto frame_begin = Clock::now();
-		total_wait -= frame_begin - sleep_begin;
 
 		VblankBegin();
-		bool presented = m_flip_queue.Flip();
+		bool presented = false;
+		if (fps_cap == 0) {
+			presented = m_flip_queue.Flip();
+		} else {
+			const auto now = Clock::now();
+			if (next_flip_allowed == Clock::time_point {} || now >= next_flip_allowed) {
+				presented = m_flip_queue.Flip();
+				if (presented) {
+					next_flip_allowed =
+					    (next_flip_allowed == Clock::time_point {} ? now
+					                                               : std::max(now, next_flip_allowed)) +
+					    cap_period;
+				}
+			} else {
+				Graphics::LowLatency::NotifyPacingHeld(true);
+			}
+		}
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 			}
 			presented = true;
 		}
-		if (!presented && total_wait.count() < 0) {
+		if (!presented && tick_missed) {
 			bool any_open = false;
 			{
 				Common::LockGuard lock(m_mutex);
@@ -840,11 +890,10 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			}
 		}
 		VblankEnd();
+	}
 
-		total_wait += period - (Clock::now() - frame_begin);
-		if (total_wait.count() < 0) {
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
-		}
+	if (fps_cap > 0) {
+		Graphics::LowLatency::SetMinimumFrameIntervalUs(0);
 	}
 }
 
