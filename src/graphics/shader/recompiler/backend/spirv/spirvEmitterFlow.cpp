@@ -198,6 +198,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 2), unpacked,
 		                          GlslStd450(state), GLSLstd450UnpackHalf2x16, bits);
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), word, unpacked, *half);
+		state.known_non_denorm_f32.insert(word);
 		return word;
 	};
 	if (!input.per_vertex) {

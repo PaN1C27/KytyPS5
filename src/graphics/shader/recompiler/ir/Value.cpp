@@ -177,6 +177,15 @@ void Inst::AddPhiOperand(Block* predecessor, Value value) {
 	}
 }
 
+void Inst::ReplacePhiBlock(Block* old_block, Block* new_block) {
+	EXIT_IF(opcode != ValueOpcode::Phi);
+	for (auto& [pred, val]: phi_args) {
+		if (pred == old_block) {
+			pred = new_block;
+		}
+	}
+}
+
 void Inst::ReplaceUsesWith(Value replacement, bool preserve) {
 	// Detach the arguments first (a phi can use itself), then move every use over in order.
 	Invalidate();

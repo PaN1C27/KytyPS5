@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1290,6 +1294,594 @@ bool WidenContiguousBufferLoads(Program& program) {
 			}
 		}
 	}
+	return changed;
+}
+
+bool CanonicalizePlainBranches(Program& program) {
+	bool changed = false;
+	for (auto* block: program.blocks) {
+		if (block == nullptr ||
+		    block->terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
+		    block->terminator.true_block == block->terminator.false_block) {
+			continue;
+		}
+		Value cond      = block->Condition().Resolve();
+		bool  unwrapped = false;
+		for (uint32_t step = 0u; step < 64u; ++step) {
+			auto* inst = cond.TryInstruction();
+			if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalNot) {
+				break;
+			}
+			cond = inst->Arg(0).Resolve();
+			std::swap(block->terminator.true_block, block->terminator.false_block);
+			unwrapped = true;
+		}
+		if (unwrapped) {
+			block->SetCondition(cond);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+bool DeduplicatePixelValidMaskExportsAndBarriers(Program& program) {
+	bool changed = false;
+	const auto breaks_barrier = [](const Inst& inst) {
+		const auto op = inst.GetOpcode();
+		if (op == ValueOpcode::Void || op == ValueOpcode::Identity ||
+		    op == ValueOpcode::Barrier) {
+			return false;
+		}
+		if (inst.MayHaveSideEffects()) {
+			return true;
+		}
+		if (BufferAccessOf(op) != BufferAccess::None || SharedAccessOf(op) != SharedAccess::None ||
+		    AddressOpcodeInfoOf(op).access != AddressAccess::None ||
+		    ImageOpcodeInfoOf(op).access != ImageAccess::None) {
+			return true;
+		}
+		switch (op) {
+			case ValueOpcode::ReadConstBuffer:
+			case ValueOpcode::LoadDeviceAddressU32:
+			case ValueOpcode::DataAppend:
+			case ValueOpcode::DataConsume:
+			case ValueOpcode::StoreCompletion:
+			case ValueOpcode::DataCacheInvalidate:
+			case ValueOpcode::Sendmsg:
+			case ValueOpcode::MeshAllocate:
+			case ValueOpcode::SetAttribute:
+			case ValueOpcode::SetTessellationAttribute:
+			case ValueOpcode::BvhIntersect:
+			case ValueOpcode::Bvh8Intersect:
+			case ValueOpcode::BvhStack:
+			case ValueOpcode::RayQueryInitialize:
+			case ValueOpcode::RayQueryProceed:
+			case ValueOpcode::RayQueryConfirm:
+			case ValueOpcode::RayQueryTrinityStart:
+			case ValueOpcode::RayQueryTrinityStep: return true;
+			default: return false;
+		}
+	};
+
+	for (auto* block: program.blocks) {
+		if (block == nullptr) continue;
+		std::optional<Value> last_vm_exec;
+		bool                 seen_barrier = false;
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == ValueOpcode::Void || op == ValueOpcode::Identity) {
+				continue;
+			}
+			if (program.stage == ShaderType::Pixel && op == ValueOpcode::SetAttribute) {
+				const auto exp_idx = inst.Flags<uint32_t>();
+				if (exp_idx < program.export_info.size()) {
+					const auto& exp = program.export_info[exp_idx];
+					if (exp.vm) {
+						const Value exec = inst.Arg(1).Resolve();
+						const bool  null_only =
+						    exp.kind == ExportTargetKind::Null || exp.en == 0u;
+						if (null_only && last_vm_exec.has_value() && *last_vm_exec == exec) {
+							inst.Invalidate();
+							changed = true;
+							continue;
+						}
+						last_vm_exec = exec;
+					}
+				}
+			}
+			if (op == ValueOpcode::Barrier) {
+				if (seen_barrier) {
+					inst.Invalidate();
+					changed = true;
+					continue;
+				}
+				seen_barrier = true;
+			} else if (breaks_barrier(inst)) {
+				seen_barrier = false;
+			}
+		}
+	}
+	return changed;
+}
+
+namespace {
+
+bool SelectGatesEnabled() {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_SHADER_SELECT_GATES");
+		if (env == nullptr || env[0] == '\0') {
+			return true;
+		}
+		std::string val(env);
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+			val.erase(val.begin());
+		}
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+			val.pop_back();
+		}
+		for (char& ch: val) {
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		return val != "0" && val != "off" && val != "false" && val != "no";
+	}();
+	return enabled;
+}
+
+bool IsSelectOpcode(ValueOpcode op) {
+	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
+	       op == ValueOpcode::SelectF32 || op == ValueOpcode::SelectF64;
+}
+
+enum class SpeculativeKind : uint8_t { Fence, PassThrough, Movable };
+
+struct SpeculativeInfo {
+	SpeculativeKind kind   = SpeculativeKind::Fence;
+	uint32_t        cost   = 0;
+	bool            is_tex = false;
+	bool            is_mem = false;
+};
+
+SpeculativeInfo ClassifySpeculativeOp(const Program& program, const Inst& inst) {
+	using Op      = ValueOpcode;
+	const auto op = inst.GetOpcode();
+	switch (op) {
+		case Op::Void:
+		case Op::Identity:
+		case Op::GetSrtResource:
+		case Op::GetBufferResource:
+		case Op::GetBufferResourceIndex:
+		case Op::GetAddressResource:
+		case Op::GetScratchResource:
+		case Op::GetImageResource:
+		case Op::GetSamplerResource:
+		case Op::GetUserData:
+		case Op::GetBuiltin:
+		case Op::GetDispatchThreadExtent:
+			return {SpeculativeKind::PassThrough, 0u, false, false};
+
+		case Op::MakeImageAddress: return {SpeculativeKind::Movable, 0u, false, false};
+
+		case Op::UDiv32:
+		case Op::FPFma32:
+		case Op::FPMad32:
+		case Op::FPRecip32:
+		case Op::FPRecipIFlag32:
+		case Op::FPRecipSqrt32:
+		case Op::FPSqrt:
+		case Op::FPSin:
+		case Op::FPCos:
+		case Op::FPExp2:
+		case Op::FPLog2:
+		case Op::FPLdexp: return {SpeculativeKind::Movable, 2u, false, false};
+
+		case Op::FPAdd32:
+		case Op::FPSub32:
+		case Op::FPMul32:
+		case Op::FPMin32:
+		case Op::FPMax32:
+		case Op::FPMinTri32:
+		case Op::FPMaxTri32:
+		case Op::FPMedTri32:
+		case Op::FPRoundEven32:
+		case Op::FPFloor32:
+		case Op::FPCeil32:
+		case Op::FPTrunc32:
+		case Op::FPFract32:
+		case Op::FPIsNan32:
+		case Op::FPCmpClass32:
+		case Op::FPCmpClass16:
+		case Op::FPOrdEqual32:
+		case Op::FPUnordEqual32:
+		case Op::FPOrdNotEqual32:
+		case Op::FPUnordNotEqual32:
+		case Op::FPOrdLessThan32:
+		case Op::FPUnordLessThan32:
+		case Op::FPOrdGreaterThan32:
+		case Op::FPUnordGreaterThan32:
+		case Op::FPOrdLessThanEqual32:
+		case Op::FPUnordLessThanEqual32:
+		case Op::FPOrdGreaterThanEqual32:
+		case Op::FPUnordGreaterThanEqual32:
+		case Op::ImageQueryDimensions: return {SpeculativeKind::Movable, 1u, false, false};
+
+		case Op::ReadConst: return {SpeculativeKind::Movable, 2u, false, true};
+
+		case Op::ReadConstBuffer: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (idx < program.memory_info.size() && !program.memory_info[idx].coherent) {
+				return {SpeculativeKind::Movable, 2u, false, true};
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		case Op::LoadBufferU8:
+		case Op::LoadBufferU16:
+		case Op::LoadBufferU32:
+		case Op::LoadBufferU32x2:
+		case Op::LoadBufferU32x3:
+		case Op::LoadBufferU32x4: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (idx < program.memory_info.size() && !program.memory_info[idx].coherent) {
+				return {SpeculativeKind::Movable, 4u, false, true};
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		case Op::LoadAddressU8:
+		case Op::LoadAddressU16:
+		case Op::LoadAddressU32: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (idx < program.memory_info.size()) {
+				const auto& mem = program.memory_info[idx];
+				if (!mem.coherent && mem.kind != ResourceKind::Scratch &&
+				    mem.kind != ResourceKind::FlatLocal) {
+					return {SpeculativeKind::Movable, 4u, false, true};
+				}
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		case Op::ImageRead: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (idx < program.memory_info.size() && !program.memory_info[idx].coherent) {
+				return {SpeculativeKind::Movable, 8u, true, true};
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		case Op::ImageSampleRaw: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (idx < program.memory_info.size()) {
+				const auto& mem = program.memory_info[idx];
+				const bool  has_bias =
+				    (mem.image_sample_flags & Decoder::ImageSampleFlagBias) != 0u;
+				const bool explicit_lod =
+				    program.stage != ShaderType::Pixel ||
+				    (mem.image_sample_flags &
+				     (Decoder::ImageSampleFlagDerivative | Decoder::ImageSampleFlagLod |
+				      Decoder::ImageSampleFlagLevelZero | Decoder::ImageSampleFlagUnnormalized)) !=
+				        0u;
+				if (!mem.coherent && !has_bias && explicit_lod) {
+					return {SpeculativeKind::Movable, 8u, true, true};
+				}
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		case Op::ImageGatherRaw: {
+			const auto idx = inst.Flags<MemoryFlags>().index;
+			if (program.stage != ShaderType::Pixel && idx < program.memory_info.size() &&
+			    !program.memory_info[idx].coherent) {
+				return {SpeculativeKind::Movable, 8u, true, true};
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+		}
+
+		default:
+			if (IsPureGvnOpcode(op)) {
+				return {SpeculativeKind::Movable, 1u, false, false};
+			}
+			return {SpeculativeKind::Fence, 0u, false, false};
+	}
+}
+
+} // namespace
+
+bool GuardExpensiveSelects(Program& program) {
+	constexpr size_t   kMaxBlocksForGating = 2048u;
+	constexpr size_t   kMaxGatesPerShader  = 16u;
+	constexpr size_t   kMaxGroupSelects    = 16u;
+	constexpr size_t   kMaxScanBack        = 192u;
+	constexpr uint32_t kUniformMinCost     = 16u;
+	constexpr size_t   kUniformMinInsts    = 10u;
+	constexpr uint32_t kDynamicMinCost     = 24u;
+	constexpr size_t   kDynamicMinInsts    = 18u;
+
+	if (!SelectGatesEnabled() || program.dispatcher_fallback ||
+	    program.stage != ShaderType::Compute || program.blocks.empty() ||
+	    program.blocks.size() > kMaxBlocksForGating) {
+		return false;
+	}
+
+	std::unordered_set<const Block*> continue_blocks;
+	uint32_t                         next_block_id = 0u;
+	for (const auto* block: program.blocks) {
+		if (block == nullptr || block->terminator.kind == CFG::TerminatorKind::IndirectBranch) {
+			return false;
+		}
+		if (block->id >= next_block_id) {
+			next_block_id = block->id + 1u;
+		}
+		if (block->terminator.continue_block != nullptr) {
+			continue_blocks.insert(block->terminator.continue_block);
+		}
+	}
+
+	const auto           wave_uniform = ComputeWaveUniformity(program, true);
+	std::vector<Block*>  orig_blocks(program.blocks.begin(), program.blocks.end());
+	size_t               remaining = kMaxGatesPerShader;
+	bool                 changed   = false;
+
+	struct GateCandidate {
+		Value                       condition;
+		bool                        take_true       = true;
+		bool                        dynamic_uniform = false;
+		uint32_t                    cost            = 0;
+		std::vector<Block::iterator> select_iters;
+		std::vector<Block::iterator> moved_iters; // stored in reverse order during scan
+	};
+
+	for (Block* block: orig_blocks) {
+		if (remaining == 0u) break;
+		if (block->terminator.loop_header || continue_blocks.contains(block) ||
+		    block->terminator.kind == CFG::TerminatorKind::Unsupported) {
+			continue;
+		}
+
+		std::optional<GateCandidate> best;
+		auto&                        insts = block->Instructions();
+		for (auto it = insts.begin(); it != insts.end();) {
+			if (!IsSelectOpcode(it->GetOpcode()) || !it->HasUses()) {
+				++it;
+				continue;
+			}
+			const Value cond      = it->Arg(0).Resolve();
+			const auto* cond_inst = cond.TryInstruction();
+			if (cond_inst == nullptr) {
+				++it;
+				continue;
+			}
+
+			std::vector<Block::iterator>     group;
+			std::unordered_set<const Inst*>  group_set;
+			auto                             end_it = it;
+			while (end_it != insts.end() && group.size() < kMaxGroupSelects &&
+			       IsSelectOpcode(end_it->GetOpcode()) && end_it->HasUses() &&
+			       end_it->Arg(0).Resolve() == cond) {
+				group.push_back(end_it);
+				group_set.insert(&*end_it);
+				++end_it;
+			}
+
+			bool group_ok = !group.empty();
+			for (const auto& sel_it: group) {
+				const Value t = sel_it->Arg(1).Resolve();
+				const Value f = sel_it->Arg(2).Resolve();
+				if (t.GetType() != sel_it->GetType() || f.GetType() != sel_it->GetType()) {
+					group_ok = false;
+					break;
+				}
+				if ((t.TryInstruction() != nullptr && group_set.contains(t.TryInstruction())) ||
+				    (f.TryInstruction() != nullptr && group_set.contains(f.TryInstruction()))) {
+					group_ok = false;
+					break;
+				}
+			}
+
+			if (group_ok) {
+				const bool is_uniform      = wave_uniform.contains(cond_inst);
+				const bool dynamic_uniform = !is_uniform;
+
+				for (bool take_true: {true, false}) {
+					std::unordered_map<const Inst*, size_t> needed;
+					std::unordered_set<const Inst*>         bypass_set;
+					for (const auto& sel_it: group) {
+						const Value chosen = (take_true ? sel_it->Arg(1) : sel_it->Arg(2)).Resolve();
+						const Value bypass = (take_true ? sel_it->Arg(2) : sel_it->Arg(1)).Resolve();
+						if (const auto* src = chosen.TryInstruction(); src != nullptr) {
+							++needed[src];
+						}
+						if (const auto* byp = bypass.TryInstruction(); byp != nullptr) {
+							bypass_set.insert(byp);
+						}
+					}
+					if (needed.empty()) {
+						continue;
+					}
+
+					std::vector<Block::iterator> moved;
+					uint32_t                     cost    = 0u;
+					uint32_t                     tex_ops = 0u;
+					uint32_t                     mem_ops = 0u;
+					size_t                       scanned = 0u;
+					auto                         walk    = it;
+					while (walk != insts.begin() && scanned < kMaxScanBack) {
+						--walk;
+						++scanned;
+						const Inst& cur  = *walk;
+						const auto  info = ClassifySpeculativeOp(program, cur);
+						if (info.kind == SpeculativeKind::Fence) {
+							break;
+						}
+						if (info.kind == SpeculativeKind::PassThrough) {
+							continue;
+						}
+						if (&cur == cond_inst || bypass_set.contains(&cur)) {
+							continue;
+						}
+						const auto need_it = needed.find(&cur);
+						if (need_it == needed.end() || need_it->second != cur.UseCount()) {
+							continue;
+						}
+						moved.push_back(walk);
+						cost += info.cost;
+						tex_ops += info.is_tex ? 1u : 0u;
+						mem_ops += info.is_mem ? 1u : 0u;
+						for (size_t arg_i = 0u; arg_i < cur.NumArgs(); ++arg_i) {
+							if (const auto* src = cur.Arg(arg_i).Resolve().TryInstruction();
+							    src != nullptr) {
+								++needed[src];
+							}
+						}
+					}
+
+					const bool worthwhile =
+					    dynamic_uniform
+					        ? ((cost >= kDynamicMinCost && moved.size() >= kDynamicMinInsts) ||
+					           tex_ops >= 3u ||
+					           (cost >= kDynamicMinCost && (tex_ops >= 1u || mem_ops >= 3u)))
+					        : ((cost >= kUniformMinCost && moved.size() >= kUniformMinInsts) ||
+					           tex_ops >= 2u || (cost >= kUniformMinCost && mem_ops >= 1u));
+					if (worthwhile && (!best.has_value() || cost > best->cost)) {
+						best = GateCandidate {
+						    .condition       = cond,
+						    .take_true       = take_true,
+						    .dynamic_uniform = dynamic_uniform,
+						    .cost            = cost,
+						    .select_iters    = group,
+						    .moved_iters     = std::move(moved),
+						};
+					}
+				}
+			}
+
+			it = end_it;
+		}
+
+		if (!best.has_value()) {
+			continue;
+		}
+
+		auto  arm_owner  = std::make_unique<Block>();
+		auto  join_owner = std::make_unique<Block>();
+		Block* arm       = arm_owner.get();
+		Block* join      = join_owner.get();
+		arm->id          = next_block_id++;
+		join->id         = next_block_id++;
+		arm->start_pc    = block->start_pc;
+		arm->end_pc      = block->end_pc;
+		join->start_pc   = block->start_pc;
+		join->end_pc     = block->end_pc;
+
+		const auto               orig_term = block->terminator;
+		const Value              orig_cond = block->Condition();
+		std::vector<Block*>      orig_succs(block->ImmSuccessors().begin(),
+		                                    block->ImmSuccessors().end());
+		block->ClearCondition();
+
+		// Move tail after the select group into join.
+		const auto tail_begin = std::next(best->select_iters.back());
+		for (auto tail_it = tail_begin; tail_it != insts.end(); ++tail_it) {
+			tail_it->SetParent(join);
+		}
+		join->Instructions().splice(join->end(), insts, tail_begin, insts.end());
+
+		// Move private cone into arm in original program order.
+		std::reverse(best->moved_iters.begin(), best->moved_iters.end());
+		for (const auto& mv_it: best->moved_iters) {
+			mv_it->SetParent(arm);
+			arm->Instructions().splice(arm->end(), insts, mv_it);
+		}
+
+		// Retarget outgoing edges and successor PHIs from block to join BEFORE replacing selects
+		// so that if orig_cond is one of the selects, ReplaceUsesWith updates join's Reference too.
+		for (Block* succ: orig_succs) {
+			block->RemoveBranch(succ);
+			join->AddBranch(succ);
+			for (auto& phi: *succ) {
+				if (phi.GetOpcode() != ValueOpcode::Phi) {
+					break;
+				}
+				phi.ReplacePhiBlock(block, join);
+			}
+		}
+		join->terminator = orig_term;
+		if (orig_term.kind == CFG::TerminatorKind::ConditionalBranch) {
+			join->SetCondition(orig_cond);
+		}
+
+		Value vote_pred;
+		Value gate_cond;
+		if (best->dynamic_uniform) {
+			vote_pred =
+			    best->take_true
+			        ? best->condition
+			        : Value(&block->AppendNewInst(ValueOpcode::LogicalNot, {best->condition}));
+			if (program.wave_size == 32u) {
+				gate_cond = Value(&block->AppendNewInst(ValueOpcode::SubgroupAny, {vote_pred}));
+			} else {
+				gate_cond = Value(&block->AppendNewInst(
+				    ValueOpcode::ConditionRef, {vote_pred},
+				    static_cast<uint64_t>(CFG::BranchCondition::ExecNonZero)));
+			}
+		} else {
+			gate_cond = best->condition;
+		}
+
+		// Rewrite each Select in the group into a Phi at the top of join (plus in-arm Select
+		// for mixed-lane dynamic gates).
+		for (const auto& sel_it: best->select_iters) {
+			Inst&       sel    = *sel_it;
+			const Value taken  = (best->take_true ? sel.Arg(1) : sel.Arg(2)).Resolve();
+			const Value bypass = (best->take_true ? sel.Arg(2) : sel.Arg(1)).Resolve();
+			const Type  ty     = sel.GetType();
+			const auto  sel_op = sel.GetOpcode();
+
+			Inst& phi = *join->PrependNewInst(join->begin(), ValueOpcode::Phi, {},
+			                                  static_cast<uint64_t>(ty));
+			if (best->dynamic_uniform) {
+				Inst& arm_sel = arm->AppendNewInst(sel_op, {vote_pred, taken, bypass});
+				phi.AddPhiOperand(arm, Value(&arm_sel));
+				phi.AddPhiOperand(block, bypass);
+			} else {
+				phi.AddPhiOperand(arm, taken);
+				phi.AddPhiOperand(block, bypass);
+			}
+			sel.ReplaceUsesWith(Value(&phi), false);
+			insts.erase(sel_it);
+		}
+
+		arm->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = join};
+		arm->AddBranch(join);
+
+		if (best->dynamic_uniform) {
+			block->terminator = {.kind        = CFG::TerminatorKind::ConditionalBranch,
+			                     .true_block  = arm,
+			                     .false_block = join,
+			                     .merge_block = join};
+		} else {
+			block->terminator = {.kind        = CFG::TerminatorKind::ConditionalBranch,
+			                     .true_block  = best->take_true ? arm : join,
+			                     .false_block = best->take_true ? join : arm,
+			                     .merge_block = join};
+		}
+		block->SetCondition(gate_cond);
+		block->AddBranch(arm);
+		block->AddBranch(join);
+
+		// Insert arm and join immediately after block in both blocks and block_storage.
+		const auto pos_it = std::ranges::find(program.blocks, block);
+		EXIT_IF(pos_it == program.blocks.end());
+		const auto idx = static_cast<std::ptrdiff_t>(pos_it - program.blocks.begin());
+		program.blocks.insert(program.blocks.begin() + idx + 1, {arm, join});
+		auto storage_pos = program.block_storage.begin() + idx + 1;
+		storage_pos      = program.block_storage.insert(storage_pos, std::move(arm_owner));
+		program.block_storage.insert(storage_pos + 1, std::move(join_owner));
+
+		--remaining;
+		changed = true;
+	}
+
 	return changed;
 }
 

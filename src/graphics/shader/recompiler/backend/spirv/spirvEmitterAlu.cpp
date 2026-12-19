@@ -138,6 +138,22 @@ uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	return sum;
 }
 
+uint32_t EmitBitCastU32F32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitNative<spv::OpBitcast, IR::Type::U32>(state, arg0);
+	if (state.known_non_denorm_f32.contains(arg0)) {
+		state.known_non_denorm_f32_bits.insert(result);
+	}
+	return result;
+}
+
+uint32_t EmitBitCastF32U32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitNative<spv::OpBitcast, IR::Type::F32>(state, arg0);
+	if (state.known_non_denorm_f32_bits.contains(arg0)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
+}
+
 uint32_t EmitConvertU16U32(EmitterState& state, uint32_t arg0) {
 	return EmitNative<spv::OpBitwiseAnd, IR::Type::U16>(state, arg0, ConstantU32(state, 0xffffu));
 }
@@ -159,6 +175,18 @@ uint32_t EmitConvertS32F32(EmitterState& state, uint32_t arg0) {
 
 uint32_t EmitConvertU32F32(EmitterState& state, uint32_t arg0) {
 	return EmitF32ToU32(state, arg0, false);
+}
+
+uint32_t EmitConvertF32S32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitNative<spv::OpConvertSToF, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
+}
+
+uint32_t EmitConvertF32U32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitNative<spv::OpConvertUToF, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
 }
 
 uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {
@@ -209,8 +237,31 @@ uint32_t EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1)
 
 uint32_t EmitFPSaturate32(EmitterState& state, uint32_t arg0) {
 	// The clamp modifier runs in DX10 clamp mode: NaN becomes 0, as NClamp's NMax step does.
-	return EmitExt(state, TypeF32(state), GLSLstd450NClamp,
-	               {arg0, ConstantF32(state, 0), ConstantF32(state, 0x3f800000u)});
+	// NClamp(x, 0, 1) passes through positive denorms unchanged, so propagate only when arg0 is
+	// already known non-denormal.
+	const auto result = EmitExt(state, TypeF32(state), GLSLstd450NClamp,
+	                            {arg0, ConstantF32(state, 0), ConstantF32(state, 0x3f800000u)});
+	if (state.known_non_denorm_f32.contains(arg0)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
+}
+
+uint32_t EmitSelectU32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f) {
+	const auto result = EmitNative<spv::OpSelect, IR::Type::U32>(state, cond, t, f);
+	if (state.known_non_denorm_f32_bits.contains(t) &&
+	    state.known_non_denorm_f32_bits.contains(f)) {
+		state.known_non_denorm_f32_bits.insert(result);
+	}
+	return result;
+}
+
+uint32_t EmitSelectF32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f) {
+	const auto result = EmitNative<spv::OpSelect, IR::Type::F32>(state, cond, t, f);
+	if (state.known_non_denorm_f32.contains(t) && state.known_non_denorm_f32.contains(f)) {
+		state.known_non_denorm_f32.insert(result);
+	}
+	return result;
 }
 
 uint32_t EmitSMulHi(EmitterState& state, uint32_t arg0, uint32_t arg1) {
@@ -311,6 +362,30 @@ uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0) {
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	const auto exponent = Unary(state, spv::OpBitcast, TypeI32(state), arg1);
 	return EmitExt(state, TypeF32(state), GLSLstd450Ldexp, {arg0, exponent});
+}
+
+uint32_t EmitFPRoundEven32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitGlsl<GLSLstd450RoundEven, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
+}
+
+uint32_t EmitFPFloor32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitGlsl<GLSLstd450Floor, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
+}
+
+uint32_t EmitFPCeil32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitGlsl<GLSLstd450Ceil, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
+}
+
+uint32_t EmitFPTrunc32(EmitterState& state, uint32_t arg0) {
+	const auto result = EmitGlsl<GLSLstd450Trunc, IR::Type::F32>(state, arg0);
+	state.known_non_denorm_f32.insert(result);
+	return result;
 }
 
 uint32_t EmitFPSin(EmitterState& state, uint32_t arg0) {

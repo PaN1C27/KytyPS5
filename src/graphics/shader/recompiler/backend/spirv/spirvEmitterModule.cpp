@@ -396,7 +396,11 @@ void DefineDescriptors(EmitterState& state) {
 } // namespace
 
 uint32_t ConstantU32(EmitterState& state, uint32_t value) {
-	return state.builder.Constant(spv::OpConstant, TypeU32(state), value);
+	const auto id = state.builder.Constant(spv::OpConstant, TypeU32(state), value);
+	if ((value & 0x7fffffffu) == 0u || (value & 0x7f800000u) != 0u) {
+		state.known_non_denorm_f32_bits.insert(id);
+	}
+	return id;
 }
 
 uint32_t ConstantI32(EmitterState& state, int32_t value) {

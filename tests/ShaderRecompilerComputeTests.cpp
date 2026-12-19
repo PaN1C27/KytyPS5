@@ -58,6 +58,8 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
+#include "graphics/shader/recompiler/ir/passes/ShaderOptimization.h"
+#include "kytyShaderStamp.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -48225,6 +48227,8 @@ void CheckWave64WorkgroupMode(VulkanHarness &vulkan) {
 }
 
 void CheckVodkaShaderOptPasses(VulkanHarness &vulkan) {
+  namespace IR = Libs::Graphics::ShaderRecompiler::IR;
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
   const auto compile_and_disasm = [&](const TestCase &test, u32 subgroup_size,
                                       std::string &spv_text, std::string &ir_text) {
@@ -48675,6 +48679,296 @@ void CheckVodkaShaderOptPasses(VulkanHarness &vulkan) {
       vulkan.DestroyBuffer(&buffer);
       std::printf("[compute] %-32s ok\n", test.name);
     }
+  }
+
+  // 7. Source-hashed shader cache stamp must be non-zero.
+  {
+    Require("VodkaShaderSourceStamp", "non-zero stamp", KYTY_SHADER_SOURCE_STAMP != 0ull,
+            "expected KYTY_SHADER_SOURCE_STAMP to be a non-zero 64-bit hash");
+    std::printf("[compute] %-32s ok (0x%016llx)\n", "VodkaShaderSourceStamp",
+                static_cast<unsigned long long>(KYTY_SHADER_SOURCE_STAMP));
+  }
+
+  // 8. Expanded known_non_denorm_f32 propagation skips redundant software denorm flushes on
+  //    ConvertF32S32/U32/F16, Floor, Min/Max, Select, while preserving flushes on raw buffer loads.
+  {
+    // 8a. Non-denorm producer chain feeding V_RCP_F32 (no denorm flush constant should appear).
+    std::vector<u32> clean_code;
+    clean_code.push_back(EncodeVop1(0x06, 2, Vgpr(0)));      // v2 = cvt_f32_u32(lane)
+    clean_code.push_back(EncodeVop1(0x05, 3, Vgpr(0)));      // v3 = cvt_f32_i32(lane)
+    AppendVMovLiteral(&clean_code, 4, 0x3c00u);              // 1.0 in f16
+    clean_code.push_back(EncodeVop1(0x0b, 4, Vgpr(4)));      // v4 = cvt_f32_f16(1.0h) = 1.0f
+    clean_code.push_back(EncodeVop1(0x24, 2, Vgpr(2)));      // v2 = floor(v2)
+    clean_code.push_back(EncodeVop2(0x10, 2, Vgpr(2), 4));   // v2 = max(v2, 1.0f)
+    clean_code.push_back(EncodeVop2(0x0f, 5, Vgpr(3), 4));   // v5 = min(v3, 1.0f)
+    AppendVMovU32(&clean_code, 6, 16u);
+    clean_code.push_back(EncodeVopc(0xc1, Vgpr(0), 6));      // vcc = (lane < 16)
+    clean_code.push_back(EncodeVop2(0x01, 7, Vgpr(5), 2));   // v7 = vcc ? v2 : v5
+    clean_code.push_back(EncodeVop2(0x10, 7, Vgpr(7), 4));   // v7 = max(v7, 1.0f)
+    clean_code.push_back(EncodeVop1(0x2a, 8, Vgpr(7)));      // v8 = rcp(v7) (no denorm flush!)
+    AppendStoreVgprAtLaneDwordOffset(&clean_code, 8, 0, 0);
+    AppendEnd(&clean_code);
+
+    TestCase clean_test;
+    clean_test.name = "VodkaKnownNonDenormF32Chain";
+    clean_test.code = std::move(clean_code);
+    clean_test.initial.resize(32, 0);
+    for (u32 lane = 0; lane < 32u; ++lane) {
+      const float v2 = std::max(std::floor(static_cast<float>(lane)), 1.0f);
+      const float v5 = std::min(static_cast<float>(static_cast<int32_t>(lane)), 1.0f);
+      const float v7 = std::max(lane < 16u ? v2 : v5, 1.0f);
+      clean_test.expected.push_back(std::bit_cast<u32>(1.0f / v7));
+    }
+    clean_test.compute_info.threads_num[0] = 32;
+    clean_test.compute_info.threads_num[1] = clean_test.compute_info.threads_num[2] = 1;
+    clean_test.compute_info.wave_size = 32;
+    clean_test.compute_info.thread_ids_num = 1;
+    clean_test.has_compute_info = true;
+    std::string spv_text, ir_text;
+    compile_and_disasm(clean_test, vulkan.SubgroupSize(), spv_text, ir_text);
+    Require(clean_test.name, "no software denorm flush emitted",
+            spv_text.find("1.17549435e-38") == std::string::npos &&
+                spv_text.find("0x1p-126") == std::string::npos,
+            "expected known_non_denorm_f32 chain to omit software denorm flush threshold");
+    RunCase(&vulkan, clean_test);
+    std::printf("[compute] %-32s ok\n", clean_test.name);
+
+    // 8b. Raw buffer load -> V_RCP_F32 MUST still flush a denormal input to signed zero (+inf/-inf).
+    std::vector<u32> raw_code;
+    raw_code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0)); // v2 = lane * 4
+    raw_code.push_back(EncodeMubuf0(0x0c, 0, false, true));
+    raw_code.push_back(EncodeMubuf1(3, 0, 2));                // v3 = buf[lane]
+    raw_code.push_back(EncodeVop1(0x2a, 4, Vgpr(3)));         // v4 = rcp(v3)
+    AppendStoreVgprAtLaneDwordOffset(&raw_code, 4, 0, 32);
+    AppendEnd(&raw_code);
+
+    TestCase raw_test;
+    raw_test.name = "VodkaRawLoadDenormStillFlushes";
+    raw_test.code = std::move(raw_code);
+    raw_test.initial.resize(64, 0x3f800000u);
+    raw_test.initial[0] = 0x00000001u; // +min_denorm -> flushed to +0.0 -> rcp = +inf (0x7f800000)
+    raw_test.initial[1] = 0x80000001u; // -min_denorm -> flushed to -0.0 -> rcp = -inf (0xff800000)
+    raw_test.expected = raw_test.initial;
+    for (u32 lane = 0; lane < 32u; ++lane) {
+      raw_test.expected[32u + lane] = 0x3f800000u;
+    }
+    raw_test.expected[32u + 0u] = 0x7f800000u;
+    raw_test.expected[32u + 1u] = 0xff800000u;
+    raw_test.compute_info.threads_num[0] = 32;
+    raw_test.compute_info.threads_num[1] = raw_test.compute_info.threads_num[2] = 1;
+    raw_test.compute_info.wave_size = 32;
+    raw_test.compute_info.thread_ids_num = 1;
+    raw_test.has_compute_info = true;
+    RunCase(&vulkan, raw_test);
+    std::printf("[compute] %-32s ok\n", raw_test.name);
+  }
+
+  // 9. Unit IR tests for CanonicalizePlainBranches and DeduplicatePixelValidMaskExportsAndBarriers.
+  {
+    // 9a. CanonicalizePlainBranches unwraps LogicalNot and swaps true/false blocks.
+    IR::Program prog;
+    prog.stage = ShaderType::Compute;
+    prog.wave_size = 32u;
+    auto b0 = std::make_unique<IR::Block>();
+    auto b1 = std::make_unique<IR::Block>();
+    auto b2 = std::make_unique<IR::Block>();
+    auto b3 = std::make_unique<IR::Block>();
+    b0->id = 0; b1->id = 1; b2->id = 2; b3->id = 3;
+    IR::Block *p0 = b0.get(), *p1 = b1.get(), *p2 = b2.get(), *p3 = b3.get();
+    prog.block_storage.push_back(std::move(b0));
+    prog.block_storage.push_back(std::move(b1));
+    prog.block_storage.push_back(std::move(b2));
+    prog.block_storage.push_back(std::move(b3));
+    prog.blocks = {p0, p1, p2, p3};
+
+    auto &lane = p0->AppendNewInst(IR::ValueOpcode::LaneId);
+    auto &cmp = p0->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&lane), IR::Value(0u)});
+    auto &neg = p0->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cmp)});
+    p0->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                      .true_block = p1,
+                      .false_block = p2,
+                      .merge_block = p3};
+    p0->SetCondition(IR::Value(&neg));
+    p0->AddBranch(p1);
+    p0->AddBranch(p2);
+    p1->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = p3};
+    p1->AddBranch(p3);
+    p2->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = p3};
+    p2->AddBranch(p3);
+    p3->terminator = {.kind = CFG::TerminatorKind::Return};
+    IR::ValidateProgram(prog);
+    Require("VodkaCanonicalizePlainBranches", "pass returns true",
+            IR::CanonicalizePlainBranches(prog), "expected CanonicalizePlainBranches to fire");
+    IR::ValidateProgram(prog);
+    Require("VodkaCanonicalizePlainBranches", "targets swapped and condition unwrapped",
+            p0->terminator.true_block == p2 && p0->terminator.false_block == p1 &&
+                p0->Condition().Resolve() == IR::Value(&cmp),
+            "expected true/false targets swapped and condition unwrapped to inner compare");
+    std::printf("[compute] %-32s ok\n", "VodkaCanonicalizePlainBranches");
+
+    // 9b. DeduplicatePixelValidMaskExportsAndBarriers: pixel null-VM export dedup & barrier dedup.
+    IR::Program px;
+    px.stage = ShaderType::Pixel;
+    px.wave_size = 32u;
+    px.export_info.push_back(IR::ExportInfo{.kind = IR::ExportTargetKind::Null, .en = 0u, .vm = true});
+    auto pb = std::make_unique<IR::Block>();
+    pb->id = 0;
+    IR::Block *ppb = pb.get();
+    px.block_storage.push_back(std::move(pb));
+    px.blocks = {ppb};
+    auto &zero4 = ppb->AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+                                     {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+    auto &lid = ppb->AppendNewInst(IR::ValueOpcode::LaneId);
+    auto &c1 = ppb->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lid), IR::Value(0u)});
+    auto &c2 = ppb->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lid), IR::Value(1u)});
+    auto &e1 = ppb->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&zero4), IR::Value(&c1)}, 0u);
+    auto &e2 = ppb->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&zero4), IR::Value(&c1)}, 0u);
+    auto &e3 = ppb->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&zero4), IR::Value(&c2)}, 0u);
+    ppb->terminator = {.kind = CFG::TerminatorKind::Return};
+    IR::ValidateProgram(px);
+    Require("VodkaDedupNullVmAndBarriers", "pixel null-VM dedup fires",
+            IR::DeduplicatePixelValidMaskExportsAndBarriers(px),
+            "expected duplicate null-VM SetAttribute to be invalidated");
+    Require("VodkaDedupNullVmAndBarriers", "exact duplicate dropped, distinct kept",
+            e1.GetOpcode() == IR::ValueOpcode::SetAttribute &&
+                e2.GetOpcode() == IR::ValueOpcode::Void &&
+                e3.GetOpcode() == IR::ValueOpcode::SetAttribute,
+            "expected 2nd null-VM export invalidated and 1st/3rd preserved");
+    IR::EliminateDeadCode(px.blocks);
+    IR::ValidateProgram(px);
+
+    IR::Program cs;
+    cs.stage = ShaderType::Compute;
+    cs.wave_size = 32u;
+    auto cb = std::make_unique<IR::Block>();
+    cb->id = 0;
+    IR::Block *pcb = cb.get();
+    cs.block_storage.push_back(std::move(cb));
+    cs.blocks = {pcb};
+    auto &bar1 = pcb->AppendNewInst(IR::ValueOpcode::Barrier);
+    auto &bar2 = pcb->AppendNewInst(IR::ValueOpcode::Barrier);
+    auto &bar_mem = pcb->AppendNewInst(IR::ValueOpcode::StoreCompletion);
+    auto &bar3 = pcb->AppendNewInst(IR::ValueOpcode::Barrier);
+    (void)bar_mem;
+    pcb->terminator = {.kind = CFG::TerminatorKind::Return};
+    IR::ValidateProgram(cs);
+    Require("VodkaDedupNullVmAndBarriers", "back-to-back barrier dedup fires",
+            IR::DeduplicatePixelValidMaskExportsAndBarriers(cs),
+            "expected consecutive Barrier to be invalidated");
+    Require("VodkaDedupNullVmAndBarriers", "2nd barrier dropped, 1st & 3rd kept",
+            bar1.GetOpcode() == IR::ValueOpcode::Barrier &&
+                bar2.GetOpcode() == IR::ValueOpcode::Void &&
+                bar3.GetOpcode() == IR::ValueOpcode::Barrier,
+            "expected only redundant consecutive Barrier to be invalidated");
+    IR::EliminateDeadCode(cs.blocks);
+    IR::ValidateProgram(cs);
+    std::printf("[compute] %-32s ok\n", "VodkaDedupNullVmAndBarriers");
+  }
+
+  // 10. GuardExpensiveSelects: wave32 + wave64 dynamic fast-skip (all-false / all-true / mixed),
+  //     inverted polarity (take_true == false), and store-fence safety test.
+  {
+    const auto build_select_gate_shader = [](u32 wave, bool invert_polarity, bool add_store_fence) {
+      std::vector<u32> code;
+      // v1 = user_data[4] (threshold); vcc = (lane < threshold)
+      code.push_back(EncodeVop1(0x01, 1, 4));                 // v1 = s4
+      code.push_back(EncodeVopc(0xc1, Vgpr(0), 1));           // vcc = (lane < threshold)
+      // Save vcc into s10..s11 so we can compute expensive cone cleanly, then restore vcc.
+      // Even simpler: compute cone first (V_FMAC_F32 doesn't touch vcc!).
+      // v2 = cvt_f32_u32(lane), v3 = 1.0f, v4 = 0.5f, v5 = v2 (accumulator)
+      code.push_back(EncodeVop1(0x06, 2, Vgpr(0)));           // v2 = float(lane)
+      AppendVMovLiteral(&code, 3, 0x3f800000u);               // v3 = 1.0f
+      AppendVMovLiteral(&code, 4, 0x3f000000u);               // v4 = 0.5f
+      code.push_back(EncodeVop1(0x01, 5, Vgpr(2)));           // v5 = v2
+      // 20 chained V_FMAC_F32 ops (cost = 40, insts = 20 >= 18) forming a private cone into Select.
+      for (u32 step = 0; step < 20u; ++step) {
+        code.push_back(EncodeVop2(0x2b, 5, Vgpr(4), 3));      // v5 = 0.5f * 1.0f + v5
+      }
+      if (add_store_fence) {
+        AppendVMovLiteral(&code, 9, 0xdeadbeefu);
+        AppendStoreVgprAtLaneDwordOffset(&code, 9, 0, wave);  // store fence between cone and Select
+      }
+      AppendVMovLiteral(&code, 6, 0x42c80000u);               // v6 = 100.0f (bypass value)
+      // V_CNDMASK_B32 dst, src0 (false), vsrc1 (true)
+      if (!invert_polarity) {
+        code.push_back(EncodeVop2(0x01, 7, Vgpr(6), 5));      // v7 = vcc ? v5 : 100.0f
+      } else {
+        code.push_back(EncodeVop2(0x01, 7, Vgpr(5), 6));      // v7 = vcc ? 100.0f : v5
+      }
+      AppendStoreVgprAtLaneDwordOffset(&code, 7, 0, 0);
+      AppendEnd(&code);
+      return code;
+    };
+
+    const auto run_select_gate_case = [&](const char *name, u32 wave, bool invert_polarity,
+                                          bool add_store_fence,
+                                          std::initializer_list<u32> thresholds) {
+      TestCase test;
+      test.name = name;
+      test.code = build_select_gate_shader(wave, invert_polarity, add_store_fence);
+      test.has_user_data = true;
+      test.user_data = MakeNativeUserData(nullptr);
+      test.compute_info.threads_num[0] = wave;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.wave_size = wave;
+      test.compute_info.thread_ids_num = 1;
+      test.has_compute_info = true;
+
+      std::string spv_text, ir_text;
+      test.user_data[4] = *thresholds.begin();
+      auto compiled = compile_and_disasm(test, vulkan.SubgroupSize(), spv_text, ir_text);
+      IR::ValidateProgram(compiled.program);
+
+      if (!add_store_fence) {
+        Require(name, "emitted OpGroupNonUniformAny",
+                spv_text.find("OpGroupNonUniformAny") != std::string::npos,
+                "expected GuardExpensiveSelects to emit OpGroupNonUniformAny fast-skip");
+        Require(name, "emitted OpSelectionMerge and OpPhi",
+                spv_text.find("OpSelectionMerge") != std::string::npos &&
+                    spv_text.find("OpPhi") != std::string::npos,
+                "expected GuardExpensiveSelects to emit structured selection merge + OpPhi");
+        if (wave == 64u) {
+          Require(name, "wave64 preserves wave64_workgroup without barrier helper",
+                  spv_text.find("wave64_cond_any") == std::string::npos,
+                  "expected wave64 gate to use local subgroup vote without wave64_cond_any barrier");
+        }
+        if (invert_polarity) {
+          Require(name, "inverted polarity emits OpLogicalNot",
+                  spv_text.find("OpLogicalNot") != std::string::npos,
+                  "expected false-arm gate to negate condition before subgroup vote");
+        }
+      } else {
+        Require(name, "store fence blocks speculative select gating",
+                spv_text.find("OpGroupNonUniformAny") == std::string::npos &&
+                    spv_text.find("OpPhi") == std::string::npos,
+                "expected intervening store to prevent GuardExpensiveSelects block split");
+      }
+
+      for (const u32 threshold : thresholds) {
+        test.user_data[4] = threshold;
+        test.initial.assign(add_store_fence ? wave * 2u : wave, 0u);
+        test.expected = test.initial;
+        for (u32 lane = 0; lane < wave; ++lane) {
+          float acc = static_cast<float>(lane);
+          for (u32 step = 0; step < 20u; ++step) {
+            acc = std::fma(0.5f, 1.0f, acc);
+          }
+          const bool pred = lane < threshold;
+          const float out = (!invert_polarity ? pred : !pred) ? acc : 100.0f;
+          test.expected[lane] = std::bit_cast<u32>(out);
+          if (add_store_fence) {
+            test.expected[wave + lane] = 0xdeadbeefu;
+          }
+        }
+        RunCase(&vulkan, test);
+      }
+      std::printf("[compute] %-32s ok\n", name);
+    };
+
+    run_select_gate_case("VodkaGuardExpensiveSelectsW32", 32u, false, false, {0u, 32u, 13u});
+    run_select_gate_case("VodkaGuardExpensiveSelectsW64", 64u, false, false, {0u, 64u, 29u});
+    run_select_gate_case("VodkaGuardExpensiveSelectsInv", 32u, true, false, {0u, 32u, 13u});
+    run_select_gate_case("VodkaGuardExpensiveSelectsFence", 32u, false, true, {13u});
   }
 }
 
@@ -68057,6 +68351,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--vodka-barrier-latency-only") == 0) {
     VulkanHarness vulkan;
     CheckVodkaBarrierAndLatency(vulkan.RuntimeRenderer());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--vodka-shader-opt-only") == 0) {
+    VulkanHarness vulkan;
+    CheckVodkaShaderOptPasses(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
