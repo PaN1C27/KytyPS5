@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/alignment.h"
+#include "common/fastHash.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
@@ -271,7 +272,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                download          = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
-			Libs::LibKernel::Memory::WriteBacking(
+			Libs::LibKernel::Memory::WriteBackingDiff(
 			    buffer_address + copy.srcOffset,
 			    download.mapped + (copy.dstOffset - download.offset), copy.size);
 		}
@@ -645,19 +646,18 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		}
 	}
 
-	struct BufferBatch {
-		Buffer*                     buffer         = nullptr;
-		uint64_t                    min_src_offset = UINT64_MAX;
-		uint64_t                    max_src_end    = 0;
-		std::vector<vk::BufferCopy> copies;
-	};
 	struct PublishCopy {
 		uint64_t guest_addr     = 0;
 		uint64_t staging_offset = 0;
 		uint64_t size           = 0;
 	};
 
-	std::vector<BufferBatch>                   batches;
+	auto& batches = m_wb_batches_scratch;
+	for (auto& batch: batches) {
+		Common::ReuseContainer(batch.copies);
+	}
+	Common::ReuseContainer(batches);
+	auto&                                      run_ranges = m_wb_run_ranges_scratch;
 	std::vector<PublishCopy>                   publish_copies;
 	std::vector<std::pair<uint64_t, uint64_t>> downloaded_ranges;
 	std::vector<GuestRange>                    watched_ranges;
@@ -696,8 +696,8 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 				    if (budget_reached) {
 					    return;
 				    }
-				    std::vector<std::pair<uint64_t, uint64_t>> run_ranges;
-				    uint64_t                                   run_bytes = 0;
+				    run_ranges.clear();
+				    uint64_t run_bytes = 0;
 				    {
 					    std::shared_lock lock(m_gpu_modified_mutex);
 					    m_memory_tracker.ValidateGpuDirtyPages(
@@ -736,8 +736,28 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 			    });
 		}
 	}
+	Common::ReuseContainer(run_ranges);
 	if (batches.empty() || total_size == 0) {
 		return false;
+	}
+
+	// Coalesce contiguous/overlapping watched ranges to minimize RegionManager locks and VirtualProtect calls.
+	if (watched_ranges.size() > 1u) {
+		std::sort(watched_ranges.begin(), watched_ranges.end(),
+		          [](const GuestRange& a, const GuestRange& b) {
+			          return a.address < b.address;
+		          });
+		size_t merged = 0;
+		for (size_t i = 1; i < watched_ranges.size(); ++i) {
+			if (watched_ranges[i].address <= watched_ranges[merged].End()) {
+				const uint64_t new_end =
+				    std::max(watched_ranges[merged].End(), watched_ranges[i].End());
+				watched_ranges[merged].size = new_end - watched_ranges[merged].address;
+			} else {
+				watched_ranges[++merged] = watched_ranges[i];
+			}
+		}
+		watched_ranges.resize(merged + 1u);
 	}
 
 	const auto [mapped, download_offset] = m_download_buffer.Map(total_size, 64, false);
@@ -775,7 +795,8 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
-	std::vector<vk::BufferMemoryBarrier2> before_barriers;
+	auto& before_barriers = m_wb_before_barriers_scratch;
+	Common::ReuseContainer(before_barriers);
 	before_barriers.reserve(batches.size());
 	for (auto& batch: batches) {
 		for (auto& copy: batch.copies) {
@@ -810,7 +831,8 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		                            m_scheduler.GetMasterSemaphore().WaitedTick());
 	}
 
-	std::vector<vk::BufferMemoryBarrier2> after_barriers;
+	auto& after_barriers = m_wb_after_barriers_scratch;
+	Common::ReuseContainer(after_barriers);
 	after_barriers.reserve(batches.size() + 1);
 	after_barriers.push_back(vk::BufferMemoryBarrier2 {
 	    .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
@@ -848,8 +870,8 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 	     watched_ranges    = std::move(watched_ranges)] {
 		    m_download_buffer.Invalidate(download_offset, total_size);
 		    for (const auto& copy: publish_copies) {
-			    Libs::LibKernel::Memory::WriteBacking(copy.guest_addr,
-			                                          mapped + copy.staging_offset, copy.size);
+			    Libs::LibKernel::Memory::WriteBackingDiff(copy.guest_addr,
+			                                              mapped + copy.staging_offset, copy.size);
 		    }
 		    {
 			    std::unique_lock lock(m_gpu_modified_mutex);
@@ -1296,8 +1318,8 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	const bool     bda_active   = m_bda_access_tick > waited_tick;
 	auto&          before_barriers = m_upload_before_barriers_scratch;
 	auto&          after_barriers  = m_upload_after_barriers_scratch;
-	before_barriers.clear();
-	after_barriers.clear();
+	Common::ReuseContainer(before_barriers);
+	Common::ReuseContainer(after_barriers);
 	before_barriers.reserve(uploads.size());
 	after_barriers.reserve(uploads.size());
 	{
@@ -1484,6 +1506,32 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 			EXIT("BufferCache: failed to read mapped guest image backing\n");
 		}
 	});
+}
+
+bool BufferCache::CanStageImageFromHostBacking(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+	const uint64_t end = vaddr + size;
+	auto           it  = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	for (; it != m_buffers.end() && it->first < end; ++it) {
+		const auto& buffer = m_slot_buffers[it->second];
+		if (buffer.CpuAddress() + buffer.Size() > vaddr) {
+			return false;
+		}
+	}
+	return !IsRegionGpuModified(vaddr, size) && !m_memory_tracker.IsRegionGpuWriteBack(vaddr, size) &&
+	       !HasGpuDirtyBytes(vaddr, size);
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::StageCpuImageData(std::span<const uint8_t> data) {
+	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, data.size(), 16,
+	                    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t) {
+		                    std::memcpy(mapped, data.data(), data.size());
+	                    });
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {

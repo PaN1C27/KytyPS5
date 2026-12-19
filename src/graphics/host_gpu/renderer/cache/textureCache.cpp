@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fastHash.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -25,6 +26,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -607,6 +609,10 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 
 	auto depth_buffer  = m_tiler.GetScratchBuffer(depth_slice * layers);
 	auto narrow_buffer = m_tiler.GetScratchBuffer(narrow_slice * layers, depth_buffer.buffer);
+	std::array depth_copies_shifted {depth_copies[0]};
+	std::array narrow_copies_shifted {narrow_copies[0]};
+	depth_copies_shifted[0].bufferOffset  = depth_buffer.offset;
+	narrow_copies_shifted[0].bufferOffset = narrow_buffer.offset;
 	const TileManager::D16Layout promote_layout {
 	    .width               = depth.info.extent.width,
 	    .height              = depth.info.extent.height,
@@ -618,7 +624,8 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 	};
 	const bool d32 = DepthAspectTransferFormat(depth.backing.format) == vk::Format::eD32Sfloat;
 	if (source_wide) {
-		source.Download(depth_copies, depth_buffer.buffer, depth_buffer.offset, depth_buffer.size);
+		source.Download(depth_copies_shifted, depth_buffer.buffer, depth_buffer.offset,
+		                depth_buffer.size);
 		m_tiler.ConvertD16(depth_buffer, narrow_buffer, TileManager::D16Direction::Demote, d32,
 		                   {.width               = promote_layout.width,
 		                    .height              = promote_layout.height,
@@ -627,14 +634,14 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 		                    .target_row_stride   = promote_layout.source_row_stride,
 		                    .source_slice_stride = promote_layout.target_slice_stride,
 		                    .target_slice_stride = promote_layout.source_slice_stride});
-		destination.Upload(narrow_copies, narrow_buffer.buffer, narrow_buffer.offset,
+		destination.Upload(narrow_copies_shifted, narrow_buffer.buffer, narrow_buffer.offset,
 		                   narrow_buffer.size);
 	} else {
-		source.Download(narrow_copies, narrow_buffer.buffer, narrow_buffer.offset,
+		source.Download(narrow_copies_shifted, narrow_buffer.buffer, narrow_buffer.offset,
 		                narrow_buffer.size);
 		m_tiler.ConvertD16(narrow_buffer, depth_buffer, TileManager::D16Direction::Promote, d32,
 		                   promote_layout);
-		destination.Upload(depth_copies, depth_buffer.buffer, depth_buffer.offset,
+		destination.Upload(depth_copies_shifted, depth_buffer.buffer, depth_buffer.offset,
 		                   depth_buffer.size);
 	}
 	return true;
@@ -1206,7 +1213,8 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		}
 		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
 		const auto copies = info.BufferCopies(linear.offset);
-		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		destination.Upload(copies, linear.buffer, linear.offset, linear.size,
+		                   linear.tiler_barrier_ready);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		return;
 	}
@@ -1252,8 +1260,83 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		copies[0].imageSubresource  = {vk::ImageAspectFlagBits::eDepth, 0, 0, layers};
 		copies[0].imageExtent       = info.extent;
 	}
-	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+	destination.Upload(copies, linear.buffer, linear.offset, linear.size,
+	                   linear.tiler_barrier_ready);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+}
+
+bool TextureCache::TryUploadMip0CpuDetiled(Image& image) {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_CPU_DETILE");
+		return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+	}();
+	if (!enabled || image.depth_id || UploadBinding(image) == BindingType::DepthTarget) {
+		return false;
+	}
+	const auto& info = image.info;
+	if (!info.IsTiled() || info.IsVolume() || info.resources.levels != 1u ||
+	    info.resources.layers != 1u || info.samples != 1u ||
+	    info.GetColorTransform() != ColorTransform::None ||
+	    Prospero::IsFmaskTextureFormat(info.guest_format)) {
+		return false;
+	}
+	const uint64_t linear_size = info.LinearSize();
+	if (linear_size == 0 || linear_size > Common::kKeepScratchBytes ||
+	    info.data.size == 0 || info.data.size > 4u * Common::kKeepScratchBytes) {
+		return false;
+	}
+	const auto& mip    = info.mip_layout[0];
+	const auto  linear = info.LinearLayout();
+	const auto& staged = linear.mips[0];
+	if (mip.offset > info.data.size || staged.offset > linear_size) {
+		return false;
+	}
+	const uint32_t width_blocks = static_cast<uint32_t>(
+	    (uint64_t {info.extent.width} + info.tiling.texel_width - 1u) / info.tiling.texel_width);
+	const uint32_t height_blocks = static_cast<uint32_t>(
+	    (uint64_t {info.extent.height} + info.tiling.texel_height - 1u) / info.tiling.texel_height);
+	const bool     in_tail = 0u >= info.first_tail_level;
+	const uint32_t tail_x  = in_tail ? mip.tail_x : 0u;
+	const uint32_t tail_y  = in_tail ? mip.tail_y : 0u;
+	const uint32_t linear_pitch_bytes = staged.pitch * info.tiling.block.bytes_per_element;
+	const uint64_t avail_src          = info.data.size - mip.offset;
+	const uint64_t avail_dst          = linear_size - staged.offset;
+	if (!TileCanCpuDetileMip0(info.tiling, width_blocks, height_blocks, mip.pitch, tail_x, tail_y,
+	                          linear_pitch_bytes, avail_src, avail_dst)) {
+		return false;
+	}
+	if (!m_buffer_cache.CanStageImageFromHostBacking(info.data.address, info.data.size)) {
+		return false;
+	}
+	if (m_scheduler.Active() &&
+	    m_scheduler.Context().GetRenderExecutor().HasPendingIndirectDispatches()) {
+		m_scheduler.Context().GetRenderExecutor().FlushPendingIndirectDispatches(
+		    m_scheduler.Current());
+	}
+
+	thread_local std::vector<uint8_t> src_tls;
+	thread_local std::vector<uint8_t> dst_tls;
+	Common::ReuseContainer(src_tls, 4u * Common::kKeepScratchBytes);
+	Common::ReuseContainer(dst_tls, Common::kKeepScratchBytes);
+	src_tls.resize(info.data.size);
+	dst_tls.assign(linear_size, 0u);
+	if (!LibKernel::Memory::TryReadSparseBacking(info.data.address, src_tls.data(),
+	                                             info.data.size)) {
+		return false;
+	}
+	if (!TileDetileMip0Cpu(info.tiling, width_blocks, height_blocks, mip.pitch, tail_x, tail_y,
+	                       linear_pitch_bytes, src_tls.data() + mip.offset, avail_src,
+	                       dst_tls.data() + staged.offset, avail_dst)) {
+		return false;
+	}
+	const auto [staging_buf, staging_offset] = m_buffer_cache.StageCpuImageData(dst_tls);
+	if (staging_buf == nullptr) {
+		return false;
+	}
+	const auto copies = info.BufferCopies(staging_offset);
+	image.Upload(copies, staging_buf->Handle(), staging_offset, linear_size, false);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear_size);
+	return true;
 }
 
 void TextureCache::InitializeImage(ImageId id) {
@@ -1268,6 +1351,10 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		if (!image.IsBufferModified() && TryUploadMip0CpuDetiled(image)) {
+			image.RefreshComplete();
+			return;
+		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -2268,14 +2355,14 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 	}
 	EXIT_NOT_IMPLEMENTED(info.bytes_per_block != sizeof(uint16_t) ||
 	                     transfer_bytes != sizeof(uint32_t));
-	const std::array copies {vk::BufferImageCopy {0,
+	auto       host_linear = m_tiler.GetScratchBuffer(transfer_size);
+	const std::array copies {vk::BufferImageCopy {host_linear.offset,
 	                                              info.pitch,
 	                                              info.extent.height,
 	                                              {vk::ImageAspectFlagBits::eDepth, 0, 0, layers},
 	                                              {},
 	                                              info.extent}};
-	auto host_linear = m_tiler.GetScratchBuffer(transfer_size);
-	image.Download(copies, host_linear.buffer, 0, host_linear.size);
+	image.Download(copies, host_linear.buffer, host_linear.offset, host_linear.size);
 	const bool tiled        = info.IsTiled();
 	auto guest_linear = tiled ? m_tiler.GetScratchBuffer(info.LinearSize(), host_linear.buffer)
 	                          : TileManager::Result {destination.Handle(), destination_offset,
@@ -2316,8 +2403,8 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 		                  levels);
 	} else if (transform != ColorTransform::None) {
 		auto       linear = m_tiler.GetScratchBuffer(destination_size);
-		const auto copies = info.BufferCopies(0, levels);
-		image.Download(copies, linear.buffer, 0, linear.size);
+		const auto copies = info.BufferCopies(linear.offset, levels);
+		image.Download(copies, linear.buffer, linear.offset, linear.size);
 		m_tiler.TransformColor(linear, {destination.Handle(), destination_offset, destination_size},
 		                       transform, false);
 	} else {
@@ -2422,12 +2509,12 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool force_trap) {
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
 	                                    trapped = trap_write_back] {
 		download.buffer->Invalidate(download.offset, range.size);
-		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		LibKernel::Memory::WriteBackingDiff(range.address, download.mapped, range.size);
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
-			m_write_backs.erase(m_write_backs.begin());
+			m_write_backs.pop_front();
 			m_pending_write_backs.fetch_sub(1, std::memory_order_release);
 		}
 	});
@@ -2856,6 +2943,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
+	m_tiler.TrimScratchArenas();
 	const uint64_t   tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();

@@ -9,6 +9,7 @@
 #include <array>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -24,9 +25,11 @@ public:
 	enum class D16Direction { Promote, Demote };
 
 	struct Result {
-		vk::Buffer buffer = nullptr;
-		uint64_t   offset = 0;
-		uint64_t   size   = 0;
+		vk::Buffer buffer              = nullptr;
+		uint64_t   offset              = 0;
+		uint64_t   size                = 0;
+		bool       fresh_subrange      = false;
+		bool       tiler_barrier_ready = false;
 	};
 	struct D16Layout {
 		uint32_t width               = 0;
@@ -50,6 +53,7 @@ public:
 	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
+	void                 TrimScratchArenas();
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);
@@ -126,15 +130,26 @@ private:
 	                             uint64_t target_offset);
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-	                            const Tiling& tiling, bool detile);
+	                            const Tiling& tiling, bool detile, bool target_fresh = false);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
 	[[nodiscard]] vk::Pipeline CreatePipeline(std::span<const uint32_t>     code,
 	                                          const vk::SpecializationInfo* specialization) const;
 
+	static constexpr uint64_t ScratchArenaBytes = 16ull * 1024 * 1024;
+	static constexpr size_t   MaxScratchArenas  = 4u;
+	static constexpr uint64_t ScratchIdleMs     = 10'000u;
+
+	struct ScratchArena {
+		std::unique_ptr<Buffer> buffer;
+		uint64_t                offset       = 0;
+		uint64_t                last_tick    = 0;
+		uint64_t                last_used_ms = 0;
+	};
+
 	GraphicContext&                         m_graphics;
 	CommandScheduler&                       m_scheduler;
 	StreamBuffer&                           m_stream_buffer;
-	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
+	std::vector<ScratchArena>               m_scratch_arenas;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};

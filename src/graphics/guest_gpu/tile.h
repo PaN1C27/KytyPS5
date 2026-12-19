@@ -120,6 +120,14 @@ bool TileGetBlockOffset(const TileBlockLayout& layout, uint32_t x, uint32_t y, u
                         uint32_t& byte_offset);
 bool TileGetBlockXor(const TileBlockLayout& layout, uint32_t block_x, uint32_t block_y,
                      uint32_t block_z, uint32_t& byte_offset);
+bool TileCanCpuDetileMip0(const TileTextureBlockLayout& tiling, uint32_t width_blocks,
+                          uint32_t height_blocks, uint32_t mip_pitch_blocks, uint32_t tail_x,
+                          uint32_t tail_y, uint32_t linear_pitch_bytes, uint64_t src_bytes,
+                          uint64_t dst_bytes) noexcept;
+bool TileDetileMip0Cpu(const TileTextureBlockLayout& tiling, uint32_t width_blocks,
+                       uint32_t height_blocks, uint32_t mip_pitch_blocks, uint32_t tail_x,
+                       uint32_t tail_y, uint32_t linear_pitch_bytes, const uint8_t* src_tiled,
+                       uint64_t src_bytes, uint8_t* dst_linear, uint64_t dst_bytes) noexcept;
 
 bool     TileGetDepthSize(uint32_t width, uint32_t height, Prospero::DepthFormat z_format,
                           Prospero::StencilFormat stencil_format, bool htile,

@@ -153,6 +153,19 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	uint64_t WriteBackingDiff(uint64_t vaddr, const void* data, uint64_t size) {
+		const auto* source        = static_cast<const uint8_t*>(data);
+		uint64_t    bytes_written = 0;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t start, uint64_t bytes) {
+			    bytes_written +=
+			        CopyDiffAvx2(m_backing_base + offset, source + (start - vaddr), bytes);
+		    },
+		    [](uint64_t, uint64_t) {});
+		return bytes_written;
+	}
+
 	// Needs no lock: page entries are atomic and buckets live as long as the store.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
@@ -563,6 +576,22 @@ public:
 			return false;
 		}
 		m_backing->WriteBacking(vaddr, data, size);
+		return true;
+	}
+
+	bool TryWriteBackingDiff(uint64_t vaddr, const void* data, uint64_t size,
+	                         uint64_t* out_bytes_written = nullptr) {
+		if (!Owns(vaddr, size)) {
+			return false;
+		}
+		std::shared_lock state(g_memory_state_mutex);
+		if (OverlapsPrivateUnlocked(vaddr, size)) {
+			return false;
+		}
+		const uint64_t written = m_backing->WriteBackingDiff(vaddr, data, size);
+		if (out_bytes_written != nullptr) {
+			*out_bytes_written = written;
+		}
 		return true;
 	}
 

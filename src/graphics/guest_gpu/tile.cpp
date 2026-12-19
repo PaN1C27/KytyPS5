@@ -1074,4 +1074,145 @@ uint32_t TileGetTexturePitch(Prospero::BufferFormat format, uint32_t width,
 	return pitch;
 }
 
+bool TileCanCpuDetileMip0(const TileTextureBlockLayout& tiling, uint32_t width_blocks,
+                          uint32_t height_blocks, uint32_t mip_pitch_blocks, uint32_t tail_x,
+                          uint32_t tail_y, uint32_t linear_pitch_bytes, uint64_t src_bytes,
+                          uint64_t dst_bytes) noexcept {
+	const auto& block = tiling.block;
+	if (block.family != TileBlockFamily::Standard64KB &&
+	    block.family != TileBlockFamily::Standard4KB &&
+	    block.family != TileBlockFamily::Standard256B) {
+		return false;
+	}
+	const uint32_t bpe = block.bytes_per_element;
+	if (bpe == 0 || bpe > 16 || !std::has_single_bit(bpe) || block.block_width == 0 ||
+	    block.block_height == 0 || block.block_width > 256u || block.block_height > 256u ||
+	    block.block_depth != 1u || block.block_size == 0 || !std::has_single_bit(block.block_size) ||
+	    width_blocks == 0 || height_blocks == 0) {
+		return false;
+	}
+	const bool in_tail = (tail_x != 0u || tail_y != 0u);
+	if (in_tail) {
+		if (block.family == TileBlockFamily::Standard256B || tail_x >= block.block_width ||
+		    width_blocks > block.block_width - tail_x || tail_y >= block.block_height ||
+		    height_blocks > block.block_height - tail_y) {
+			return false;
+		}
+	} else if (mip_pitch_blocks < width_blocks) {
+		return false;
+	}
+	const uint64_t row_bytes = uint64_t {width_blocks} * bpe;
+	if (linear_pitch_bytes < row_bytes) {
+		return false;
+	}
+	const uint64_t required_dst = uint64_t {height_blocks - 1u} * linear_pitch_bytes + row_bytes;
+	if (required_dst > dst_bytes) {
+		return false;
+	}
+	const uint64_t blocks_per_row =
+	    (uint64_t {std::max(mip_pitch_blocks, width_blocks)} + block.block_width - 1u) /
+	    block.block_width;
+	const uint64_t max_bx       = (uint64_t {width_blocks} - 1u) / block.block_width;
+	const uint64_t max_by       = (uint64_t {height_blocks} - 1u) / block.block_height;
+	const uint64_t max_block    = in_tail ? 0ull : (max_by * blocks_per_row + max_bx);
+	const uint64_t required_src = (max_block + 1ull) * block.block_size;
+	return required_src <= src_bytes;
+}
+
+namespace {
+
+struct Element16 {
+	uint64_t lo;
+	uint64_t hi;
+};
+static_assert(sizeof(Element16) == 16);
+
+template <typename Elem>
+void DetileStandard2DMip0Impl(const TileBlockLayout& block, uint32_t width, uint32_t height,
+                              uint32_t blocks_per_row, uint32_t tail_x, uint32_t tail_y,
+                              uint32_t linear_pitch_bytes, const uint8_t* src_tiled,
+                              uint8_t* dst_linear) noexcept {
+	constexpr uint32_t bpe  = static_cast<uint32_t>(sizeof(Elem));
+	constexpr uint32_t log2 = static_cast<uint32_t>(std::countr_zero(bpe));
+	const uint32_t     bw   = block.block_width;
+	const uint32_t     bh   = block.block_height;
+	const uint32_t     bw_m = bw - 1u;
+	const uint32_t     bh_m = bh - 1u;
+	const uint32_t     bsz  = block.block_size;
+	const uint32_t     bmsk = bsz - 1u;
+	const auto*        xtab = STANDARD_64KB_TABLES.x[log2];
+	const auto*        ytab = STANDARD_64KB_TABLES.y[log2];
+
+	const uint32_t num_by = (height + bh - 1u) / bh;
+	const uint32_t num_bx = (width + bw - 1u) / bw;
+	for (uint32_t by = 0; by < num_by; ++by) {
+		const uint32_t y0 = by * bh;
+		const uint32_t y1 = std::min(y0 + bh, height);
+		for (uint32_t bx = 0; bx < num_bx; ++bx) {
+			const uint32_t x0        = bx * bw;
+			const uint32_t x1        = std::min(x0 + bw, width);
+			const uint64_t block_off = uint64_t {by * blocks_per_row + bx} * bsz;
+			const uint8_t* src_blk   = src_tiled + block_off;
+			for (uint32_t py = y0; py < y1; ++py) {
+				const uint32_t y_off   = ytab[(py + tail_y) & bh_m] & bmsk;
+				uint8_t*       dst_row = dst_linear + uint64_t {py} * linear_pitch_bytes +
+				                         uint64_t {x0} * bpe;
+				for (uint32_t px = x0; px < x1; ++px) {
+					const uint32_t off = (xtab[(px + tail_x) & bw_m] & bmsk) ^ y_off;
+					Elem           val;
+					std::memcpy(&val, src_blk + off, sizeof(Elem));
+					std::memcpy(dst_row, &val, sizeof(Elem));
+					dst_row += bpe;
+				}
+			}
+		}
+	}
+}
+
+} // namespace
+
+bool TileDetileMip0Cpu(const TileTextureBlockLayout& tiling, uint32_t width_blocks,
+                       uint32_t height_blocks, uint32_t mip_pitch_blocks, uint32_t tail_x,
+                       uint32_t tail_y, uint32_t linear_pitch_bytes, const uint8_t* src_tiled,
+                       uint64_t src_bytes, uint8_t* dst_linear, uint64_t dst_bytes) noexcept {
+	if (src_tiled == nullptr || dst_linear == nullptr ||
+	    !TileCanCpuDetileMip0(tiling, width_blocks, height_blocks, mip_pitch_blocks, tail_x, tail_y,
+	                          linear_pitch_bytes, src_bytes, dst_bytes)) {
+		return false;
+	}
+	const auto&    block = tiling.block;
+	const uint32_t blocks_per_row =
+	    static_cast<uint32_t>((uint64_t {std::max(mip_pitch_blocks, width_blocks)} +
+	                           block.block_width - 1u) /
+	                          block.block_width);
+	switch (block.bytes_per_element) {
+		case 1u:
+			DetileStandard2DMip0Impl<uint8_t>(block, width_blocks, height_blocks, blocks_per_row,
+			                                  tail_x, tail_y, linear_pitch_bytes, src_tiled,
+			                                  dst_linear);
+			return true;
+		case 2u:
+			DetileStandard2DMip0Impl<uint16_t>(block, width_blocks, height_blocks, blocks_per_row,
+			                                   tail_x, tail_y, linear_pitch_bytes, src_tiled,
+			                                   dst_linear);
+			return true;
+		case 4u:
+			DetileStandard2DMip0Impl<uint32_t>(block, width_blocks, height_blocks, blocks_per_row,
+			                                   tail_x, tail_y, linear_pitch_bytes, src_tiled,
+			                                   dst_linear);
+			return true;
+		case 8u:
+			DetileStandard2DMip0Impl<uint64_t>(block, width_blocks, height_blocks, blocks_per_row,
+			                                   tail_x, tail_y, linear_pitch_bytes, src_tiled,
+			                                   dst_linear);
+			return true;
+		case 16u:
+			DetileStandard2DMip0Impl<Element16>(block, width_blocks, height_blocks, blocks_per_row,
+			                                    tail_x, tail_y, linear_pitch_bytes, src_tiled,
+			                                    dst_linear);
+			return true;
+		default: return false;
+	}
+}
+
 } // namespace Libs::Graphics

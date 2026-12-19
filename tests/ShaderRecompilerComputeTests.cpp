@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fastHash.h"
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
@@ -362,6 +363,23 @@ struct TileManagerTestAccess {
                                  uint32_t max_groups) {
     return TileManager::ConversionRows(offset, row_stride, active, remaining,
                                        alignment, max_range, max_groups);
+  }
+  static size_t ArenaCount(const TileManager &tiler) {
+    return tiler.m_scratch_arenas.size();
+  }
+};
+
+struct MemoryTrackerTestAccess {
+  static uint64_t CleanSpanHits(const MemoryTracker &tracker) {
+    return tracker.m_clean_span_hits;
+  }
+  static bool RegionAllocated(const MemoryTracker &tracker, uint64_t vaddr) {
+    const uint64_t index = vaddr / TRACKER_REGION_SIZE;
+    return tracker.m_regions[index].load(std::memory_order_acquire) != nullptr;
+  }
+  static uint64_t ReadRegionEpoch(const MemoryTracker &tracker, uint64_t vaddr,
+                                  uint64_t size) {
+    return tracker.ReadRegionEpoch(vaddr, size);
   }
 };
 
@@ -27816,9 +27834,10 @@ public:
     const auto paired = tile_manager.TransformColor(reused, ColorTransform::SwapBgra16, true);
     copy_scratch(paired, 48);
     Require(name, "scratch workspace reuse",
-            first.buffer != grown.buffer && grown.buffer == reused.buffer &&
+            first.buffer == grown.buffer && grown.offset >= first.offset + first.size &&
+                grown.buffer == reused.buffer && reused.offset >= grown.offset + grown.size &&
                 reused.buffer != paired.buffer && reused.size == 8 && paired.size == 8,
-            "scratch growth, input exclusion, or requested span was lost");
+            "scratch arena packing, input exclusion, or requested span was lost");
     host_barrier(scratch_output.buffer, scratch_output.size,
                     vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
     scheduler.Finish();
@@ -29177,6 +29196,412 @@ public:
       m_device.destroyPipelineLayout(layout, nullptr);
     }
     scheduler.Finish();
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckVodkaMemoryAndCacheOpts() {
+    const char *name = "VodkaMemoryAndCacheOpts";
+    EnsureRuntimeContext();
+
+    // 1. CopyDiffAvx2 exact diff-only byte writes across alignment/size edge cases.
+    {
+      const std::array<uint64_t, 14> sizes{0,  1,  7,   15,  31,   32,    33,
+                                           63, 64, 65, 127, 128, 4096, 65537};
+      for (const uint64_t len : sizes) {
+        std::vector<uint8_t> src(len);
+        for (uint64_t i = 0; i < len; ++i) {
+          src[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        }
+        std::vector<uint8_t> dst = src;
+        const uint64_t identical_written =
+            LibKernel::Memory::CopyDiffAvx2(dst.data(), src.data(), len);
+        Require(name, "CopyDiffAvx2 identical", identical_written == 0,
+                "CopyDiffAvx2 wrote bytes when buffers were identical");
+        if (len > 0) {
+          for (const uint64_t idx : std::array<uint64_t, 3>{0, len / 2, len - 1}) {
+            dst = src;
+            dst[idx] ^= 0x5au;
+            const uint64_t w = LibKernel::Memory::CopyDiffAvx2(dst.data(), src.data(), len);
+            Require(name, "CopyDiffAvx2 single byte",
+                    w == 1u && std::memcmp(dst.data(), src.data(), len) == 0,
+                    "CopyDiffAvx2 single-byte diff count or content mismatch");
+          }
+        }
+      }
+      // Multi-run scattered changes across 64 KiB (including adjacent 32B chunks and contiguous runs).
+      constexpr uint64_t kBufLen = 65536;
+      std::vector<uint8_t> src(kBufLen);
+      for (uint64_t i = 0; i < kBufLen; ++i) {
+        src[i] = static_cast<uint8_t>((i * 37u + 3u) & 0xffu);
+      }
+      std::vector<uint8_t> dst = src;
+      uint64_t expected_changed = 0;
+      const auto flip_range = [&](uint64_t off, uint64_t count) {
+        for (uint64_t i = 0; i < count; ++i) {
+          dst[off + i] ^= 0xffu;
+        }
+        expected_changed += count;
+      };
+      flip_range(0, 1);
+      flip_range(31, 2);      // crosses 32B boundary
+      flip_range(64, 96);     // 3 full 32B chunks
+      flip_range(1024 + 5, 3);
+      flip_range(1024 + 19, 4);
+      flip_range(4096, 128);
+      flip_range(65535, 1);
+      const uint64_t written = LibKernel::Memory::CopyDiffAvx2(dst.data(), src.data(), kBufLen);
+      Require(name, "CopyDiffAvx2 scattered runs",
+              written == expected_changed && std::memcmp(dst.data(), src.data(), kBufLen) == 0,
+              "CopyDiffAvx2 scattered multi-run byte count or content mismatch");
+    }
+
+    // 2. MemoryTracker RegionEpochs + CleanSpanCache + Lock-free IsRegionCpuModified.
+    {
+      constexpr uint64_t kSize = 256ull * 1024u;
+      constexpr auto kPage = BufferCache::CACHING_PAGESIZE;
+      int64_t direct = -1;
+      void *mapped = nullptr;
+      bool allocated =
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), kSize, kPage, 0, &direct) == 0;
+      if (allocated) {
+        allocated =
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, kSize, 0x3, 0, direct, kPage) == 0;
+      }
+      Require(name, "MemoryTracker alloc", allocated, "guest memory allocation failed");
+      const uint64_t base = reinterpret_cast<uint64_t>(mapped);
+      {
+        PageManager page_manager;
+        MemoryTracker tracker(page_manager);
+
+        // Lock-free IsRegionCpuModified must return true WITHOUT allocating a RegionManager.
+        Require(name, "IsRegionCpuModified no alloc",
+                tracker.IsRegionCpuModified(base, 4096) &&
+                    !MemoryTrackerTestAccess::RegionAllocated(tracker, base),
+                "IsRegionCpuModified unexpectedly allocated a RegionManager on untouched range");
+
+        // Mark [base, base + 64 KiB) CPU-clean via ForEachReadUploadRange.
+        tracker.ForEachReadUploadRange(
+            base, 65536, 0, [](uint64_t, uint64_t, bool) noexcept {}, []() noexcept {});
+        Require(name, "clean after upload", !tracker.IsRegionCpuModified(base, 65536),
+                "region remained CPU-modified after read upload");
+
+        // First QueryRegionDirtyState populates CleanSpanCache; second hits!
+        const uint64_t hits0 = MemoryTrackerTestAccess::CleanSpanHits(tracker);
+        const auto s1 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "clean span populate",
+                !s1.cpu_modified && !s1.gpu_modified && !s1.gpu_writeback,
+                "expected clean dirty state");
+        const auto s2 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "clean span hit",
+                !s2.cpu_modified && !s2.gpu_modified && !s2.gpu_writeback &&
+                    MemoryTrackerTestAccess::CleanSpanHits(tracker) == hits0 + 1u,
+                "CleanSpanCache did not hit on repeated clean query");
+
+        // MarkRegionAsCpuModified must immediately bump epoch and invalidate CleanSpanCache.
+        const uint64_t ep_before = MemoryTrackerTestAccess::ReadRegionEpoch(tracker, base, 65536);
+        tracker.MarkRegionAsCpuModified(base + 4096, 4096);
+        const uint64_t ep_after = MemoryTrackerTestAccess::ReadRegionEpoch(tracker, base, 65536);
+        const auto s3 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "MarkRegionAsCpuModified invalidates",
+                ep_after != ep_before && s3.cpu_modified,
+                "MarkRegionAsCpuModified left stale CleanSpanCache entry");
+
+        // Re-clean, populate cache, then test ForEachGpuWriteUploadRange + Begin/FinishAsyncDownload.
+        tracker.ForEachReadUploadRange(
+            base, 65536, 0, [](uint64_t, uint64_t, bool) noexcept {}, []() noexcept {});
+        (void)tracker.QueryRegionDirtyState(base, 65536);
+        tracker.ForEachGpuWriteUploadRange(
+            base, 4096, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+        const auto s4 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "GpuWrite invalidates clean span", s4.gpu_modified,
+                "ForEachGpuWriteUploadRange left stale CleanSpanCache entry");
+
+        tracker.BeginAsyncDownload(base, 4096);
+        const auto s5 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "BeginAsyncDownload state", !s5.gpu_modified && s5.gpu_writeback,
+                "BeginAsyncDownload did not transition to gpu_writeback");
+
+        tracker.FinishAsyncDownload(base, 4096);
+        const auto s6 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "FinishAsyncDownload clean",
+                !s6.cpu_modified && !s6.gpu_modified && !s6.gpu_writeback,
+                "FinishAsyncDownload did not restore clean state");
+        const uint64_t hits_before_inv = MemoryTrackerTestAccess::CleanSpanHits(tracker);
+        (void)tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "clean span hit after finish",
+                MemoryTrackerTestAccess::CleanSpanHits(tracker) == hits_before_inv + 1u,
+                "CleanSpanCache did not hit after FinishAsyncDownload");
+
+        // InvalidateRegion must immediately invalidate CleanSpanCache.
+        tracker.InvalidateRegion(base, 4096, [] {}, [] {});
+        const auto s7 = tracker.QueryRegionDirtyState(base, 65536);
+        Require(name, "InvalidateRegion invalidates", s7.cpu_modified,
+                "InvalidateRegion left stale CleanSpanCache entry");
+
+        // Clean up watchers before unmapping guest memory.
+        tracker.MarkRegionAsCpuModified(base, kSize);
+      }
+      bool released = LibKernel::Memory::KernelMunmap(base, kSize) == 0;
+      if (released) {
+        released = LibKernel::Memory::KernelReleaseDirectMemory(direct, kSize) == 0;
+      }
+      Require(name, "MemoryTracker release", released, "guest release failed");
+    }
+
+    // 3. Bounded 1,024-shard ImageLayoutCache & cached LinearLayout/DataAlignment.
+    {
+      const auto make_info = [](Prospero::BufferFormat fmt, Prospero::TileMode mode, uint32_t w,
+                                uint32_t h, uint32_t d, uint32_t levels, uint32_t layers,
+                                Prospero::ImageType type = Prospero::ImageType::kColor2D,
+                                vk::Format vk_fmt = vk::Format::eR8G8B8A8Unorm) {
+        ImageInfo info{};
+        info.guest_format = fmt;
+        info.pixel_format = vk_fmt;
+        info.tile_mode = mode;
+        info.type = type;
+        info.extent = {w, h, d};
+        info.resources = {levels, layers};
+        info.samples = 1;
+        return info;
+      };
+      // Exercise diverse shapes (2D, 3D, BC1, BC7, depth, compact Standard4KB, multi-mip) twice
+      // (miss + hit) and verify bit-identical layouts.
+      const std::array<ImageInfo, 7> shapes{
+          make_info(Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::TileMode::kStandard64KB, 256,
+                    128, 1, 5, 1),
+          make_info(Prospero::BufferFormat::kBc1UNorm, Prospero::TileMode::kStandard64KB, 100, 77,
+                    1, 4, 2),
+          make_info(Prospero::BufferFormat::kBc7UNorm, Prospero::TileMode::kStandard64KB, 512, 512,
+                    1, 1, 1),
+          make_info(Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::TileMode::kStandard4KB, 16, 16,
+                    1, 1, 1),
+          make_info(Prospero::BufferFormat::k16Float, Prospero::TileMode::kStandard64KB, 64, 64, 16,
+                    3, 1, Prospero::ImageType::kColor3D, vk::Format::eR16Sfloat),
+          make_info(Prospero::BufferFormat::k32Float, Prospero::TileMode::kDepth, 320, 180, 1, 1,
+                    1, Prospero::ImageType::kColor2D, vk::Format::eD32Sfloat),
+          make_info(Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::TileMode::kLinear, 193, 97, 1,
+                    2, 1),
+      };
+      for (const auto &tmpl : shapes) {
+        ImageInfo first = tmpl;
+        first.UpdateSize();
+        ImageInfo second = tmpl;
+        second.UpdateSize();
+        Require(name, "ImageLayoutCache hit parity",
+                first.data.size == second.data.size && first.pitch == second.pitch &&
+                    first.bytes_per_block == second.bytes_per_block &&
+                    first.tiled_slice_stride == second.tiled_slice_stride &&
+                    first.first_tail_level == second.first_tail_level &&
+                    first.mip_layout == second.mip_layout &&
+                    first.DataAlignment() == second.DataAlignment(),
+                "ImageLayoutCache miss vs hit produced differing layout");
+        const auto l1 = first.LinearLayout();
+        const auto l2 = second.LinearLayout();
+        Require(name, "LinearLayout cache parity",
+                l1.slice_stride == l2.slice_stride &&
+                    std::memcmp(l1.mips.data(), l2.mips.data(), sizeof(l1.mips)) == 0,
+                "cached LinearLayout mismatched");
+      }
+      // Pump > 5,000 distinct extents through the 4,096-entry sharded cache to exercise eviction.
+      for (uint32_t i = 0; i < 5000; ++i) {
+        const uint32_t w = 16u + (i % 256u) * 4u;
+        const uint32_t h = 16u + (i / 256u) * 4u;
+        ImageInfo a = make_info(Prospero::BufferFormat::k8_8_8_8UNorm,
+                                Prospero::TileMode::kStandard64KB, w, h, 1, 1, 1);
+        a.UpdateSize();
+        Require(name, "ImageLayoutCache eviction", a.data.size > 0 && a.LinearSize() > 0,
+                "ImageLayoutCache returned invalid size under eviction");
+      }
+    }
+
+    // 4 & 5. Live GPU tests: TileDetileMip0Cpu vs GPU TileManager::Detile parity +
+    //        TileManager Reusable Scratch Arena Pool sub-allocation, recycling & oversized fallback.
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &buffers = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      {
+        TileManager tiler(m_runtime_context, scheduler,
+                          buffers.GetUtilityBuffer(MemoryUsage::Stream));
+
+        struct FormatCase {
+          Prospero::BufferFormat fmt;
+          vk::Format vk_fmt;
+          uint32_t bpe;
+        };
+        const std::array<FormatCase, 5> formats{{
+            {Prospero::BufferFormat::k8UInt, vk::Format::eR8Uint, 1u},
+            {Prospero::BufferFormat::k16UInt, vk::Format::eR16Uint, 2u},
+            {Prospero::BufferFormat::k8_8_8_8UNorm, vk::Format::eR8G8B8A8Unorm, 4u},
+            {Prospero::BufferFormat::kBc1UNorm, vk::Format::eBc1RgbaUnormBlock, 8u},
+            {Prospero::BufferFormat::kBc7UNorm, vk::Format::eBc7UnormBlock, 16u},
+        }};
+        const std::array<Prospero::TileMode, 3> tile_modes{
+            Prospero::TileMode::kStandard64KB,
+            Prospero::TileMode::kStandard4KB,
+            Prospero::TileMode::kStandard256B,
+        };
+        const std::array<std::pair<uint32_t, uint32_t>, 4> extents{
+            {{16u, 16u}, {19u, 13u}, {100u, 77u}, {256u, 128u}}};
+
+        constexpr auto kUpUsage = vk::BufferUsageFlagBits::eStorageBuffer |
+                                  vk::BufferUsageFlagBits::eTransferSrc;
+        constexpr auto kDownUsage = vk::BufferUsageFlagBits::eTransferDst;
+        Libs::Graphics::Buffer upload_buf(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+                                          kUpUsage, 512u * 1024u);
+        Libs::Graphics::Buffer download_buf(m_runtime_context, scheduler, MemoryUsage::Download, 0,
+                                            kDownUsage, 512u * 1024u);
+
+        uint32_t parity_cases = 0;
+        for (const auto mode : tile_modes) {
+          for (const auto &fc : formats) {
+            for (const auto [w, h] : extents) {
+              ImageInfo info{};
+              info.guest_format = fc.fmt;
+              info.pixel_format = fc.vk_fmt;
+              info.tile_mode = mode;
+              info.type = Prospero::ImageType::kColor2D;
+              info.extent = {w, h, 1u};
+              info.resources = {1u, 1u};
+              info.samples = 1u;
+              info.UpdateSize();
+              const uint64_t linear_size = info.LinearSize();
+              const auto &mip = info.mip_layout[0];
+              const auto linear = info.LinearLayout();
+              const auto &staged = linear.mips[0];
+              const uint32_t wb = (w + info.tiling.texel_width - 1u) / info.tiling.texel_width;
+              const uint32_t hb = (h + info.tiling.texel_height - 1u) / info.tiling.texel_height;
+              const bool in_tail = 0u >= info.first_tail_level;
+              const uint32_t tx = in_tail ? mip.tail_x : 0u;
+              const uint32_t ty = in_tail ? mip.tail_y : 0u;
+              const uint32_t linear_pitch_bytes = staged.pitch * info.tiling.block.bytes_per_element;
+              if (!TileCanCpuDetileMip0(info.tiling, wb, hb, mip.pitch, tx, ty, linear_pitch_bytes,
+                                        info.data.size - mip.offset, linear_size - staged.offset)) {
+                continue;
+              }
+
+              std::vector<uint8_t> src_tiled(info.data.size);
+              for (size_t i = 0; i < src_tiled.size(); ++i) {
+                src_tiled[i] = static_cast<uint8_t>((i * 29u + w * 7u + h * 13u + fc.bpe) & 0xffu);
+              }
+              std::vector<uint8_t> cpu_linear(linear_size, 0u);
+              const bool cpu_ok = TileDetileMip0Cpu(
+                  info.tiling, wb, hb, mip.pitch, tx, ty, linear_pitch_bytes,
+                  src_tiled.data() + mip.offset, info.data.size - mip.offset,
+                  cpu_linear.data() + staged.offset, linear_size - staged.offset);
+              Require(name, "TileDetileMip0Cpu exec", cpu_ok, "TileDetileMip0Cpu returned false");
+
+              std::memcpy(upload_buf.Mapped().data(), src_tiled.data(), src_tiled.size());
+              upload_buf.Flush(0, src_tiled.size());
+              std::memset(download_buf.Mapped().data(), 0, linear_size);
+              download_buf.Flush(0, linear_size);
+
+              const auto gpu_res = tiler.Detile(upload_buf.Handle(), 0, info);
+              const auto &cmd = scheduler.Current();
+              const vk::BufferCopy copy{gpu_res.offset, 0, linear_size};
+              cmd.Handle().copyBuffer(gpu_res.buffer, download_buf.Handle(), 1, &copy);
+              vk::BufferMemoryBarrier2 dl_barrier{};
+              dl_barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+              dl_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+              dl_barrier.dstStageMask = vk::PipelineStageFlagBits2::eHost;
+              dl_barrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+              dl_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+              dl_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+              dl_barrier.buffer = download_buf.Handle();
+              dl_barrier.offset = 0;
+              dl_barrier.size = linear_size;
+              cmd.QueueBufferBarrier(dl_barrier);
+              cmd.FlushBarriers();
+              scheduler.Finish();
+              download_buf.Invalidate(0, linear_size);
+
+              const auto *gpu_linear =
+                  reinterpret_cast<const uint8_t *>(download_buf.Mapped().data());
+              // Compare active texel rows (padding bytes outside width*bpe may be untouched by GPU).
+              const uint64_t row_bytes = uint64_t{wb} * info.tiling.block.bytes_per_element;
+              for (uint32_t row = 0; row < hb; ++row) {
+                const uint64_t off = staged.offset + uint64_t{row} * linear_pitch_bytes;
+                Require(name, "CPU vs GPU mip-0 detile parity",
+                        std::memcmp(cpu_linear.data() + off, gpu_linear + off, row_bytes) == 0,
+                        "TileDetileMip0Cpu diverged from GPU TileManager::Detile");
+              }
+              ++parity_cases;
+            }
+          }
+        }
+        Require(name, "CPU detile parity coverage", parity_cases >= 30u,
+                "expected at least 30 CPU-vs-GPU mip-0 detile parity cases");
+
+        // 5. TileManager Reusable Scratch Arena Pool: 6 x 2 MiB disjoint sub-allocations in 1 arena,
+        //    tick-based recycle back to offset 0, and oversized 20 MiB one-shot fallback.
+        scheduler.Finish();
+        ImageInfo big_info{};
+        big_info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+        big_info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+        big_info.tile_mode = Prospero::TileMode::kStandard64KB;
+        big_info.type = Prospero::ImageType::kColor2D;
+        big_info.extent = {1024u, 512u, 1u}; // 2 MiB linear
+        big_info.resources = {1u, 1u};
+        big_info.samples = 1u;
+        big_info.UpdateSize();
+        Libs::Graphics::Buffer big_src(m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0,
+                                       vk::BufferUsageFlagBits::eStorageBuffer, big_info.data.size);
+
+        vk::Buffer first_arena = nullptr;
+        uint64_t prev_end = 0;
+        for (uint32_t i = 0; i < 6; ++i) {
+          const auto r = tiler.Detile(big_src.Handle(), 0, big_info);
+          if (i == 0) {
+            first_arena = r.buffer;
+            Require(name, "arena first offset", r.offset == 0 && r.tiler_barrier_ready,
+                    "first pooled detile did not start at offset 0 with fresh barrier flag");
+          } else {
+            Require(name, "arena disjoint pack",
+                    r.buffer == first_arena && r.offset >= prev_end && r.tiler_barrier_ready,
+                    "consecutive detiles did not pack into disjoint sub-ranges of the same arena");
+          }
+          prev_end = r.offset + r.size;
+        }
+        Require(name, "arena count after 6x2MiB", TileManagerTestAccess::ArenaCount(tiler) == 1u,
+                "expected all 6x2MiB detiles to fit in a single 16 MiB arena");
+
+        // After GPU completion, next detile must recycle offset 0 of the idle arena.
+        scheduler.Finish();
+        const auto recycled = tiler.Detile(big_src.Handle(), 0, big_info);
+        Require(name, "arena recycle",
+                recycled.buffer == first_arena && recycled.offset == 0 &&
+                    recycled.tiler_barrier_ready,
+                "idle arena was not recycled at offset 0 after GPU completion");
+
+        // Oversized (> 16 MiB) detile uses one-shot fallback without adding permanent arenas.
+        ImageInfo huge_info{};
+        huge_info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+        huge_info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+        huge_info.tile_mode = Prospero::TileMode::kStandard64KB;
+        huge_info.type = Prospero::ImageType::kColor2D;
+        huge_info.extent = {2560u, 2048u, 1u}; // 20 MiB linear
+        huge_info.resources = {1u, 1u};
+        huge_info.samples = 1u;
+        huge_info.UpdateSize();
+        Libs::Graphics::Buffer huge_src(m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0,
+                                        vk::BufferUsageFlagBits::eStorageBuffer,
+                                        huge_info.data.size);
+        const auto huge_res = tiler.Detile(huge_src.Handle(), 0, huge_info);
+        Require(name, "oversized fallback",
+                huge_res.buffer != nullptr && huge_res.buffer != first_arena &&
+                    huge_res.offset == 0 && huge_res.tiler_barrier_ready &&
+                    TileManagerTestAccess::ArenaCount(tiler) == 1u,
+                "oversized >16 MiB detile did not use one-shot fallback cleanly");
+        scheduler.Finish();
+      }
+      scheduler.Finish();
+    }
+
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -68523,6 +68948,11 @@ int main(int argc, char **argv) {
     vulkan.CheckIndirectDispatchWorkgroupClamp();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vodka-mem-cache-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckVodkaMemoryAndCacheOpts();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
@@ -68726,6 +69156,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
+  vulkan.CheckVodkaMemoryAndCacheOpts();
   vulkan.CheckNativeIndirectDispatch();
   vulkan.CheckIndirectDispatchWorkgroupClamp();
   vulkan.CheckComputeBarrierSync();

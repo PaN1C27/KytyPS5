@@ -84,6 +84,9 @@ public:
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool                         CanStageImageFromHostBacking(uint64_t vaddr,
+	                                                                        uint64_t size);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> StageCpuImageData(std::span<const uint8_t> data);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void WriteData(uint64_t vaddr, const void* source, uint64_t size);
 	void WriteRegisteredBuffers(uint64_t vaddr, const void* source, uint64_t size);
@@ -266,6 +269,16 @@ private:
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	uint8_t                                           m_checked_color_metadata_mask = 0;
+	struct WriteBackBatch {
+		Buffer*                     buffer         = nullptr;
+		uint64_t                    min_src_offset = UINT64_MAX;
+		uint64_t                    max_src_end    = 0;
+		std::vector<vk::BufferCopy> copies;
+	};
+	std::vector<WriteBackBatch>                       m_wb_batches_scratch;
+	std::vector<vk::BufferMemoryBarrier2>             m_wb_before_barriers_scratch;
+	std::vector<vk::BufferMemoryBarrier2>             m_wb_after_barriers_scratch;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_wb_run_ranges_scratch;
 	std::vector<vk::BufferCopy>                       m_upload_copies_scratch;
 	std::vector<BufferUpload>                         m_uploads_scratch;
 	std::vector<vk::BufferMemoryBarrier2>             m_upload_before_barriers_scratch;

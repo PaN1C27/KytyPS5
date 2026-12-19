@@ -23,12 +23,20 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
 namespace Libs::Graphics {
 
 namespace {
+
+[[nodiscard]] uint64_t TilerNowMs() noexcept {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+}
 
 [[nodiscard]] std::pair<uint32_t, uint32_t> MakeFastDivU32(uint32_t d) noexcept {
 	if ((d & (d - 1u)) == 0u) {
@@ -264,7 +272,7 @@ vk::Pipeline TileManager::CreatePipeline(std::span<const uint32_t>     code,
 
 void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-                         const Tiling& tiling, bool detile) {
+                         const Tiling& tiling, bool detile, bool target_fresh) {
 	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const uint64_t descriptor_alignment =
 	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
@@ -315,7 +323,12 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	barriers[2].offset              = tiling.params_offset;
 	barriers[2].size                = tiling.params_size;
 
-	command.QueueBufferBarriers(barriers);
+	if (target_fresh) {
+		const vk::BufferMemoryBarrier2 fresh_barriers[2] {barriers[0], barriers[2]};
+		command.QueueBufferBarriers(fresh_barriers);
+	} else {
+		command.QueueBufferBarriers(barriers);
+	}
 
 	const vk::DescriptorBufferInfo source_info {source, source_descriptor_offset, source_range};
 	const vk::DescriptorBufferInfo target_info {target, target_descriptor_offset, target_range};
@@ -371,10 +384,13 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
-	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling, true);
-	return {scratch.buffer, 0, linear_capacity};
+	auto       scratch         = GetScratchBuffer(linear_capacity, tiled);
+	const auto tiling =
+	    Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, scratch.offset);
+	Record(tiled, tiled_offset, info.data.size, scratch.buffer, scratch.offset, scratch.size,
+	       tiling, true, scratch.fresh_subrange);
+	return {scratch.buffer, scratch.offset, linear_capacity, scratch.fresh_subrange,
+	        scratch.fresh_subrange};
 }
 
 void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,
@@ -383,7 +399,7 @@ void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linea
 	const auto tiling =
 	    Prepare(true, tiled_capacity, linear_capacity, info, levels, linear_offset, tiled_offset);
 	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling,
-	       false);
+	       false, false);
 }
 
 void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
@@ -391,27 +407,167 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
                             uint32_t levels) {
 	EXIT_IF(regions.empty());
 	const auto linear_capacity = image.info.LinearSize(levels);
+	auto       linear          = GetScratchBuffer(linear_capacity, tiled);
 	// Reserve stream parameters before recording the image download.
-	const auto tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);
-	auto linear = GetScratchBuffer(linear_capacity, tiled);
-	image.Download(regions, linear.buffer, 0, linear.size);
-	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling, false);
+	const auto tiling = Prepare(true, tiled_capacity, linear_capacity, image.info, levels,
+	                            linear.offset, tiled_offset);
+	if (linear.offset == 0) {
+		image.Download(regions, linear.buffer, 0, linear.size);
+	} else {
+		std::vector<vk::BufferImageCopy> shifted(regions.begin(), regions.end());
+		for (auto& region: shifted) {
+			region.bufferOffset += linear.offset;
+		}
+		image.Download(shifted, linear.buffer, linear.offset, linear.size);
+	}
+	Record(linear.buffer, linear.offset, linear_capacity, tiled, tiled_offset, tiled_capacity,
+	       tiling, false, false);
 }
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
-	size = Common::AlignUp(size, 4);
-	auto& buffer = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0];
-	if (!buffer || buffer->Size() < size) {
-		if (buffer) {
-			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
-		}
-		buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
-		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
-		        vk::BufferUsageFlagBits::eTransferDst, size);
+	const uint64_t aligned_size = Common::AlignUp(size, 4);
+	const auto&    limits       = m_graphics.GetPhysicalDeviceProperties().limits;
+	const uint64_t sub_align    = std::max<uint64_t>(512u, limits.minStorageBufferOffsetAlignment);
+	const uint64_t stride       = Common::AlignUp(aligned_size, sub_align);
+	constexpr auto usage        = vk::BufferUsageFlagBits::eStorageBuffer |
+	                              vk::BufferUsageFlagBits::eTransferSrc |
+	                              vk::BufferUsageFlagBits::eTransferDst;
+
+	if (stride > ScratchArenaBytes) {
+		auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal,
+		                                          0, usage, aligned_size);
+		const vk::Buffer handle = temporary->Handle();
+		m_scheduler.DeferOperation([old = std::move(temporary)]() mutable { old.reset(); });
+		return {handle, 0, aligned_size, true, false};
 	}
-	return {buffer->Handle(), 0, size};
+
+	const uint64_t completed_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	const uint64_t current_tick   = m_scheduler.CurrentTick();
+	const uint64_t now_ms         = TilerNowMs();
+	for (auto& arena: m_scratch_arenas) {
+		if (arena.last_tick <= completed_tick) {
+			arena.offset = 0;
+		}
+	}
+
+	size_t arena_limit = MaxScratchArenas;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const uint64_t budget = m_graphics.GetTotalMemoryBudget();
+		const uint64_t usage_b = m_graphics.GetDeviceMemoryUsage();
+		if (budget != 0) {
+			if (usage_b * 100ull >= budget * 90ull) {
+				arena_limit = 1u;
+			} else if (usage_b * 100ull >= budget * 80ull) {
+				arena_limit = 2u;
+			}
+		}
+	}
+
+	// Tier 1: best-fit active arena (!= input) with remaining tail, else first idle arena (!= input).
+	ScratchArena* best_active = nullptr;
+	uint64_t      best_rem    = UINT64_MAX;
+	ScratchArena* idle_arena  = nullptr;
+	for (auto& arena: m_scratch_arenas) {
+		if (arena.buffer->Handle() == input) {
+			continue;
+		}
+		if (arena.offset + stride <= ScratchArenaBytes) {
+			if (arena.offset > 0) {
+				const uint64_t rem = ScratchArenaBytes - (arena.offset + stride);
+				if (rem < best_rem) {
+					best_rem    = rem;
+					best_active = &arena;
+				}
+			} else if (idle_arena == nullptr) {
+				idle_arena = &arena;
+			}
+		}
+	}
+	if (ScratchArena* chosen = best_active != nullptr ? best_active : idle_arena;
+	    chosen != nullptr) {
+		const uint64_t off   = chosen->offset;
+		chosen->offset       = off + stride;
+		chosen->last_tick    = current_tick;
+		chosen->last_used_ms = now_ms;
+		return {chosen->buffer->Handle(), off, aligned_size, true, false};
+	}
+
+	// Tier 2: create a new 16 MiB arena if under VRAM-aware limit.
+	if (m_scratch_arenas.size() < arena_limit) {
+		ScratchArena arena {};
+		arena.buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal,
+		                                        0, usage, ScratchArenaBytes);
+		arena.offset       = stride;
+		arena.last_tick    = current_tick;
+		arena.last_used_ms = now_ms;
+		const vk::Buffer handle = arena.buffer->Handle();
+		m_scratch_arenas.push_back(std::move(arena));
+		return {handle, 0, aligned_size, true, false};
+	}
+
+	// Tier 3: if input is itself an arena with strictly disjoint space left, use its tail.
+	if (input != nullptr) {
+		for (auto& arena: m_scratch_arenas) {
+			if (arena.buffer->Handle() == input && arena.offset + stride <= ScratchArenaBytes) {
+				const uint64_t off  = arena.offset;
+				arena.offset        = off + stride;
+				arena.last_tick     = current_tick;
+				arena.last_used_ms  = now_ms;
+				return {arena.buffer->Handle(), off, aligned_size, true, false};
+			}
+		}
+	}
+
+	// Tier 4: saturated in one submission — wrap oldest arena (!= input if possible), require barrier.
+	ScratchArena* victim = nullptr;
+	for (auto& arena: m_scratch_arenas) {
+		if (arena.buffer->Handle() == input) {
+			continue;
+		}
+		if (victim == nullptr || arena.last_tick < victim->last_tick) {
+			victim = &arena;
+		}
+	}
+	if (victim == nullptr) {
+		victim = &m_scratch_arenas.front();
+	}
+	victim->offset       = stride;
+	victim->last_tick    = current_tick;
+	victim->last_used_ms = now_ms;
+	return {victim->buffer->Handle(), 0, aligned_size, false, false};
+}
+
+void TileManager::TrimScratchArenas() {
+	if (m_scratch_arenas.empty()) {
+		return;
+	}
+	const uint64_t completed_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	const uint64_t now_ms         = TilerNowMs();
+	size_t         keep_warm      = 1u;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const uint64_t budget  = m_graphics.GetTotalMemoryBudget();
+		const uint64_t usage_b = m_graphics.GetDeviceMemoryUsage();
+		if (budget != 0 && usage_b * 100ull >= budget * 90ull) {
+			keep_warm = 0u;
+		}
+	}
+	size_t write = 0;
+	for (size_t i = 0; i < m_scratch_arenas.size(); ++i) {
+		auto&      arena = m_scratch_arenas[i];
+		const bool idle  = arena.last_tick <= completed_tick &&
+		                   now_ms >= arena.last_used_ms &&
+		                   (now_ms - arena.last_used_ms) >= ScratchIdleMs;
+		if (idle && write + (m_scratch_arenas.size() - i) > keep_warm) {
+			m_scheduler.DeferOperation([old = std::move(arena.buffer)]() mutable { old.reset(); });
+			continue;
+		}
+		if (write != i) {
+			m_scratch_arenas[write] = std::move(arena);
+		}
+		++write;
+	}
+	m_scratch_arenas.resize(write);
 }
 
 TileManager::StorageBinding TileManager::BindStorage(Result buffer, uint64_t size) const {
@@ -660,6 +816,7 @@ TileManager::Result TileManager::TransformColor(Result input, ColorTransform tra
                                                 bool to_host) {
 	auto result = GetScratchBuffer(input.size, input.buffer);
 	TransformColor(input, result, transform, to_host);
+	result.tiler_barrier_ready = result.fresh_subrange;
 	return result;
 }
 

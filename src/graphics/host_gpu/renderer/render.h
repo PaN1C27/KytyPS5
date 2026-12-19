@@ -422,7 +422,7 @@ private:
 		TextureCache::ImageDesc               desc {};
 		vk::ImageLayout                       layout = vk::ImageLayout::eUndefined;
 	};
-	static constexpr size_t TextureResolveCacheSize = 256;
+	static constexpr size_t TextureResolveCacheSize = 1024;
 
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
