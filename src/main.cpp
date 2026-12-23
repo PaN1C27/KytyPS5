@@ -76,6 +76,10 @@ static void PrintUsage() {
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
 	::printf("  --fps-cap <num>                      Optional presentation frame-rate cap (15-360,\n"
 	         "                                       0 = off). Default: 0.\n");
+	::printf("  --smooth-frame-pacing                Enable adaptive inter-flip smoothing for uneven\n"
+	         "                                       CPU-bound frame pacing. Default: off.\n");
+	::printf("  --aniso-16                           Force 16x anisotropic filtering on non-compare\n"
+	         "                                       anisotropic samplers. Default: off.\n");
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
@@ -229,6 +233,8 @@ static constexpr Flag FLAGS[] = {
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
+    {"--smooth-frame-pacing", &ConfigOptions::smooth_frame_pacing_enabled},
+    {"--aniso-16", &ConfigOptions::force_aniso_16},
     {"--network-connected", &ConfigOptions::network_connected},
     {"--emulate-psn", &ConfigOptions::psn_emulation_enabled},
     {"--vulkan-validation", &ConfigOptions::vulkan_validation_enabled},

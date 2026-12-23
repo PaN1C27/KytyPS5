@@ -258,6 +258,46 @@ TEST(DlssTest, CreationSetsTheModeAndFlags) {
 	EXPECT_EQ(values["DLSS.Feature.Create.Flags"], Value((1 << 0) | (1 << 1)));
 }
 
+TEST(DlssTest, AutoPresetSelectionMatchesGpuAndMode) {
+	EXPECT_TRUE(Dlss::AutoPresetEnvEnabled(nullptr));
+	EXPECT_TRUE(Dlss::AutoPresetEnvEnabled(""));
+	EXPECT_TRUE(Dlss::AutoPresetEnvEnabled("1"));
+	EXPECT_TRUE(Dlss::AutoPresetEnvEnabled("on"));
+	EXPECT_FALSE(Dlss::AutoPresetEnvEnabled("0"));
+	EXPECT_FALSE(Dlss::AutoPresetEnvEnabled("off"));
+	EXPECT_FALSE(Dlss::AutoPresetEnvEnabled("false"));
+	EXPECT_FALSE(Dlss::AutoPresetEnvEnabled(" no "));
+
+	// Explicit --dlss-preset always overrides auto selection.
+	EXPECT_EQ(Dlss::SelectPresetForHint("Performance", 5, true, true), 5u);
+	EXPECT_EQ(Dlss::SelectPresetForHint("UltraPerformance", 9, false, true), 9u);
+
+	// Auto disabled returns 0 (model default).
+	EXPECT_EQ(Dlss::SelectPresetForHint("Performance", 0, true, false), 0u);
+	EXPECT_EQ(Dlss::SelectPresetForHint("Quality", 0, false, false), 0u);
+
+	// Ada / Blackwell: Performance -> M (13), UltraPerformance -> L (12), others -> K (11).
+	Recorder ada_recorder;
+	Dlss::SetCreation(ada_recorder, {3840, 2160, 0, 0, 1280, 720, 2560, 1440}, 0, true, true);
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.Performance"], Value(Dlss::PRESET_M));
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.UltraPerformance"],
+	          Value(Dlss::PRESET_L));
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.Quality"], Value(Dlss::PRESET_K));
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.Balanced"], Value(Dlss::PRESET_K));
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.DLAA"], Value(Dlss::PRESET_K));
+	EXPECT_EQ(ada_recorder.values["DLSS.Hint.Render.Preset.UltraQuality"], Value(Dlss::PRESET_K));
+
+	// Turing / Ampere (non-Ada/Blackwell): K (11) across all modes.
+	Recorder ampere_recorder;
+	Dlss::SetCreation(ampere_recorder, {3840, 2160, 0, 0, 1280, 720, 2560, 1440}, 0, false, true);
+	for (const char* mode:
+	     {"DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"}) {
+		EXPECT_EQ(ampere_recorder.values[std::string("DLSS.Hint.Render.Preset.") + mode],
+		          Value(Dlss::PRESET_K))
+		    << mode;
+	}
+}
+
 TEST(DlssTest, EvaluationPassesTheRequest) {
 	auto request            = TemporalRequest();
 	request.width           = 1600;

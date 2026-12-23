@@ -820,6 +820,10 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			fps_cap = (parsed == 0ull) ? 0u : static_cast<uint32_t>(std::clamp<unsigned long long>(parsed, 15ull, 360ull));
 		}
 	}
+	const bool smooth_pacing = AdaptiveFramePacer::ParseSmoothEnv(
+	    std::getenv("KYTY_FRAME_PACING"), Config::SmoothFramePacingEnabled());
+	AdaptiveFramePacer adaptive_pacer;
+
 	std::chrono::nanoseconds cap_period {};
 	Clock::time_point        next_flip_allowed {};
 	if (fps_cap > 0) {
@@ -855,20 +859,50 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 
 		VblankBegin();
 		bool presented = false;
-		if (fps_cap == 0) {
+		if (fps_cap == 0 && !smooth_pacing) {
 			presented = m_flip_queue.Flip();
 		} else {
-			const auto now = Clock::now();
-			if (next_flip_allowed == Clock::time_point {} || now >= next_flip_allowed) {
-				presented = m_flip_queue.Flip();
-				if (presented) {
-					next_flip_allowed =
-					    (next_flip_allowed == Clock::time_point {} ? now
-					                                               : std::max(now, next_flip_allowed)) +
-					    cap_period;
-				}
-			} else {
+			const auto flip_now       = Clock::now();
+			bool       allowed_by_cap = true;
+			if (fps_cap > 0 && next_flip_allowed != Clock::time_point {} &&
+			    flip_now < next_flip_allowed) {
+				allowed_by_cap = false;
 				Graphics::LowLatency::NotifyPacingHeld(true);
+			}
+			if (allowed_by_cap) {
+				bool held_for_smooth = false;
+				if (smooth_pacing) {
+					const auto delay_plan = adaptive_pacer.PlanDelay(flip_now, cap_period);
+					if (delay_plan.hold.count() > 0) {
+						Graphics::LowLatency::NotifyAdaptivePacingHeld(true);
+						if (delay_plan.hold <= period / 2) {
+							FramePacer::WaitUntilDeadline(
+							    flip_now + delay_plan.hold, &Clock::now,
+							    [](std::chrono::nanoseconds d) {
+								    Common::Thread::SleepNano(static_cast<uint64_t>(d.count()));
+							    },
+							    FramePacer::kSpinMargin, &token);
+						} else {
+							held_for_smooth = true;
+						}
+					}
+				}
+				if (!held_for_smooth && !token.stop_requested()) {
+					presented = m_flip_queue.Flip();
+					if (presented) {
+						const auto presented_at = Clock::now();
+						if (fps_cap > 0) {
+							next_flip_allowed =
+							    (next_flip_allowed == Clock::time_point {}
+							         ? presented_at
+							         : std::max(presented_at, next_flip_allowed)) +
+							    cap_period;
+						}
+						if (smooth_pacing) {
+							adaptive_pacer.RecordFlip(presented_at);
+						}
+					}
+				}
 			}
 		}
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -76,13 +77,23 @@ struct Creation {
 };
 
 inline constexpr uint32_t FIXED_FLAGS = Pssr::kReverseDepth | Pssr::kAutoExposure;
+inline constexpr uint32_t PRESET_K    = 11;
+inline constexpr uint32_t PRESET_L    = 12;
+inline constexpr uint32_t PRESET_M    = 13;
 
 [[nodiscard]] bool                    Accepts(const Pssr::Request& request);
 [[nodiscard]] bool                    Takes(const Creation& creation, const Pssr::Request& request,
                                             const Inputs& inputs);
 [[nodiscard]] std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
                                              const Inputs& inputs);
+[[nodiscard]] bool                    AutoPresetEnvEnabled(const char* env_value) noexcept;
+[[nodiscard]] uint32_t                SelectPresetForHint(std::string_view hint_mode,
+                                                          uint32_t         configured_preset,
+                                                          bool             ada_or_blackwell,
+                                                          bool auto_preset_enabled) noexcept;
 void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset);
+void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset,
+                 bool ada_or_blackwell, bool auto_preset_enabled);
 void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& inputs, bool reset);
 
 // Call before the instance.

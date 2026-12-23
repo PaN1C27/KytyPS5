@@ -58,6 +58,7 @@ struct RuntimeState {
 	std::atomic<bool>      shutting_down            {false};
 	std::atomic<bool>      sleep_paused             {false};
 	std::atomic<bool>      pacing_held              {false};
+	std::atomic<bool>      adaptive_pacing_held     {false};
 	std::atomic<uint32_t>  min_interval_us          {0};
 	std::atomic<int32_t>   last_gpu_busy_percent    {-1};
 	std::atomic<uint64_t>  sleep_value              {0};
@@ -283,7 +284,7 @@ VKAPI_ATTR VkResult VKAPI_CALL HookQueuePresentKHR(VkQueue queue,
 			std::lock_guard tracker_lock(g_state.tracker_mutex);
 			++g_state.present_poll_counter;
 			if (g_state.fn_get_timings != nullptr &&
-			    (g_state.present_poll_counter % CpuBoundDetector::WINDOW) == 0) {
+			    (g_state.present_poll_counter % CpuBoundDetector::TIMINGS_POLL_INTERVAL) == 0) {
 				poll_now = true;
 				min_id   = g_state.swapchain_min_present_id;
 			}
@@ -325,13 +326,16 @@ VKAPI_ATTR VkResult VKAPI_CALL HookQueuePresentKHR(VkQueue queue,
 		                  : std::nullopt;
 
 		const bool held_for_pacing = g_state.pacing_held.exchange(false, std::memory_order_acq_rel);
+		const bool held_for_adaptive_pacing =
+		    g_state.adaptive_pacing_held.exchange(false, std::memory_order_acq_rel);
 		CpuBoundDetector::Transition transition = CpuBoundDetector::Transition::None;
 		{
 			std::lock_guard tracker_lock(g_state.tracker_mutex);
 			transition = g_state.cpu_bound.ObserveFrame(
-			    {.present_us       = present_us,
-			     .gpu_busy_percent = busy_opt,
-			     .held_for_pacing  = held_for_pacing});
+			    {.present_us               = present_us,
+			     .gpu_busy_percent         = busy_opt,
+			     .held_for_pacing          = held_for_pacing,
+			     .held_for_adaptive_pacing = held_for_adaptive_pacing});
 		}
 
 		if (g_state.cpu_sleep_policy == CpuSleepPolicy::Auto &&
@@ -484,7 +488,8 @@ std::optional<uint64_t> ComputeGpuBusyPercent(std::span<const TimingReport> repo
 	uint64_t sum_active = 0;
 	uint64_t sum_frame  = 0;
 	size_t   pairs      = 0;
-	for (size_t i = valid_count - 1; i > 0 && pairs < CpuBoundDetector::WINDOW; --i) {
+	for (size_t i = valid_count - 1; i > 0 && pairs < CpuBoundDetector::TIMINGS_POLL_INTERVAL;
+	     --i) {
 		const auto& cur  = valid[i];
 		const auto& prev = valid[i - 1];
 		if (cur.present_id <= prev.present_id || cur.gpu_end_us <= prev.gpu_end_us) {
@@ -508,15 +513,21 @@ std::optional<uint64_t> ComputeGpuBusyPercent(std::span<const TimingReport> repo
 CpuBoundDetector::Transition CpuBoundDetector::ObserveFrame(const FrameSample& sample) noexcept {
 	m_presents[m_at] = sample.present_us;
 	m_at             = (m_at + 1) % WINDOW;
+	if (m_present_count < WINDOW) {
+		++m_present_count;
+	}
 
 	uint64_t present_sum = 0;
-	for (const uint64_t value: m_presents) {
-		present_sum += value;
+	for (size_t i = 0; i < m_present_count; ++i) {
+		present_sum += m_presents[i];
 	}
-	const uint64_t mean_present_us = present_sum / WINDOW;
+	const uint64_t mean_present_us = present_sum / m_present_count;
 	const uint64_t busy_limit      = m_cpu_bound ? BUSY_EXIT_PERCENT : BUSY_ENTER_PERCENT;
 	const uint64_t present_limit   = m_cpu_bound ? PRESENT_EXIT_US : PRESENT_ENTER_US;
 
+	// Hard FPS-cap pacing holds keep Reflex sleep active. Adaptive smooth pacing does not force
+	// Reflex sleep back on while CPU-bound.
+	(void)sample.held_for_adaptive_pacing;
 	const bool keep_for_pacing = sample.held_for_pacing;
 	const bool keep_for_card   = !sample.gpu_busy_percent.has_value() ||
 	                             *sample.gpu_busy_percent >= busy_limit ||
@@ -530,6 +541,7 @@ CpuBoundDetector::Transition CpuBoundDetector::ObserveFrame(const FrameSample& s
 				m_calm           = 0;
 				m_cpu_bound      = true;
 				m_stretch_frames = 0;
+				m_exit_streak    = 0;
 				return Transition::EnteredCpuBound;
 			}
 		} else {
@@ -538,31 +550,50 @@ CpuBoundDetector::Transition CpuBoundDetector::ObserveFrame(const FrameSample& s
 		return Transition::None;
 	}
 
-	if (!keep_sleeping) {
+	if (keep_for_pacing) {
+		m_cpu_bound      = false;
+		m_stretch_frames = 0;
+		m_calm           = 0;
+		m_exit_streak    = 0;
+		return Transition::ExitedCpuBound;
+	}
+
+	if (!keep_for_card) {
+		m_exit_streak = 0;
 		if (m_stretch_frames < UINT32_MAX) {
 			++m_stretch_frames;
 		}
 		if (m_stretch_frames >= SHORT_STRETCH) {
 			m_need = CALM_FRAMES;
+		} else if ((m_stretch_frames % DECAY_STRETCH) == 0 && m_need > CALM_FRAMES) {
+			m_need = std::max(CALM_FRAMES, m_need / 2u);
 		}
 		return Transition::None;
 	}
 
-	if (keep_for_card && !keep_for_pacing && m_stretch_frames < SHORT_STRETCH) {
-		m_need = std::min(m_need * 2, CALM_MOST);
+	++m_exit_streak;
+	if (m_exit_streak < EXIT_BUSY_STREAK) {
+		return Transition::None;
+	}
+
+	if (m_stretch_frames < SHORT_STRETCH) {
+		m_need = std::min(m_need * 2u, CALM_MOST);
 	}
 	m_cpu_bound      = false;
 	m_stretch_frames = 0;
 	m_calm           = 0;
+	m_exit_streak    = 0;
 	return Transition::ExitedCpuBound;
 }
 
 void CpuBoundDetector::Reset() noexcept {
 	m_presents.fill(0);
 	m_at             = 0;
+	m_present_count  = 0;
 	m_calm           = 0;
 	m_need           = CALM_FRAMES;
 	m_stretch_frames = 0;
+	m_exit_streak    = 0;
 	m_cpu_bound      = false;
 }
 
@@ -697,6 +728,7 @@ void Shutdown(GraphicContext& graphics) {
 	g_state.cpu_sleep_policy       = CpuSleepPolicy::Auto;
 	g_state.sleep_paused.store(false, std::memory_order_relaxed);
 	g_state.pacing_held.store(false, std::memory_order_relaxed);
+	g_state.adaptive_pacing_held.store(false, std::memory_order_relaxed);
 	g_state.min_interval_us.store(0, std::memory_order_relaxed);
 	g_state.last_gpu_busy_percent.store(-1, std::memory_order_relaxed);
 	g_state.fn_set_sleep_mode      = nullptr;
@@ -882,6 +914,12 @@ void OnFlipCompleted(int bus) {
 void NotifyPacingHeld(bool held) noexcept {
 	if (held) {
 		g_state.pacing_held.store(true, std::memory_order_release);
+	}
+}
+
+void NotifyAdaptivePacingHeld(bool held) noexcept {
+	if (held) {
+		g_state.adaptive_pacing_held.store(true, std::memory_order_release);
 	}
 }
 

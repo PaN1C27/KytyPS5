@@ -88,24 +88,28 @@ struct TimingReport {
 [[nodiscard]] std::optional<uint64_t> ComputeGpuBusyPercent(std::span<const TimingReport> reports,
                                                             uint64_t min_present_id) noexcept;
 
-// Pure, unit-testable CPU-bound hysteresis detector (VODKA reflex.rs 88%/96% hysteresis).
+// Pure, unit-testable CPU-bound hysteresis detector (VODKA reflex.rs v0.9.0 retuned hysteresis).
 // Pauses Reflex sleep and driver low-latency mode during sustained CPU-bound stretches while
-// keeping latency markers active so GPU-bound transitions resume immediately.
+// keeping latency markers active so GPU-bound transitions resume cleanly after a confirmed streak.
 class CpuBoundDetector {
 public:
-	static constexpr size_t   WINDOW             = 4;
-	static constexpr uint32_t CALM_FRAMES        = 16;
-	static constexpr uint32_t SHORT_STRETCH      = 240;
-	static constexpr uint32_t CALM_MOST          = 512;
-	static constexpr uint64_t BUSY_ENTER_PERCENT = 88;
-	static constexpr uint64_t BUSY_EXIT_PERCENT  = 96;
-	static constexpr uint64_t PRESENT_ENTER_US   = 2000;
-	static constexpr uint64_t PRESENT_EXIT_US    = 5000;
+	static constexpr size_t   WINDOW                = 16;
+	static constexpr size_t   TIMINGS_POLL_INTERVAL = 4;
+	static constexpr uint32_t CALM_FRAMES           = 16;
+	static constexpr uint32_t DECAY_STRETCH         = 64;
+	static constexpr uint32_t SHORT_STRETCH         = 240;
+	static constexpr uint32_t CALM_MOST             = 128;
+	static constexpr uint32_t EXIT_BUSY_STREAK      = 4;
+	static constexpr uint64_t BUSY_ENTER_PERCENT    = 88;
+	static constexpr uint64_t BUSY_EXIT_PERCENT     = 96;
+	static constexpr uint64_t PRESENT_ENTER_US      = 2000;
+	static constexpr uint64_t PRESENT_EXIT_US       = 5000;
 
 	struct FrameSample {
 		uint64_t                present_us = 0;
 		std::optional<uint64_t> gpu_busy_percent;
-		bool                    held_for_pacing = false;
+		bool                    held_for_pacing          = false;
+		bool                    held_for_adaptive_pacing = false;
 	};
 
 	enum class Transition : uint8_t { None, EnteredCpuBound, ExitedCpuBound };
@@ -119,9 +123,11 @@ public:
 private:
 	std::array<uint64_t, WINDOW> m_presents {};
 	size_t                       m_at             = 0;
+	size_t                       m_present_count  = 0;
 	uint32_t                     m_calm           = 0;
 	uint32_t                     m_need           = CALM_FRAMES;
 	uint32_t                     m_stretch_frames = 0;
+	uint32_t                     m_exit_streak    = 0;
 	bool                         m_cpu_bound      = false;
 };
 
@@ -155,8 +161,10 @@ void OnFlipReserved(int bus);
 void OnFlipCompleted(int bus);
 
 // Frame-pacing coordination hooks: tells CpuBoundDetector when a flip was held by an explicit
-// FPS cap and updates VkLatencySleepModeInfoNV::minimumIntervalUs without touching swapchain code.
+// FPS cap (which keeps Reflex sleep active) vs adaptive smooth pacing (which does not force
+// Reflex sleep back on while CPU-bound), and updates VkLatencySleepModeInfoNV::minimumIntervalUs.
 void NotifyPacingHeld(bool held) noexcept;
+void NotifyAdaptivePacingHeld(bool held) noexcept;
 void SetMinimumFrameIntervalUs(uint32_t min_interval_us) noexcept;
 
 } // namespace LowLatency

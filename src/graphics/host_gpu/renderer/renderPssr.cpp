@@ -372,8 +372,9 @@ bool RenderExecutor::Upscale(CommandBuffer& buffer, const Pssr::Request& request
 			return false;
 		}
 		if (m_upscaler_budget.NoteCreation(request.context, *creation, now)) {
-			Log::WriteToConsoleAndLog(
-			    "Upscaler: rapid re-creation after idle trim; pausing idle upscaler eviction\n");
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Upscaler: rapid re-creation after idle trim; extending idle hold to {} s\n",
+			    m_upscaler_budget.HoldBackoff().count() / 1000));
 		}
 		if (context != m_upscaler_contexts.end()) {
 			release(context->feature);

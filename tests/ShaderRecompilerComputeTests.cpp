@@ -29767,9 +29767,65 @@ public:
       Require(name, "WaitUntilDeadline split and spin",
               slept == microseconds{8500} && clock_cur >= target && spin_polls == 3u,
               "WaitUntilDeadline did not sleep coarse portion and spin to exact deadline");
+
+      // AdaptiveFramePacer deterministic smoothing & gap reset checks.
+      using Libs::VideoOut::AdaptiveFramePacer;
+      Require(name, "ParseSmoothEnv defaults and overrides",
+              !AdaptiveFramePacer::ParseSmoothEnv(nullptr, false) &&
+                  AdaptiveFramePacer::ParseSmoothEnv(nullptr, true) &&
+                  AdaptiveFramePacer::ParseSmoothEnv("1", false) &&
+                  AdaptiveFramePacer::ParseSmoothEnv("on", false) &&
+                  !AdaptiveFramePacer::ParseSmoothEnv("0", true) &&
+                  !AdaptiveFramePacer::ParseSmoothEnv("off", true),
+              "AdaptiveFramePacer::ParseSmoothEnv mismatch");
+
+      AdaptiveFramePacer adaptive;
+      auto t = origin;
+      adaptive.RecordFlip(t);
+      // Alternating 16 ms and 50 ms CPU-bound intervals -> midpoint target 33 ms.
+      for (int i = 0; i < 4; ++i) {
+        t += milliseconds{16};
+        adaptive.RecordFlip(t);
+        t += milliseconds{50};
+        adaptive.RecordFlip(t);
+      }
+      const auto hold_fast = adaptive.PlanDelay(t + milliseconds{16});
+      Require(name, "AdaptiveFramePacer damps alternating frames",
+              !hold_fast.reset_on_gap && hold_fast.target_interval == milliseconds{33} &&
+                  hold_fast.hold == milliseconds{17},
+              "AdaptiveFramePacer did not smooth alternating 16/50 ms frames to 33 ms midpoint");
+      // Explicit cap_period clamps target_interval so adaptive pacing never exceeds the FPS cap.
+      const auto hold_capped = adaptive.PlanDelay(t + milliseconds{16}, milliseconds{25});
+      Require(name, "AdaptiveFramePacer respects cap_period",
+              hold_capped.target_interval == milliseconds{25} &&
+                  hold_capped.hold == milliseconds{9},
+              "AdaptiveFramePacer exceeded explicit cap_period");
+      // Large gap (> 250 ms) resets history cleanly.
+      const auto after_gap = adaptive.PlanDelay(t + milliseconds{300});
+      Require(name, "AdaptiveFramePacer resets on >250ms gap",
+              after_gap.reset_on_gap && after_gap.hold == nanoseconds{0} &&
+                  adaptive.SampleCount() == 0u,
+              "AdaptiveFramePacer did not reset history after >250 ms gap");
     }
 
-    // 2. LowLatency CpuBoundDetector held_for_pacing & safe inactive hooks.
+    // 1b. SamplerCache selective 16x anisotropic filtering helper checks.
+    {
+      Require(name, "ParseForceAniso16Env",
+              !SamplerCache::ParseForceAniso16Env(nullptr, false) &&
+                  SamplerCache::ParseForceAniso16Env(nullptr, true) &&
+                  SamplerCache::ParseForceAniso16Env("1", false) &&
+                  !SamplerCache::ParseForceAniso16Env("0", true),
+              "SamplerCache::ParseForceAniso16Env mismatch");
+      Require(name, "ResolveAnisoRatio selective rules",
+              SamplerCache::ResolveAnisoRatio(false, false, 4.0f, 16.0f, true) == 1.0f &&
+                  SamplerCache::ResolveAnisoRatio(true, true, 4.0f, 16.0f, true) == 4.0f &&
+                  SamplerCache::ResolveAnisoRatio(true, false, 4.0f, 16.0f, false) == 4.0f &&
+                  SamplerCache::ResolveAnisoRatio(true, false, 4.0f, 16.0f, true) == 16.0f &&
+                  SamplerCache::ResolveAnisoRatio(true, false, 4.0f, 8.0f, true) == 8.0f,
+              "SamplerCache::ResolveAnisoRatio violated selective 16x aniso rules");
+    }
+
+    // 2. LowLatency CpuBoundDetector held_for_pacing vs adaptive pacing & safe inactive hooks.
     {
       LowLatency::CpuBoundDetector det;
       for (uint32_t i = 0; i < 64; ++i) {
@@ -29779,12 +29835,34 @@ public:
                 t == LowLatency::CpuBoundDetector::Transition::None && !det.IsCpuBound(),
                 "pacing-held frames should not trigger CPU-bound Reflex sleep pause");
       }
+      // Adaptive smooth pacing does NOT block entering CPU-bound or force exiting it.
+      LowLatency::CpuBoundDetector adaptive_det;
+      bool entered = false;
+      for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::CALM_FRAMES; ++i) {
+        const auto t = adaptive_det.ObserveFrame({.present_us = 100,
+                                                  .gpu_busy_percent = 30u,
+                                                  .held_for_pacing = false,
+                                                  .held_for_adaptive_pacing = true});
+        if (t == LowLatency::CpuBoundDetector::Transition::EnteredCpuBound) {
+          entered = true;
+        }
+      }
+      Require(name, "adaptive pacing allows CPU-bound pause",
+              entered && adaptive_det.IsCpuBound() &&
+                  adaptive_det.ObserveFrame({.present_us = 100,
+                                             .gpu_busy_percent = 30u,
+                                             .held_for_pacing = false,
+                                             .held_for_adaptive_pacing = true}) ==
+                      LowLatency::CpuBoundDetector::Transition::None &&
+                  adaptive_det.IsCpuBound(),
+              "adaptive pacing unexpectedly blocked or exited CPU-bound Reflex pause");
       LowLatency::NotifyPacingHeld(true);
+      LowLatency::NotifyAdaptivePacingHeld(true);
       LowLatency::SetMinimumFrameIntervalUs(16667u);
       LowLatency::SetMinimumFrameIntervalUs(0u);
     }
 
-    // 3. Upscaler::BudgetPolicy VRAM pressure & 15 s thrash backoff.
+    // 3. Upscaler::BudgetPolicy VRAM pressure & bounded exponential thrash backoff (60s..600s).
     {
       using namespace std::chrono;
       using BP = Upscaler::BudgetPolicy;
@@ -29811,20 +29889,35 @@ public:
       const Dlss::Creation creation{3840, 2160, Pssr::kReverseDepth, 0, 1280, 720, 2560, 1440};
       const auto t0 = steady_clock::time_point{seconds{100}};
       policy.RecordEviction(1u, creation, t0);
-      // Recreating after >15 s does NOT suppress eviction.
+      // Recreating after >15 s does NOT trigger backoff.
       Require(name, "BudgetPolicy slow recreate ok",
-              !policy.NoteCreation(1u, creation, t0 + seconds{20}) && !policy.EvictionSuppressed(),
-              "re-creation after thrash window unexpectedly suppressed eviction");
-      // Recreating within 15 s latches eviction suppression.
+              !policy.NoteCreation(1u, creation, t0 + seconds{20}) && !policy.EvictionSuppressed() &&
+                  policy.HoldBackoff() == milliseconds{0},
+              "re-creation after thrash window unexpectedly triggered hold backoff");
+      // First rapid re-creation within 15 s sets 60 s hold backoff (floored at 15 s under LowHeadroom).
       policy.RecordEviction(1u, creation, t0 + seconds{30});
-      Require(name, "BudgetPolicy fast recreate suppresses",
-              policy.NoteCreation(1u, creation, t0 + seconds{35}) && policy.EvictionSuppressed(),
-              "rapid re-creation within 15 s did not suppress idle eviction");
-      Require(name, "BudgetPolicy suppressed skips idle but allows over-budget",
-              !policy.ShouldEvict(BP::Pressure::Normal, 1000, milliseconds{60000}) &&
-                  !policy.ShouldEvict(BP::Pressure::LowHeadroom, 1000, milliseconds{60000}) &&
+      Require(name, "BudgetPolicy fast recreate sets 60s backoff",
+              policy.NoteCreation(1u, creation, t0 + seconds{35}) && policy.EvictionSuppressed() &&
+                  policy.HoldBackoff() == BP::kMinHoldBackoff,
+              "rapid re-creation within 15 s did not set 60 s hold backoff");
+      Require(name, "BudgetPolicy bounded backoff respects normal, low-headroom floor, and over-budget",
+              !policy.ShouldEvict(BP::Pressure::Normal, 1000, milliseconds{59999}) &&
+                  policy.ShouldEvict(BP::Pressure::Normal, 1000, milliseconds{60000}) &&
+                  !policy.ShouldEvict(BP::Pressure::LowHeadroom, 180, milliseconds{14999}) &&
+                  policy.ShouldEvict(BP::Pressure::LowHeadroom, 180, milliseconds{15000}) &&
                   policy.ShouldEvict(BP::Pressure::OverBudget, 2, milliseconds{0}),
-              "suppressed BudgetPolicy did not respect normal vs over-budget eviction rules");
+              "bounded BudgetPolicy did not respect normal/low-headroom/over-budget thresholds");
+      // Repeated thrashes double backoff up to 600 s cap (120 -> 240 -> 480 -> 600 -> 600).
+      const std::array<milliseconds, 5> expected_backoffs{
+          seconds{120}, seconds{240}, seconds{480}, seconds{600}, seconds{600}};
+      for (size_t step = 0; step < expected_backoffs.size(); ++step) {
+        const auto evict_t = t0 + seconds{100 + static_cast<int64_t>(step) * 30};
+        policy.RecordEviction(1u, creation, evict_t);
+        Require(name, "BudgetPolicy exponential backoff cap",
+                policy.NoteCreation(1u, creation, evict_t + seconds{5}) &&
+                    policy.HoldBackoff() == expected_backoffs[step],
+                "BudgetPolicy exponential backoff did not double and cap at 600 s");
+      }
     }
 
     // 4. Live GPU ProcessPssr + Linear-HDR RCAS / CAS sharpening + swizzle + scratch release.
@@ -62826,15 +62919,42 @@ void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
                     LowLatency::CpuBoundDetector::Transition::None &&
                 det.IsCpuBound(),
             "CpuBoundDetector exited below 96% hysteresis threshold");
-    // Short stretch exit at >= 96% doubles NeededCalmFrames (16 -> 32).
+    // Transient 1..3 frame >= 96% spike is absorbed by EXIT_BUSY_STREAK = 4.
+    for (uint32_t i = 0; i + 1 < LowLatency::CpuBoundDetector::EXIT_BUSY_STREAK; ++i) {
+      Require(name, "cpu-bound transient spike absorbed",
+              det.ObserveFrame({.present_us = 800,
+                                .gpu_busy_percent = 97,
+                                .held_for_pacing = false}) ==
+                      LowLatency::CpuBoundDetector::Transition::None &&
+                  det.IsCpuBound(),
+              "CpuBoundDetector exited before EXIT_BUSY_STREAK consecutive busy frames");
+    }
+    // Calm frame resets exit streak.
+    Require(name, "cpu-bound streak reset on calm",
+            det.ObserveFrame({.present_us = 400,
+                              .gpu_busy_percent = 50,
+                              .held_for_pacing = false}) ==
+                    LowLatency::CpuBoundDetector::Transition::None &&
+                det.IsCpuBound(),
+            "CpuBoundDetector did not stay paused after calm frame");
+    // Short stretch exit after EXIT_BUSY_STREAK consecutive >= 96% frames doubles NeededCalmFrames (16 -> 32).
+    for (uint32_t i = 0; i + 1 < LowLatency::CpuBoundDetector::EXIT_BUSY_STREAK; ++i) {
+      Require(name, "cpu-bound exit streak ramp",
+              det.ObserveFrame({.present_us = 800,
+                                .gpu_busy_percent = 96,
+                                .held_for_pacing = false}) ==
+                      LowLatency::CpuBoundDetector::Transition::None &&
+                  det.IsCpuBound(),
+              "CpuBoundDetector exited too early in busy streak");
+    }
     Require(name, "cpu-bound exit doubles need",
             det.ObserveFrame({.present_us = 800,
                               .gpu_busy_percent = 96,
                               .held_for_pacing = false}) ==
                     LowLatency::CpuBoundDetector::Transition::ExitedCpuBound &&
                 !det.IsCpuBound() && det.NeededCalmFrames() == 32,
-            "CpuBoundDetector did not exit at 96% or double NeededCalmFrames");
-    // Re-enter takes 32 calm frames, and >= SHORT_STRETCH calm frames resets need to 16.
+            "CpuBoundDetector did not exit at EXIT_BUSY_STREAK or double NeededCalmFrames");
+    // Re-enter takes 32 calm frames, DECAY_STRETCH (64) halves need 32 -> 16, and SHORT_STRETCH keeps 16.
     for (uint32_t i = 0; i + 1 < 32; ++i) {
       Require(name, "cpu-bound doubled ramp",
               det.ObserveFrame({.present_us = 400,
@@ -62849,7 +62969,19 @@ void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
                               .held_for_pacing = false}) ==
                 LowLatency::CpuBoundDetector::Transition::EnteredCpuBound,
             "CpuBoundDetector did not re-enter at 32 calm frames");
-    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::SHORT_STRETCH; ++i) {
+    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::DECAY_STRETCH; ++i) {
+      Require(name, "cpu-bound decay stretch",
+              det.ObserveFrame({.present_us = 400,
+                                .gpu_busy_percent = 50,
+                                .held_for_pacing = false}) ==
+                  LowLatency::CpuBoundDetector::Transition::None,
+              "CpuBoundDetector unexpectedly exited during decay stretch");
+    }
+    Require(name, "cpu-bound decay stretch halves need",
+            det.NeededCalmFrames() == LowLatency::CpuBoundDetector::CALM_FRAMES,
+            "CpuBoundDetector did not decay NeededCalmFrames at DECAY_STRETCH");
+    for (uint32_t i = LowLatency::CpuBoundDetector::DECAY_STRETCH;
+         i < LowLatency::CpuBoundDetector::SHORT_STRETCH; ++i) {
       Require(name, "cpu-bound long stretch",
               det.ObserveFrame({.present_us = 400,
                                 .gpu_busy_percent = 50,
@@ -62857,13 +62989,15 @@ void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
                   LowLatency::CpuBoundDetector::Transition::None,
               "CpuBoundDetector unexpectedly exited during calm stretch");
     }
-    Require(name, "cpu-bound long stretch resets need",
+    Require(name, "cpu-bound long stretch keeps base need",
             det.NeededCalmFrames() == LowLatency::CpuBoundDetector::CALM_FRAMES,
-            "CpuBoundDetector did not reset NeededCalmFrames after SHORT_STRETCH");
-    // Present spike >= 5000 us mean exits CPU-bound.
+            "CpuBoundDetector did not preserve base NeededCalmFrames after SHORT_STRETCH");
+    // Present spike >= 5000 us rolling mean for EXIT_BUSY_STREAK frames exits CPU-bound.
     LowLatency::CpuBoundDetector::Transition pres_tr =
         LowLatency::CpuBoundDetector::Transition::None;
-    for (size_t i = 0; i < LowLatency::CpuBoundDetector::WINDOW; ++i) {
+    for (size_t i = 0;
+         i < LowLatency::CpuBoundDetector::WINDOW + LowLatency::CpuBoundDetector::EXIT_BUSY_STREAK;
+         ++i) {
       pres_tr = det.ObserveFrame({.present_us = 6000,
                                   .gpu_busy_percent = 50,
                                   .held_for_pacing = false});
@@ -62874,7 +63008,21 @@ void CheckVodkaBarrierAndLatency(RenderContext &renderer) {
     Require(name, "cpu-bound present spike exit",
             pres_tr == LowLatency::CpuBoundDetector::Transition::ExitedCpuBound &&
                 !det.IsCpuBound(),
-            "CpuBoundDetector did not exit on >=5ms Present spike");
+            "CpuBoundDetector did not exit on sustained >=5ms Present spike");
+    // Hard FPS-cap pacing hold exits CPU-bound immediately on the first frame.
+    det.Reset();
+    for (uint32_t i = 0; i < LowLatency::CpuBoundDetector::CALM_FRAMES; ++i) {
+      (void)det.ObserveFrame({.present_us = 400, .gpu_busy_percent = 50, .held_for_pacing = false});
+    }
+    Require(name, "cpu-bound hard pacing exits immediately",
+            det.IsCpuBound() &&
+                det.ObserveFrame({.present_us = 400,
+                                  .gpu_busy_percent = 50,
+                                  .held_for_pacing = true}) ==
+                    LowLatency::CpuBoundDetector::Transition::ExitedCpuBound &&
+                !det.IsCpuBound() &&
+                det.NeededCalmFrames() == LowLatency::CpuBoundDetector::CALM_FRAMES,
+            "hard FPS-cap pacing hold did not exit CPU-bound immediately without penalizing need");
 
     // ComputeGpuBusyPercent filters min_present_id, huge gaps, and computes exact ratio.
     const std::array<LowLatency::TimingReport, 5> reports {{

@@ -10,6 +10,8 @@
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdlib>
 #include <mutex>
 #include <span>
 #include <string>
@@ -74,8 +76,9 @@ std::mutex        g_init_mutex;
 SDL_SharedObject* g_module = nullptr;
 Api               g_api {};
 PendingInit       g_pending {};
-bool              g_init_attempted = false;
-VkDevice          g_device         = nullptr;
+bool              g_init_attempted   = false;
+bool              g_ada_or_blackwell = false;
+VkDevice          g_device           = nullptr;
 Parameter*        g_capabilities   = nullptr;
 Parameter*        g_parameters     = nullptr;
 // File-scope storage so NGX pointers remain valid until Shutdown() and reset cleanly between runs.
@@ -128,8 +131,9 @@ void ShutdownLocked() {
 		g_api.shutdown(g_device, &in_use);
 		g_device = nullptr;
 	}
-	g_pending        = {};
-	g_init_attempted = false;
+	g_pending          = {};
+	g_init_attempted   = false;
+	g_ada_or_blackwell = false;
 	g_folder_path.clear();
 	g_folder_paths[0] = nullptr;
 	g_common_info     = {};
@@ -258,7 +262,58 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
 	return best;
 }
 
+bool AutoPresetEnvEnabled(const char* env_value) noexcept {
+	if (env_value == nullptr) {
+		return true;
+	}
+	const char* begin = env_value;
+	while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin)) != 0) {
+		++begin;
+	}
+	const char* end = begin;
+	while (*end != '\0') {
+		++end;
+	}
+	while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1))) != 0) {
+		--end;
+	}
+	if (begin == end) {
+		return true;
+	}
+	std::string lower;
+	lower.reserve(static_cast<size_t>(end - begin));
+	for (const char* p = begin; p < end; ++p) {
+		lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+	}
+	return !(lower == "0" || lower == "off" || lower == "false" || lower == "no");
+}
+
+uint32_t SelectPresetForHint(std::string_view hint_mode, uint32_t configured_preset,
+                             bool ada_or_blackwell, bool auto_preset_enabled) noexcept {
+	if (configured_preset != 0) {
+		return configured_preset;
+	}
+	if (!auto_preset_enabled) {
+		return 0;
+	}
+	if (ada_or_blackwell) {
+		if (hint_mode == "Performance" || hint_mode.ends_with(".Performance")) {
+			return PRESET_M;
+		}
+		if (hint_mode == "UltraPerformance" || hint_mode.ends_with(".UltraPerformance")) {
+			return PRESET_L;
+		}
+		return PRESET_K;
+	}
+	return PRESET_K;
+}
+
 void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset) {
+	SetCreation(parameters, creation, preset, false, false);
+}
+
+void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset,
+                 bool ada_or_blackwell, bool auto_preset_enabled) {
 	int flags = IS_HDR | MV_LOW_RES;
 	if ((creation.flags & Pssr::kReverseDepth) != 0) {
 		flags |= DEPTH_INVERTED;
@@ -275,11 +330,22 @@ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t prese
 	parameters.Set("PerfQualityValue", creation.mode);
 	parameters.Set("DLSS.Feature.Create.Flags", flags);
 	parameters.Set("FreeMemOnReleaseFeature", 1);
-	for (const char* hint:
-	     {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality",
-	      "DLSS.Hint.Render.Preset.Balanced", "DLSS.Hint.Render.Preset.Performance",
-	      "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"}) {
-		parameters.Set(hint, preset);
+	struct HintEntry {
+		const char* key;
+		const char* mode;
+	};
+	constexpr std::array<HintEntry, 6> kHints {{
+	    {"DLSS.Hint.Render.Preset.DLAA", "DLAA"},
+	    {"DLSS.Hint.Render.Preset.Quality", "Quality"},
+	    {"DLSS.Hint.Render.Preset.Balanced", "Balanced"},
+	    {"DLSS.Hint.Render.Preset.Performance", "Performance"},
+	    {"DLSS.Hint.Render.Preset.UltraPerformance", "UltraPerformance"},
+	    {"DLSS.Hint.Render.Preset.UltraQuality", "UltraQuality"},
+	}};
+	for (const auto& hint: kHints) {
+		parameters.Set(
+		    hint.key,
+		    SelectPresetForHint(hint.mode, preset, ada_or_blackwell, auto_preset_enabled));
 	}
 }
 
@@ -368,7 +434,8 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	    .get_instance_proc_addr = get_instance_proc_addr,
 	    .get_device_proc_addr   = get_device_proc_addr,
 	};
-	g_init_attempted = false;
+	g_ada_or_blackwell = graphics.IsNvidiaAdaOrBlackwell();
+	g_init_attempted   = false;
 }
 
 void Shutdown() {
@@ -387,7 +454,8 @@ Parameter* Capabilities() {
 }
 
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
-	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
+	const bool auto_preset = AutoPresetEnvEnabled(std::getenv("KYTY_DLSS_AUTO_PRESET"));
+	SetCreation(*g_parameters, creation, Config::GetDlssPreset(), g_ada_or_blackwell, auto_preset);
 	Feature* feature = nullptr;
 	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
 	                                     SUPER_SAMPLING, g_parameters, &feature);
