@@ -24,6 +24,14 @@ public:
 	static void   NotifyPressureOrLongWait() noexcept;
 	static size_t TrimNowForWarmup() noexcept;
 
+	// RAII guard pausing background cache-view trimming while driver pipeline probes run.
+	class ScopedProbeGuard {
+	public:
+		ScopedProbeGuard() noexcept;
+		~ScopedProbeGuard() noexcept;
+		KYTY_CLASS_NO_COPY(ScopedProbeGuard);
+	};
+
 private:
 	std::jthread m_thread;
 };

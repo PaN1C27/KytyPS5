@@ -2,12 +2,22 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/lowLatency.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
 #include <optional>
+#include <vector>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -79,7 +89,8 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }),
+      m_release_thread([this](std::stop_token stop) { ReleaseOperationsThread(stop); }) {}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
@@ -116,10 +127,20 @@ void CommandScheduler::Shutdown() {
 	if (m_priority_thread.joinable()) {
 		m_priority_thread.join();
 	}
+	DrainReleases();
+	{
+		std::lock_guard lock(m_release_mutex);
+		m_release_stopping = true;
+	}
+	m_release_thread.request_stop();
+	m_release_cv.notify_all();
+	if (m_release_thread.joinable()) {
+		m_release_thread.join();
+	}
 	{
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(!m_pending_operations.empty() || !m_priority_operations.empty() ||
-		        m_priority_active_tick != 0);
+		        !m_pending_releases.empty() || m_priority_active_tick != 0);
 		m_operation_state = OperationState::Closed;
 	}
 	m_operation_available.notify_all();
@@ -175,18 +196,28 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations(bool force_refresh) {
-	const uint64_t head_tick = m_pending_head_tick.load(std::memory_order_acquire);
-	const uint64_t current   = CurrentTick();
-	if (head_tick == 0 || head_tick >= current) {
+	const uint64_t op_head_tick  = m_pending_head_tick.load(std::memory_order_acquire);
+	const uint64_t rel_head_tick = m_pending_release_head_tick.load(std::memory_order_acquire);
+	const uint64_t current       = CurrentTick();
+	const bool     has_op        = op_head_tick != 0 && op_head_tick < current;
+	const bool     has_rel       = rel_head_tick != 0 && rel_head_tick < current;
+	if (!has_op && !has_rel) {
 		return;
 	}
-	if (!m_master.IsFree(head_tick)) {
+	uint64_t earliest_tick = UINT64_MAX;
+	if (has_op) {
+		earliest_tick = std::min(earliest_tick, op_head_tick);
+	}
+	if (has_rel) {
+		earliest_tick = std::min(earliest_tick, rel_head_tick);
+	}
+	if (!m_master.IsFree(earliest_tick)) {
 		if (!force_refresh && m_last_pop_refresh_tick == current) {
 			return;
 		}
 		m_last_pop_refresh_tick = current;
 		m_master.Refresh();
-		if (!m_master.IsFree(head_tick)) {
+		if (!m_master.IsFree(earliest_tick)) {
 			return;
 		}
 	}
@@ -196,12 +227,12 @@ void CommandScheduler::PopPendingOperations(bool force_refresh) {
 			std::lock_guard lock(m_operation_mutex);
 			if (m_pending_operations.empty()) {
 				m_pending_head_tick.store(0, std::memory_order_release);
-				return;
+				break;
 			}
 			const uint64_t front_tick = m_pending_operations.front().tick;
 			if (!m_master.IsFree(front_tick)) {
 				if (!force_refresh || front_tick >= CurrentTick() || !IsFree(front_tick)) {
-					return;
+					break;
 				}
 			}
 			operation = std::move(m_pending_operations.front());
@@ -213,6 +244,30 @@ void CommandScheduler::PopPendingOperations(bool force_refresh) {
 		WaitPriorityOperations(operation.tick);
 		RunOperation(std::move(operation.callback));
 	}
+
+	std::vector<Common::UniqueFunction<void>> completed_releases;
+	uint64_t                                  max_release_tick = 0;
+	{
+		std::lock_guard lock(m_operation_mutex);
+		while (!m_pending_releases.empty()) {
+			const uint64_t front_tick = m_pending_releases.front().tick;
+			if (!m_master.IsFree(front_tick)) {
+				if (!force_refresh || front_tick >= CurrentTick() || !IsFree(front_tick)) {
+					break;
+				}
+			}
+			max_release_tick = std::max(max_release_tick, front_tick);
+			completed_releases.push_back(std::move(m_pending_releases.front().callback));
+			m_pending_releases.pop();
+		}
+		m_pending_release_head_tick.store(
+		    m_pending_releases.empty() ? 0 : m_pending_releases.front().tick,
+		    std::memory_order_release);
+	}
+	if (!completed_releases.empty()) {
+		WaitPriorityOperations(max_release_tick);
+		DispatchCompletedReleases(completed_releases);
+	}
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
@@ -221,6 +276,125 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) 
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
 	QueueOperation(std::move(operation), true);
+}
+
+void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
+	CheckActive();
+	EXIT_IF(!operation);
+	std::unique_lock lock(m_operation_mutex);
+	if (m_operation_state == OperationState::Open) {
+		const uint64_t tick = CurrentTick();
+		m_pending_releases.push({std::move(operation), tick});
+		if (m_pending_releases.size() == 1) {
+			m_pending_release_head_tick.store(tick, std::memory_order_release);
+		}
+		return;
+	}
+	if (g_deferred_callback_scheduler != this) {
+		m_operation_available.wait(lock,
+		                           [this] { return m_operation_state == OperationState::Closed; });
+	}
+	lock.unlock();
+	operation();
+}
+
+void CommandScheduler::EnqueueCompletedRelease(Common::UniqueFunction<void>&& operation) {
+	EXIT_IF(!operation);
+	std::vector<Common::UniqueFunction<void>> single;
+	single.push_back(std::move(operation));
+	DispatchCompletedReleases(single);
+}
+
+void CommandScheduler::DispatchCompletedReleases(std::vector<Common::UniqueFunction<void>>& batch) {
+	std::vector<Common::UniqueFunction<void>> inline_overflow;
+	bool                                      should_notify = false;
+	{
+		std::lock_guard lock(m_release_mutex);
+		for (auto& op: batch) {
+			if (m_release_stopping || m_ready_releases.size() >= kMaxQueuedReleases) {
+				inline_overflow.push_back(std::move(op));
+			} else {
+				m_ready_releases.push(std::move(op));
+				should_notify = true;
+			}
+		}
+	}
+	if (should_notify) {
+		m_release_cv.notify_one();
+	}
+	for (auto& op: inline_overflow) {
+		op();
+	}
+}
+
+void CommandScheduler::ReleaseOperationsThread(std::stop_token stop) {
+	Common::Thread::BindBackgroundToEfficiencyCores();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+	std::vector<Common::UniqueFunction<void>> batch;
+	batch.reserve(32);
+	while (!stop.stop_requested()) {
+		batch.clear();
+		{
+			std::unique_lock lock(m_release_mutex);
+			m_release_cv.wait(lock, [this, &stop] {
+				return stop.stop_requested() || !m_ready_releases.empty();
+			});
+			if (m_ready_releases.empty()) {
+				if (stop.stop_requested()) {
+					return;
+				}
+				continue;
+			}
+			while (!m_ready_releases.empty() && batch.size() < 32) {
+				batch.push_back(std::move(m_ready_releases.front()));
+				m_ready_releases.pop();
+			}
+			m_release_active += batch.size();
+		}
+		for (auto& op: batch) {
+			op();
+		}
+		bool idle = false;
+		{
+			std::lock_guard lock(m_release_mutex);
+			m_release_active -= batch.size();
+			idle = m_ready_releases.empty() && m_release_active == 0;
+		}
+		if (idle) {
+			m_release_cv.notify_all();
+		}
+	}
+	// Drain any items queued before stop was requested.
+	for (;;) {
+		Common::UniqueFunction<void> op;
+		{
+			std::lock_guard lock(m_release_mutex);
+			if (m_ready_releases.empty()) {
+				break;
+			}
+			op = std::move(m_ready_releases.front());
+			m_ready_releases.pop();
+			++m_release_active;
+		}
+		op();
+		bool idle = false;
+		{
+			std::lock_guard lock(m_release_mutex);
+			--m_release_active;
+			idle = m_ready_releases.empty() && m_release_active == 0;
+		}
+		if (idle) {
+			m_release_cv.notify_all();
+		}
+	}
+}
+
+void CommandScheduler::DrainReleases() {
+	std::unique_lock lock(m_release_mutex);
+	m_release_cv.wait(
+	    lock, [this] { return m_ready_releases.empty() && m_release_active == 0; });
 }
 
 void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {

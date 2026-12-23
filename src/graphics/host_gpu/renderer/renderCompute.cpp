@@ -467,7 +467,7 @@ void RenderExecutor::FlushPendingIndirectDispatches(const CommandBuffer& buffer)
 		}
 		temporary->Flush(0, bytes);
 		entries_address = temporary->BufferDeviceAddress();
-		scheduler.DeferOperation([owner = std::move(temporary)]() mutable { owner.reset(); });
+		scheduler.DeferRelease([owner = std::move(temporary)]() mutable { owner.reset(); });
 	}
 
 	struct DispatchThreadBatchParams {

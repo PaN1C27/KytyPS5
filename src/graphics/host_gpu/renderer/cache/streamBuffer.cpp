@@ -105,6 +105,27 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 }
 
+void DetachedBufferHandles::Destroy() noexcept {
+	if (buffer != nullptr && graphics != nullptr && graphics->allocator != nullptr) {
+		vmaDestroyBuffer(graphics->allocator, buffer, allocation);
+	}
+	graphics   = nullptr;
+	buffer     = nullptr;
+	allocation = nullptr;
+}
+
+DetachedBufferHandles Buffer::DetachGpuHandles() noexcept {
+	DetachedBufferHandles detached {
+	    .graphics   = m_graphics,
+	    .buffer     = m_buffer,
+	    .allocation = m_allocation,
+	};
+	m_buffer     = nullptr;
+	m_allocation = nullptr;
+	m_mapped     = {};
+	return detached;
+}
+
 Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);

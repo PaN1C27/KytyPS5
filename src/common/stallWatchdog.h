@@ -16,8 +16,12 @@ enum class WaitKind : uint8_t {
 	MemoryFault,
 	FileIo,
 	PipelineCompile,
+	PlannedIdle,
 	Custom,
 };
+
+// Returns true when all currently active waits are PlannedIdle (and at least one is active).
+[[nodiscard]] bool OnlyPlannedIdleWaitsActive() noexcept;
 
 // Starts/stops the background stall monitor (configured via KYTY_STALL_S; default 20s, 0 disables).
 // Inactive until NotifyFrameProgress() has been called at least once.

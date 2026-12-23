@@ -171,7 +171,7 @@ void RenderExecutor::ReleasePssrSharpenScratch(bool defer) {
 	auto scratch = std::move(m_pssr_sharpen_scratch);
 	auto view    = std::exchange(m_pssr_sharpen_scratch_view, nullptr);
 	if (defer) {
-		m_context.GetCommandScheduler().DeferOperation(
+		m_context.GetCommandScheduler().DeferRelease(
 		    [&graphics = m_context.GetGraphics(), scratch = std::move(scratch), view]() mutable {
 			    if (view != nullptr) {
 				    graphics.device.destroyImageView(view, nullptr);

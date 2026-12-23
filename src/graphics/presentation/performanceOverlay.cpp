@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/lowLatency.h"
 #include "imgui.h"
@@ -15,6 +16,8 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -41,6 +44,20 @@ constexpr size_t COUNTER_COUNT     = static_cast<size_t>(Counter::Count);
 constexpr auto   HITCH_WINDOW      = std::chrono::seconds(10);
 // At least 50 ms per hitch means at most 200 can finish in a ten-second window.
 constexpr size_t HITCH_HISTORY     = 256;
+
+float HitchLogThresholdMs() noexcept {
+	static const float threshold = []() -> float {
+		if (const char* env = std::getenv("KYTY_HITCH_MS"); env != nullptr && env[0] != '\0') {
+			char*       end = nullptr;
+			const float val = std::strtof(env, &end);
+			if (end != env && *end == '\0' && val > 0.0f) {
+				return val;
+			}
+		}
+		return 0.0f;
+	}();
+	return threshold;
+}
 
 using CounterTotals = std::array<uint64_t, COUNTER_COUNT>;
 
@@ -125,6 +142,31 @@ struct FrameWindow {
 					hitch.deltas[i] = totals[i] - flip_totals[i];
 				}
 				next_hitch = (next_hitch + 1) % HITCH_HISTORY;
+			}
+			const float hitch_log_ms = HitchLogThresholdMs();
+			if (hitch_log_ms > 0.0f && ms >= hitch_log_ms) {
+				const auto delta = [&](Counter c) -> uint64_t {
+					const auto idx = static_cast<size_t>(c);
+					return totals[idx] - flip_totals[idx];
+				};
+				const double wait_ms = static_cast<double>(delta(Counter::GpuWaitNs)) / 1e6;
+				const double busy_ms = static_cast<double>(delta(Counter::GpuThreadBusyNs)) / 1e6;
+				const double pres_ms = static_cast<double>(delta(Counter::PresentNs)) / 1e6;
+				const double buf_up_mb =
+				    static_cast<double>(delta(Counter::BufferUploadBytes)) / (1024.0 * 1024.0);
+				const double buf_dl_mb =
+				    static_cast<double>(delta(Counter::BufferDownloadBytes)) / (1024.0 * 1024.0);
+				const double tex_up_mb =
+				    static_cast<double>(delta(Counter::TextureUploadBytes)) / (1024.0 * 1024.0);
+				Log::Write({}, fmt::format(
+				                   "hitch: frame={:.1f}ms busy={:.1f}ms wait={:.1f}ms ({} waits) "
+				                   "present={:.1f}ms submits={} draws={} dispatches={} "
+				                   "buf_up={:.2f}MB buf_dl={:.2f}MB tex_up={:.2f}MB "
+				                   "late_vblanks={}\n",
+				                   ms, busy_ms, wait_ms, delta(Counter::GpuWaits), pres_ms,
+				                   delta(Counter::QueueSubmits), delta(Counter::Draws),
+				                   delta(Counter::Dispatches), buf_up_mb, buf_dl_mb, tex_up_mb,
+				                   delta(Counter::LateVblanks)));
 			}
 			average_ms = average_ms > 0.0f ? average_ms * 0.95f + ms * 0.05f : ms;
 		}

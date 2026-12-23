@@ -3129,6 +3129,55 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+    // Background DeferRelease + Buffer::DetachGpuHandles + bounded backpressure + Shutdown drain.
+    {
+      const auto main_tid = std::this_thread::get_id();
+      std::atomic<bool> release_ran_off_thread{false};
+      std::atomic<uint32_t> release_count{0};
+      const auto rel_tick = scheduler.CurrentTick();
+      auto tmp_buf = std::make_unique<::Libs::Graphics::Buffer>(
+          m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0,
+          vk::BufferUsageFlagBits::eStorageBuffer, 4096);
+      auto detached = tmp_buf->DetachGpuHandles();
+      tmp_buf.reset();
+      scheduler.DeferRelease([detached, main_tid, &release_ran_off_thread,
+                              &release_count]() mutable {
+        if (std::this_thread::get_id() != main_tid) {
+          release_ran_off_thread.store(true, std::memory_order_release);
+        }
+        detached.Destroy();
+        release_count.fetch_add(1, std::memory_order_acq_rel);
+      });
+      scheduler.Flush();
+      scheduler.Wait(rel_tick);
+      Require("SchedulerTimeline", "defer release waits for pop",
+              release_count.load(std::memory_order_acquire) == 0,
+              "DeferRelease fired before PopPendingOperations");
+      scheduler.PopPendingOperations();
+      scheduler.DrainReleases();
+      Require("SchedulerTimeline", "defer release off-thread",
+              release_count.load(std::memory_order_acquire) == 1 &&
+                  release_ran_off_thread.load(std::memory_order_acquire),
+              "DeferRelease did not execute off-thread after PopPendingOperations");
+
+      // Bounded backpressure (> 256 queued releases): every callback must still complete.
+      constexpr uint32_t kBurstReleases = 300;
+      std::atomic<uint32_t> burst_done{0};
+      const auto burst_tick = scheduler.CurrentTick();
+      for (uint32_t i = 0; i < kBurstReleases; ++i) {
+        scheduler.DeferRelease([&burst_done] {
+          burst_done.fetch_add(1, std::memory_order_relaxed);
+        });
+      }
+      scheduler.Flush();
+      scheduler.Wait(burst_tick);
+      scheduler.PopPendingOperations();
+      scheduler.DrainReleases();
+      Require("SchedulerTimeline", "defer release burst",
+              burst_done.load(std::memory_order_acquire) == kBurstReleases,
+              "DeferRelease burst lost callbacks under backpressure");
+    }
+
     scheduler.Shutdown();
 
     CommandScheduler draining(Renderer(), m_runtime_context);
