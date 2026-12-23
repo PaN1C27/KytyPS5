@@ -25,6 +25,14 @@
 #include <cstring>
 #include <mutex>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 namespace Libs::Graphics {
 
 bool GraphicContext::CreateAllocator() {
@@ -64,8 +72,27 @@ void GraphicContext::DestroyAllocator() {
 		return;
 	}
 	TrimImagePool(0);
+	InvalidateMemoryBudgetCache();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
+}
+
+void GraphicContext::InvalidateMemoryBudgetCache() const noexcept {
+	std::lock_guard lock(m_budget_cache_mutex);
+	m_cached_budgets_at = {};
+}
+
+void GraphicContext::ReadCachedHeapBudgets(VmaBudget (&out)[VK_MAX_MEMORY_HEAPS],
+                                           bool force_refresh) const {
+	std::lock_guard lock(m_budget_cache_mutex);
+	const auto      now = std::chrono::steady_clock::now();
+	if (force_refresh || m_cached_budgets_at == std::chrono::steady_clock::time_point {} ||
+	    (now - m_cached_budgets_at) >= kBudgetCacheTtl) {
+		std::memset(m_cached_budgets, 0, sizeof(m_cached_budgets));
+		vmaGetHeapBudgets(allocator, m_cached_budgets);
+		m_cached_budgets_at = now;
+	}
+	std::memcpy(out, m_cached_budgets, sizeof(out));
 }
 
 void GraphicContext::LogMemoryBudget() const {
@@ -75,7 +102,7 @@ void GraphicContext::LogMemoryBudget() const {
 
 	const auto& properties = physical_device_memory_properties;
 	VmaBudget   budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	ReadCachedHeapBudgets(budgets, true);
 	for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
 		LOGF("VMA heap %u: usage=%" PRIu64 ", budget=%" PRIu64 ", allocation=%" PRIu64
 		     ", blocks=%" PRIu64 "\n",
@@ -263,7 +290,7 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 		return 0;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	ReadCachedHeapBudgets(budgets, false);
 	const bool discrete =
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
 	uint64_t usage = 0;
@@ -283,7 +310,7 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 		return 0;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	ReadCachedHeapBudgets(budgets, false);
 	const auto count = physical_device_memory_properties.memoryHeapCount;
 	for (uint32_t heap = 0; heap < count; heap++) {
 		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
@@ -301,7 +328,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 		return 0;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	ReadCachedHeapBudgets(budgets, false);
 	const bool discrete =
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
 	uint64_t budget = 0;
@@ -351,6 +378,34 @@ void GraphicContext::TrimImagePool(uint64_t target_bytes) {
 	for (const auto& entry: to_destroy) {
 		vmaDestroyImage(allocator, entry.image, entry.allocation);
 	}
+	if (!to_destroy.empty()) {
+		InvalidateMemoryBudgetCache();
+	}
+}
+
+void GraphicContext::TrimImagePoolForSystemMemoryPressure() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	uint64_t pooled = 0;
+	{
+		std::lock_guard lock(m_image_pool_mutex);
+		pooled = m_image_pool_bytes;
+	}
+	if (pooled == 0) {
+		return;
+	}
+	MEMORYSTATUSEX mem {};
+	mem.dwLength = sizeof(mem);
+	if (GlobalMemoryStatusEx(&mem) == 0) {
+		return;
+	}
+	constexpr DWORDLONG kHardFloorBytes = 1ull * 1024 * 1024 * 1024;
+	constexpr DWORDLONG kSoftFloorBytes = 2ull * 1024 * 1024 * 1024;
+	if (mem.ullAvailPhys < kHardFloorBytes) {
+		TrimImagePool(0);
+	} else if (mem.ullAvailPhys < kSoftFloorBytes) {
+		TrimImagePool(pooled / 2);
+	}
+#endif
 }
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
@@ -407,6 +462,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
 	if (result != vk::Result::eSuccess) {
 		TrimImagePool(0);
+		InvalidateMemoryBudgetCache();
 		image.allocation = nullptr;
 		native_image     = VK_NULL_HANDLE;
 		result           = static_cast<vk::Result>(vmaCreateImage(

@@ -7,10 +7,12 @@
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <vector>
 #include <vk_mem_alloc.h>
@@ -86,6 +88,45 @@ struct GraphicContext {
 		return physical_device_properties;
 	}
 
+	// Identifies NVIDIA Blackwell (RTX 50 / RTX PRO Blackwell) and Ada/Blackwell GPUs.
+	[[nodiscard]] static bool IsNvidiaBlackwellDevice(uint32_t vendor_id, uint32_t device_id,
+	                                                  std::string_view device_name) noexcept {
+		if (vendor_id != 0x10DEu) {
+			return false;
+		}
+		if (device_id >= 0x2B00u && device_id <= 0x2FFFu) {
+			return true;
+		}
+		return device_name.find("RTX 50") != std::string_view::npos ||
+		       device_name.find("Blackwell") != std::string_view::npos;
+	}
+
+	[[nodiscard]] static bool IsNvidiaAdaOrBlackwellDevice(uint32_t vendor_id, uint32_t device_id,
+	                                                       std::string_view device_name) noexcept {
+		if (vendor_id != 0x10DEu) {
+			return false;
+		}
+		if (IsNvidiaBlackwellDevice(vendor_id, device_id, device_name)) {
+			return true;
+		}
+		if (device_id >= 0x2600u && device_id <= 0x28FFu) {
+			return true;
+		}
+		return device_name.find("RTX 40") != std::string_view::npos;
+	}
+
+	[[nodiscard]] bool IsNvidiaBlackwell() const noexcept {
+		return IsNvidiaBlackwellDevice(physical_device_properties.vendorID,
+		                               physical_device_properties.deviceID,
+		                               physical_device_properties.deviceName.data());
+	}
+
+	[[nodiscard]] bool IsNvidiaAdaOrBlackwell() const noexcept {
+		return IsNvidiaAdaOrBlackwellDevice(physical_device_properties.vendorID,
+		                                    physical_device_properties.deviceID,
+		                                    physical_device_properties.deviceName.data());
+	}
+
 	[[nodiscard]] vk::FormatProperties GetFormatProperties(vk::Format format) const {
 		std::scoped_lock lock(m_format_properties_mutex);
 		auto [it, inserted] = m_format_properties.try_emplace(format);
@@ -148,9 +189,11 @@ struct GraphicContext {
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
+	void                   InvalidateMemoryBudgetCache() const noexcept;
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
 	void                   TrimImagePool(uint64_t target_bytes = 0);
+	void                   TrimImagePoolForSystemMemoryPressure();
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
@@ -177,6 +220,10 @@ private:
 	};
 	static constexpr size_t   kMaxPooledImages     = 32;
 	static constexpr uint64_t kMaxPooledImageBytes = 256ull * 1024 * 1024;
+	static constexpr auto     kBudgetCacheTtl      = std::chrono::milliseconds(16);
+
+	void ReadCachedHeapBudgets(VmaBudget (&out)[VK_MAX_MEMORY_HEAPS],
+	                           bool force_refresh = false) const;
 
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
@@ -184,8 +231,11 @@ private:
 	mutable std::map<std::tuple<vk::Format, vk::ImageType, vk::ImageTiling, vk::ImageUsageFlags,
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
-	                                    m_image_format_properties;
-	std::mutex                          m_image_pool_mutex;
+	                                      m_image_format_properties;
+	mutable std::mutex                    m_budget_cache_mutex;
+	mutable VmaBudget                     m_cached_budgets[VK_MAX_MEMORY_HEAPS] {};
+	mutable std::chrono::steady_clock::time_point m_cached_budgets_at {};
+	std::mutex                            m_image_pool_mutex;
 	std::vector<PooledImage>            m_image_pool;
 	uint64_t                            m_image_pool_bytes = 0;
 	std::unique_ptr<DeviceCheckpoint[]> m_device_checkpoints;
