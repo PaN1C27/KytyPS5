@@ -1885,4 +1885,202 @@ bool GuardExpensiveSelects(Program& program) {
 	return changed;
 }
 
+namespace {
+
+bool ShareBranchAluEnabled() {
+	const char* env = std::getenv("KYTY_SHADER_SHARE_BRANCH_ALU");
+	if (env == nullptr || env[0] == '\0') {
+		return true;
+	}
+	std::string val(env);
+	while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+		val.erase(val.begin());
+	}
+	while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+		val.pop_back();
+	}
+	for (char& ch: val) {
+		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	}
+	return val != "0" && val != "off" && val != "false" && val != "no";
+}
+
+bool IsHoistableBranchAlu(const Inst& inst) {
+	const auto op = inst.GetOpcode();
+	return IsPureGvnOpcode(op) && op != ValueOpcode::UDiv32 && inst.NumArgs() <= 4u;
+}
+
+} // namespace
+
+bool ShareBranchCommonAlu(Program& program) {
+	constexpr size_t kMaxBlocksForShare   = 2048u;
+	constexpr size_t kMaxHoistedPerBranch = 64u;
+
+	if (!ShareBranchAluEnabled() || program.dispatcher_fallback || program.blocks.empty() ||
+	    program.blocks.size() > kMaxBlocksForShare) {
+		return false;
+	}
+
+	const auto dom = BuildDomTree(program.blocks);
+	if (dom.rpo_blocks.empty()) {
+		return false;
+	}
+
+	std::unordered_map<const Inst*, uint32_t> def_block;
+	for (uint32_t rpo = 0u; rpo < dom.rpo_blocks.size(); ++rpo) {
+		for (const auto& inst: *dom.rpo_blocks[rpo]) {
+			def_block.emplace(&inst, rpo);
+		}
+	}
+
+	const auto dominates = [&](uint32_t a, uint32_t b) {
+		if (a == InvalidIndex || b == InvalidIndex) {
+			return false;
+		}
+		while (b > a) {
+			const uint32_t next = dom.idom[b];
+			if (next == b || next == InvalidIndex) {
+				break;
+			}
+			b = next;
+		}
+		return b == a;
+	};
+
+	bool changed = false;
+
+	// Bottom-up RPO lets nested diamonds hoist shared ALU into their inner parent first,
+	// exposing it to enclosing diamonds in a single pass.
+	for (size_t idx = dom.rpo_blocks.size(); idx-- > 0u;) {
+		const auto parent_rpo = static_cast<uint32_t>(idx);
+		Block*     parent     = dom.rpo_blocks[parent_rpo];
+		const auto& term      = parent->terminator;
+		if (term.kind != CFG::TerminatorKind::ConditionalBranch) {
+			continue;
+		}
+		Block* t_blk = term.true_block;
+		Block* f_blk = term.false_block;
+		if (t_blk == nullptr || f_blk == nullptr || t_blk == f_blk || t_blk == parent ||
+		    f_blk == parent) {
+			continue;
+		}
+		if (t_blk->ImmPredecessors().size() != 1u || f_blk->ImmPredecessors().size() != 1u ||
+		    t_blk->ImmPredecessors()[0] != parent || f_blk->ImmPredecessors()[0] != parent) {
+			continue;
+		}
+
+		// Always insert strictly before parent's branch Reference / ReferenceU32 instruction.
+		auto insert_it = parent->end();
+		for (auto it = parent->begin(); it != parent->end(); ++it) {
+			const auto op = it->GetOpcode();
+			if (op == ValueOpcode::Reference || op == ValueOpcode::ReferenceU32) {
+				insert_it = it;
+				break;
+			}
+		}
+		std::unordered_set<const Inst*> after_insert;
+		for (auto it = insert_it; it != parent->end(); ++it) {
+			after_insert.insert(&*it);
+		}
+
+		const auto operand_available_at_insert = [&](Value v) {
+			v = v.Resolve();
+			const auto* def = v.TryInstruction();
+			if (def == nullptr) {
+				return true;
+			}
+			const auto def_it = def_block.find(def);
+			if (def_it == def_block.end()) {
+				return false;
+			}
+			const uint32_t def_rpo = def_it->second;
+			if (!dominates(def_rpo, parent_rpo)) {
+				return false;
+			}
+			if (def_rpo == parent_rpo && after_insert.contains(def)) {
+				return false;
+			}
+			return true;
+		};
+
+		const auto make_key = [&](const Inst& inst, GvnKey& out) {
+			if (!IsHoistableBranchAlu(inst)) {
+				return false;
+			}
+			const size_t argc = inst.NumArgs();
+			out               = {};
+			out.op            = inst.GetOpcode();
+			out.num_args      = static_cast<uint8_t>(argc);
+			out.epoch         = 0u;
+			out.flags         = inst.Flags<uint64_t>();
+			for (size_t i = 0u; i < argc; ++i) {
+				const Value arg = inst.Arg(i);
+				if (!operand_available_at_insert(arg) || !EncodeValueKey(arg, out.args[i])) {
+					return false;
+				}
+			}
+			if (argc == 2u && IsCommutativeBinaryOpcode(out.op) && out.args[1] < out.args[0]) {
+				std::swap(out.args[0], out.args[1]);
+			}
+			return true;
+		};
+
+		size_t hoisted = 0u;
+		while (hoisted < kMaxHoistedPerBranch) {
+			std::unordered_map<GvnKey, Block::iterator, GvnKeyHash> false_map;
+			for (auto f_it = f_blk->begin(); f_it != f_blk->end(); ++f_it) {
+				if (IsBarrierOrSyncOp(f_it->GetOpcode())) {
+					break;
+				}
+				GvnKey key;
+				if (make_key(*f_it, key)) {
+					false_map.try_emplace(key, f_it);
+				}
+			}
+			if (false_map.empty()) {
+				break;
+			}
+
+			bool round_changed = false;
+			for (auto t_it = t_blk->begin();
+			     t_it != t_blk->end() && hoisted < kMaxHoistedPerBranch;) {
+				auto cur = t_it++;
+				if (IsBarrierOrSyncOp(cur->GetOpcode())) {
+					break;
+				}
+				GvnKey key;
+				if (!make_key(*cur, key)) {
+					continue;
+				}
+				const auto match = false_map.find(key);
+				if (match == false_map.end()) {
+					continue;
+				}
+				const auto f_it = match->second;
+				if (cur->GetType() != f_it->GetType()) {
+					continue;
+				}
+
+				parent->Instructions().splice(insert_it, t_blk->Instructions(), cur);
+				cur->SetParent(parent);
+				def_block[&*cur] = parent_rpo;
+				f_it->ReplaceUsesWith(Value(&*cur), false);
+				def_block.erase(&*f_it);
+				f_blk->Instructions().erase(f_it);
+				false_map.erase(match);
+
+				++hoisted;
+				round_changed = true;
+				changed       = true;
+			}
+
+			if (!round_changed) {
+				break;
+			}
+		}
+	}
+
+	return changed;
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

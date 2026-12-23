@@ -4,7 +4,16 @@
 #include <QApplication>
 #include <QIcon>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+	// Restrict implicit DLL lookups to the application directory, user-added directories,
+	// and System32 so Qt6/libwinpthread beside kyty_launcher.exe load safely without CWD hijacking.
+	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#endif
 	QApplication a(argc, argv);
 	// Title bars and taskbars get the bolder small-size artwork.
 	const QIcon small_art(QStringLiteral(":/icons/kyty-small.svg"));

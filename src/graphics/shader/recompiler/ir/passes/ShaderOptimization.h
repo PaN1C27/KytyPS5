@@ -22,6 +22,10 @@ struct UniformityResult {
 // and eliminates redundant pure ALU instructions via scoped GVN/CSE.
 bool RunDominatorFactsAndGvn(Program& program);
 
+// Hoists identical pure ALU instructions shared by both arms of a structured
+// ConditionalBranch diamond into the parent block before its branch Reference.
+bool ShareBranchCommonAlu(Program& program);
+
 // Computes loop- and control-dependence-aware uniformity at the requested scope
 // across all shader stages and wave sizes.
 UniformityResult ComputeUniformity(const Program& program, UniformScope scope,

@@ -73,6 +73,9 @@ add_custom_target(stage_updater
 add_dependencies(launcher kyty_emulator stage_updater)
 
 if(KYTY_CLANG_CL)
+	# LOAD_LIBRARY_SEARCH_APPLICATION_DIR (0x200) | LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) = 0xA00.
+	# Never use 0x800 alone, which would block Qt6*.dll and libwinpthread-1.dll beside the exe.
+	target_link_options(launcher PRIVATE "/DEPENDENTLOADFLAG:0xA00")
 	add_custom_command(TARGET launcher POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:kyty_emulator> $<TARGET_FILE_DIR:launcher>/$<TARGET_PDB_FILE_NAME:kyty_emulator>
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE_DIR:kyty_emulator>/${KYTY_EMULATOR_MAP_NAME} $<TARGET_FILE_DIR:launcher>/${KYTY_EMULATOR_MAP_NAME}

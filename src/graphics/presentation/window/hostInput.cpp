@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -684,6 +685,33 @@ bool SetRelativeMouseMode(bool enabled) {
 	return false;
 }
 
+bool MouseRawBatchEnabled() {
+	const char* env = std::getenv("KYTY_MOUSE_RAW_BATCH");
+	if (env == nullptr || env[0] == '\0') {
+		return false;
+	}
+	const char* begin = env;
+	while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin)) != 0) {
+		++begin;
+	}
+	const char* end = begin;
+	while (*end != '\0') {
+		++end;
+	}
+	while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1))) != 0) {
+		--end;
+	}
+	if (begin == end) {
+		return false;
+	}
+	std::string lower;
+	lower.reserve(static_cast<size_t>(end - begin));
+	for (const char* p = begin; p < end; ++p) {
+		lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+	}
+	return lower == "1" || lower == "on" || lower == "true" || lower == "yes";
+}
+
 int PollMouse(uint64_t now_ms) {
 	if (now_ms < g_mouse.next_poll) {
 		return static_cast<int>(g_mouse.next_poll - now_ms);
@@ -1188,6 +1216,41 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	    event->window.windowID == SDL_GetWindowID(g_mouse_window)) {
 		g_mouse.next_poll = 0;
 		CenterMouseStick();
+	}
+	if (has_event && event->type == SDL_EVENT_WINDOW_FOCUS_GAINED &&
+	    event->window.windowID == SDL_GetWindowID(g_mouse_window) && g_mouse.enabled) {
+		if (SetRelativeMouseMode(true)) {
+			SDL_GetRelativeMouseState(nullptr, nullptr);
+			g_mouse.next_poll = SDL_GetTicks() + MOUSE_POLL_INTERVAL_MS;
+		}
+	}
+	if (has_event && event->type == SDL_EVENT_MOUSE_MOTION && g_mouse.enabled &&
+	    MouseRawBatchEnabled()) {
+		std::array<SDL_Event, 32> batch {};
+		for (int round = 0; round < 4; ++round) {
+			const int count =
+			    SDL_PeepEvents(batch.data(), static_cast<int>(batch.size()), SDL_GETEVENT,
+			                   SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_MOTION);
+			if (count <= 0) {
+				break;
+			}
+			for (int i = 0; i < count; ++i) {
+				if (batch[i].motion.windowID == event->motion.windowID &&
+				    batch[i].motion.which == event->motion.which) {
+					event->motion.xrel += batch[i].motion.xrel;
+					event->motion.yrel += batch[i].motion.yrel;
+					event->motion.x         = batch[i].motion.x;
+					event->motion.y         = batch[i].motion.y;
+					event->motion.state     = batch[i].motion.state;
+					event->motion.timestamp = batch[i].motion.timestamp;
+				} else {
+					SDL_PushEvent(&batch[i]);
+				}
+			}
+			if (count < static_cast<int>(batch.size())) {
+				break;
+			}
+		}
 	}
 	return has_event;
 }

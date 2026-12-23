@@ -730,6 +730,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	IR::RunDominatorFactsAndGvn(ir);
+	IR::ShareBranchCommonAlu(ir);
 	IR::ConstantPropagationPass(ir.blocks, ir.wave_size, true);
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
