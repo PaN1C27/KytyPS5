@@ -175,6 +175,14 @@ uint32_t GetFpsCap() {
 	return g_config->fps_cap == 0 ? 0u : std::clamp(g_config->fps_cap, 15u, 360u);
 }
 
+bool SmoothFramePacingEnabled() {
+	return g_config->smooth_frame_pacing_enabled;
+}
+
+bool ForceAniso16Enabled() {
+	return g_config->force_aniso_16;
+}
+
 uint32_t GetConsoleLanguage() {
 	return g_config->console_language;
 }

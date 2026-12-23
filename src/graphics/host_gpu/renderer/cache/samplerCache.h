@@ -27,6 +27,12 @@ public:
 	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool integer_border,
 	                       bool force_depth_compare = false);
 
+	[[nodiscard]] static bool  ParseForceAniso16Env(const char* env_value,
+	                                                bool        default_value = false) noexcept;
+	[[nodiscard]] static float ResolveAnisoRatio(bool aniso_enabled, bool compare_enabled,
+	                                             float guest_ratio, float max_device_aniso,
+	                                             bool force_aniso_16) noexcept;
+
 private:
 	using SamplerKey = std::array<uint32_t, 5>;
 

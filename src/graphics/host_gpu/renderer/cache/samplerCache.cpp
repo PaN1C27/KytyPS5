@@ -1,11 +1,61 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <string>
+
 namespace Libs::Graphics {
+
+bool SamplerCache::ParseForceAniso16Env(const char* env_value, bool default_value) noexcept {
+	if (env_value == nullptr) {
+		return default_value;
+	}
+	const char* begin = env_value;
+	while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin)) != 0) {
+		++begin;
+	}
+	const char* end = begin;
+	while (*end != '\0') {
+		++end;
+	}
+	while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1))) != 0) {
+		--end;
+	}
+	if (begin == end) {
+		return default_value;
+	}
+	std::string lower;
+	lower.reserve(static_cast<size_t>(end - begin));
+	for (const char* p = begin; p < end; ++p) {
+		lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+	}
+	if (lower == "1" || lower == "on" || lower == "true" || lower == "yes") {
+		return true;
+	}
+	if (lower == "0" || lower == "off" || lower == "false" || lower == "no") {
+		return false;
+	}
+	return default_value;
+}
+
+float SamplerCache::ResolveAnisoRatio(bool aniso_enabled, bool compare_enabled, float guest_ratio,
+                                      float max_device_aniso, bool force_aniso_16) noexcept {
+	if (!aniso_enabled) {
+		return 1.0f;
+	}
+	float ratio = guest_ratio;
+	if (force_aniso_16 && !compare_enabled) {
+		ratio = std::max(ratio, 16.0f);
+	}
+	return std::clamp(ratio, 1.0f, std::max(1.0f, max_device_aniso));
+}
 
 SamplerCache::~SamplerCache() {
 	for (const auto& [key, sampler]: m_samplers) {
@@ -16,8 +66,11 @@ SamplerCache::~SamplerCache() {
 
 vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border,
                                      bool force_depth_compare) {
-	const bool       compare = force_depth_compare || r.DepthCompareFunc() != 0;
-	const uint32_t   flags   = (integer_border ? 1u : 0u) | (compare ? 2u : 0u);
+	const bool     compare = force_depth_compare || r.DepthCompareFunc() != 0;
+	const bool     force_aniso_16 =
+	    ParseForceAniso16Env(std::getenv("KYTY_ANISO_16"), Config::ForceAniso16Enabled());
+	const uint32_t flags = (integer_border ? 1u : 0u) | (compare ? 2u : 0u) |
+	                       (force_aniso_16 ? 4u : 0u);
 	const SamplerKey key {r.fields[0] & ~(1u << 15u), r.fields[1], r.fields[2], r.fields[3], flags};
 	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
 		return iter->second;
@@ -60,6 +113,10 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 			// Reserved encodings 5-7 fall back to the maximum ratio.
 			default: aniso_ratio = 16.0f; break;
 		}
+		const float max_device_aniso =
+		    m_graphics.GetPhysicalDeviceProperties().limits.maxSamplerAnisotropy;
+		aniso_ratio = ResolveAnisoRatio(true, compare, aniso_ratio, max_device_aniso,
+		                                force_aniso_16);
 	}
 
 	const auto mip_filter = r.MipFilter();

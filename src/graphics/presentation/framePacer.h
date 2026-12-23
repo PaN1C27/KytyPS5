@@ -2,8 +2,10 @@
 #define KYTY_GRAPHICS_PRESENTATION_FRAMEPACER_H_
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <stop_token>
 #include <string>
@@ -177,6 +179,145 @@ private:
 	std::chrono::nanoseconds              m_period {16'666'666};
 	bool                                  m_initialized = false;
 	bool                                  m_rebase      = true;
+};
+
+// Pure, deterministic adaptive frame smoother modeled on VODKA v0.9.1.
+// Tracks recent inter-flip intervals in a 16-sample ring and damps alternating short/long
+// CPU-bound frame intervals toward their trimmed midpoint without exceeding an explicit cap
+// period or holding across loading-screen / pause gaps (> 250 ms).
+class AdaptiveFramePacer {
+public:
+	static constexpr size_t                    kHistorySize       = 16;
+	static constexpr size_t                    kMinSamples        = 4;
+	static constexpr std::chrono::milliseconds kGapResetThreshold {250};
+	static constexpr std::chrono::milliseconds kMinTargetInterval {4};
+	static constexpr std::chrono::milliseconds kMaxHoldDuration {33};
+
+	struct DelayPlan {
+		std::chrono::nanoseconds hold {};
+		std::chrono::nanoseconds target_interval {};
+		bool                     reset_on_gap = false;
+	};
+
+	[[nodiscard]] static bool ParseSmoothEnv(const char* value,
+	                                         bool        default_value = false) noexcept {
+		if (value == nullptr) {
+			return default_value;
+		}
+		const char* begin = value;
+		while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin)) != 0) {
+			++begin;
+		}
+		const char* end = begin;
+		while (*end != '\0') {
+			++end;
+		}
+		while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1))) != 0) {
+			--end;
+		}
+		if (begin == end) {
+			return default_value;
+		}
+		std::string lower;
+		lower.reserve(static_cast<size_t>(end - begin));
+		for (const char* p = begin; p < end; ++p) {
+			lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+		}
+		if (lower == "1" || lower == "on" || lower == "true" || lower == "yes") {
+			return true;
+		}
+		if (lower == "0" || lower == "off" || lower == "false" || lower == "no") {
+			return false;
+		}
+		return default_value;
+	}
+
+	void Reset() noexcept {
+		m_intervals.fill(std::chrono::nanoseconds {0});
+		m_next_slot   = 0;
+		m_count       = 0;
+		m_has_last    = false;
+		m_last_flip   = {};
+	}
+
+	void RecordFlip(std::chrono::steady_clock::time_point now) noexcept {
+		if (!m_has_last) {
+			m_last_flip = now;
+			m_has_last  = true;
+			return;
+		}
+		if (now <= m_last_flip) {
+			return;
+		}
+		const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_last_flip);
+		m_last_flip   = now;
+		if (dt > kGapResetThreshold) {
+			m_next_slot = 0;
+			m_count     = 0;
+			return;
+		}
+		m_intervals[m_next_slot] = dt;
+		m_next_slot              = (m_next_slot + 1u) % kHistorySize;
+		if (m_count < kHistorySize) {
+			++m_count;
+		}
+	}
+
+	[[nodiscard]] DelayPlan PlanDelay(
+	    std::chrono::steady_clock::time_point now,
+	    std::chrono::nanoseconds              cap_period = std::chrono::nanoseconds {0}) noexcept {
+		if (!m_has_last || now <= m_last_flip) {
+			return {};
+		}
+		const auto elapsed =
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_last_flip);
+		if (elapsed > kGapResetThreshold) {
+			Reset();
+			return {.hold = {}, .target_interval = {}, .reset_on_gap = true};
+		}
+		if (m_count < kMinSamples) {
+			return {};
+		}
+
+		std::array<int64_t, kHistorySize> sorted {};
+		for (size_t i = 0; i < m_count; ++i) {
+			sorted[i] = m_intervals[i].count();
+		}
+		std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(m_count));
+
+		// Interquartile mean: trims top and bottom 25% so isolated single-frame hitches do not
+		// inflate the target while alternating short/long frames converge to their midpoint.
+		const size_t trim  = m_count / 4u;
+		const size_t first = trim;
+		const size_t last  = m_count - trim;
+		int64_t      sum   = 0;
+		for (size_t i = first; i < last; ++i) {
+			sum += sorted[i];
+		}
+		const auto count_mid = static_cast<int64_t>(last - first);
+		auto       target    = std::chrono::nanoseconds(sum / std::max<int64_t>(1, count_mid));
+		if (target < kMinTargetInterval) {
+			return {};
+		}
+		if (cap_period.count() > 0) {
+			target = std::min(target, cap_period);
+		}
+		if (elapsed >= target) {
+			return {.hold = {}, .target_interval = target, .reset_on_gap = false};
+		}
+		const auto max_hold = std::chrono::duration_cast<std::chrono::nanoseconds>(kMaxHoldDuration);
+		const auto hold     = std::min(target - elapsed, max_hold);
+		return {.hold = hold, .target_interval = target, .reset_on_gap = false};
+	}
+
+	[[nodiscard]] size_t SampleCount() const noexcept { return m_count; }
+
+private:
+	std::array<std::chrono::nanoseconds, kHistorySize> m_intervals {};
+	size_t                                             m_next_slot = 0;
+	size_t                                             m_count     = 0;
+	bool                                               m_has_last  = false;
+	std::chrono::steady_clock::time_point              m_last_flip {};
 };
 
 } // namespace Libs::VideoOut

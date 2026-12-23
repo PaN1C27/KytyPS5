@@ -91,6 +91,8 @@ struct ConfigOptions {
 	bool                   psn_emulation_enabled       = false;
 	uint32_t               vblank_frequency            = 60;
 	uint32_t               fps_cap                     = 0; // 0 is off
+	bool                   smooth_frame_pacing_enabled = false;
+	bool                   force_aniso_16              = false;
 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
 	bool                   shader_validation_enabled   = false;
@@ -171,6 +173,8 @@ bool     IsNetworkConnected();
 bool     PsnEmulationEnabled();
 uint32_t GetVblankFrequency();
 uint32_t GetFpsCap();
+bool     SmoothFramePacingEnabled();
+bool     ForceAniso16Enabled();
 uint32_t GetConsoleLanguage();
 bool     VulkanValidationEnabled();
 
