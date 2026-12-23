@@ -1,5 +1,7 @@
 #include "common/threads.h"
 
+#include "common/logging/log.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fmt/format.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -565,6 +568,18 @@ Thread::MmcssGuard::MmcssGuard(const char* task_name, bool time_critical) {
 		// AVRT_PRIORITY_CRITICAL = 2
 		if (api.prio == nullptr || api.prio(m_handle, 2) == 0) {
 			(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+		}
+	} else if (m_handle == nullptr) {
+		const HMODULE ntdll   = GetModuleHandleW(L"ntdll.dll");
+		const bool    is_wine = ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+		static std::atomic_flag s_warned = ATOMIC_FLAG_INIT;
+		if (!is_wine && !s_warned.test_and_set(std::memory_order_relaxed)) {
+			const DWORD err = GetLastError();
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "WARNING: MMCSS registration for '{}' failed (error={}); verify that the Windows "
+			    "Multimedia Class Scheduler (MMCSS) and Windows Audio (AudioSrv) services are "
+			    "running to avoid audio dropouts or scheduling jitter.\n",
+			    task_name, static_cast<unsigned long>(err)));
 		}
 	}
 #else

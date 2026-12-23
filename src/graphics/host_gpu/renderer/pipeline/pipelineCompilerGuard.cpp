@@ -2,6 +2,7 @@
 
 #include "common/logging/log.h"
 
+#include <atomic>
 #include <fmt/format.h>
 
 #if defined(_MSC_VER) && KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -73,6 +74,22 @@ VkResult InvokeCreateComputePipelinesSeh(PFN_vkCreateComputePipelines       fn,
 }
 
 void LogDriverCompilerCrash(const PipelineGuardContext& ctx, const DriverCrashInfo& crash) {
+	static std::atomic<uint64_t> s_crash_count {0};
+	const uint64_t               hit = s_crash_count.fetch_add(1, std::memory_order_relaxed) + 1;
+	constexpr uint64_t           kFullLogLimit   = 8;
+	constexpr uint64_t           kSummaryStride  = 64;
+	if (hit > kFullLogLimit && ((hit - kFullLogLimit) % kSummaryStride) != 0) {
+		return;
+	}
+	if (hit > kFullLogLimit) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "ERROR: Vulkan driver shader compiler crash rate-limited summary "
+		    "(total_crashes={}, suppressed={}, latest_kind={}, exception=0x{:08x}, "
+		    "stage_ids=[0x{:016x}, 0x{:016x}, 0x{:016x}, 0x{:016x}])\n",
+		    hit, kSummaryStride - 1, ctx.kind != nullptr ? ctx.kind : "unknown", crash.code,
+		    ctx.stage_ids[0], ctx.stage_ids[1], ctx.stage_ids[2], ctx.stage_ids[3]));
+		return;
+	}
 	std::string module_desc = "unknown";
 	if (crash.fault_rip != 0) {
 		HMODULE mod = nullptr;

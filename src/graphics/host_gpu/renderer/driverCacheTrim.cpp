@@ -31,6 +31,7 @@ namespace {
 
 std::atomic<uint64_t> g_compile_epoch {0};
 std::atomic<bool>     g_pressure_wake {false};
+std::atomic<uint32_t> g_probe_active {0};
 std::mutex            g_wake_mutex;
 std::condition_variable_any g_wake_cv;
 
@@ -117,6 +118,18 @@ size_t MaybeTrimWarmupWorkingSetOnce(const TrimApis& apis) noexcept {
 	}
 	static std::atomic<bool> s_ws_trimmed {false};
 	if (s_ws_trimmed.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	// Respect KYTY_DRIVER_CACHE_WARM=0 to avoid aggressive working-set drops; in auto mode
+	// only trigger the full EmptyWorkingSet sweep when physical RAM headroom is constrained.
+	if (const char* warm_env = std::getenv("KYTY_DRIVER_CACHE_WARM");
+	    warm_env != nullptr && std::strcmp(warm_env, "0") == 0) {
+		return 0;
+	}
+	MEMORYSTATUSEX sys_mem {};
+	sys_mem.dwLength = sizeof(sys_mem);
+	if (GlobalMemoryStatusEx(&sys_mem) != 0 &&
+	    sys_mem.ullAvailPhys >= 6ull * 1024 * 1024 * 1024) {
 		return 0;
 	}
 	const HANDLE            proc = GetCurrentProcess();
@@ -292,6 +305,14 @@ DriverCacheTrimmer::~DriverCacheTrimmer() {
 	Stop();
 }
 
+DriverCacheTrimmer::ScopedProbeGuard::ScopedProbeGuard() noexcept {
+	g_probe_active.fetch_add(1, std::memory_order_acq_rel);
+}
+
+DriverCacheTrimmer::ScopedProbeGuard::~ScopedProbeGuard() noexcept {
+	g_probe_active.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 void DriverCacheTrimmer::NotifyPipelineCompiled() noexcept {
 	g_compile_epoch.fetch_add(1, std::memory_order_relaxed);
 	g_wake_cv.notify_all();
@@ -400,7 +421,7 @@ void DriverCacheTrimmer::Start(uint32_t vendor_id) {
 				do_trim         = true;
 			}
 
-			if (do_trim) {
+			if (do_trim && g_probe_active.load(std::memory_order_acquire) == 0) {
 				last_trim_epoch = epoch;
 				lock.unlock();
 				const size_t trimmed = TrimNvidiaCacheRegions(apis, stop);

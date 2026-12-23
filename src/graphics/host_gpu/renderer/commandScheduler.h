@@ -37,8 +37,13 @@ public:
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
+	// Pure GPU-handle destructions use DeferRelease / EnqueueCompletedRelease to run off GpuThread
+	// on a bounded background E-core worker once their GPU tick and priority writebacks complete.
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
+	void                      DeferRelease(Common::UniqueFunction<void>&& operation);
+	void                      EnqueueCompletedRelease(Common::UniqueFunction<void>&& operation);
+	void                      DrainReleases();
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
@@ -81,10 +86,14 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	static constexpr size_t kMaxQueuedReleases = 256;
+
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
+	void ReleaseOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
+	void DispatchCompletedReleases(std::vector<Common::UniqueFunction<void>>& batch);
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
@@ -94,13 +103,22 @@ private:
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
+	std::queue<PendingOperation> m_pending_releases;
 	std::atomic<uint64_t>        m_pending_head_tick {0};
+	std::atomic<uint64_t>        m_pending_release_head_tick {0};
 	uint64_t                     m_last_pop_refresh_tick = 0;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;
+
+	std::mutex                               m_release_mutex;
+	std::condition_variable                  m_release_cv;
+	std::queue<Common::UniqueFunction<void>> m_ready_releases;
+	size_t                                   m_release_active   = 0;
+	bool                                     m_release_stopping = false;
+	std::jthread                             m_release_thread;
 };
 
 } // namespace Libs::Graphics

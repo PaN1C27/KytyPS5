@@ -438,7 +438,7 @@ TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer inpu
 		auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal,
 		                                          0, usage, aligned_size);
 		const vk::Buffer handle = temporary->Handle();
-		m_scheduler.DeferOperation([old = std::move(temporary)]() mutable { old.reset(); });
+		m_scheduler.DeferRelease([old = std::move(temporary)]() mutable { old.reset(); });
 		return {handle, 0, aligned_size, true, false};
 	}
 
@@ -559,7 +559,7 @@ void TileManager::TrimScratchArenas() {
 		                   now_ms >= arena.last_used_ms &&
 		                   (now_ms - arena.last_used_ms) >= ScratchIdleMs;
 		if (idle && write + (m_scratch_arenas.size() - i) > keep_warm) {
-			m_scheduler.DeferOperation([old = std::move(arena.buffer)]() mutable { old.reset(); });
+			m_scheduler.DeferRelease([old = std::move(arena.buffer)]() mutable { old.reset(); });
 			continue;
 		}
 		if (write != i) {

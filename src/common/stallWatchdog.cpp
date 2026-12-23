@@ -78,6 +78,7 @@ const char* WaitKindName(uint8_t raw) noexcept {
 		case WaitKind::MemoryFault: return "MemoryFault";
 		case WaitKind::FileIo: return "FileIo";
 		case WaitKind::PipelineCompile: return "PipelineCompile";
+		case WaitKind::PlannedIdle: return "PlannedIdle";
 		case WaitKind::Custom: return "Custom";
 		case WaitKind::None:
 		default: return "None";
@@ -159,6 +160,25 @@ ScopedWait::~ScopedWait() noexcept {
 	s.start_ms.store(m_prev_start, std::memory_order_relaxed);
 }
 
+bool OnlyPlannedIdleWaitsActive() noexcept {
+	bool any_planned_idle = false;
+	for (size_t i = 0; i < kMaxSlots; ++i) {
+		if (g_slots[i].owner_tid.load(std::memory_order_acquire) == 0) {
+			continue;
+		}
+		const auto kind = static_cast<WaitKind>(g_slots[i].kind.load(std::memory_order_relaxed));
+		if (kind == WaitKind::None) {
+			continue;
+		}
+		if (kind == WaitKind::PlannedIdle) {
+			any_planned_idle = true;
+		} else {
+			return false;
+		}
+	}
+	return any_planned_idle;
+}
+
 void NotifyFrameProgress() noexcept {
 	g_last_frame_ms.store(CoarseNowMs(), std::memory_order_relaxed);
 	g_frame_counter.fetch_add(1, std::memory_order_release);
@@ -236,6 +256,9 @@ void Start() {
 			}
 			const uint64_t last_ms = g_last_frame_ms.load(std::memory_order_relaxed);
 			if (now_ms > last_ms && (now_ms - last_ms) >= threshold_ms) {
+				if (OnlyPlannedIdleWaitsActive()) {
+					continue;
+				}
 				const bool new_stall     = (frames != last_dumped_frame);
 				const bool repeat_window = (now_ms >= last_dump_ms + 30'000ULL);
 				if (new_stall || repeat_window) {

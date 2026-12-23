@@ -316,6 +316,23 @@ TEST(StallWatchdog, ScopedWaitNestsRestoresAndFormatsState) {
 	EXPECT_EQ(s_frame.find("frames=0 "), std::string::npos);
 }
 
+TEST(StallWatchdog, PlannedIdleSuppressesStallCheck) {
+	EXPECT_FALSE(Common::StallWatchdog::OnlyPlannedIdleWaitsActive());
+	{
+		Common::StallWatchdog::ScopedWait idle(Common::StallWatchdog::WaitKind::PlannedIdle, 1ull);
+		EXPECT_TRUE(Common::StallWatchdog::OnlyPlannedIdleWaitsActive());
+		const auto formatted = Common::StallWatchdog::FormatStallState("idle");
+		EXPECT_NE(formatted.find("PlannedIdle"), std::string::npos);
+		{
+			Common::StallWatchdog::ScopedWait busy(Common::StallWatchdog::WaitKind::GpuSemaphore,
+			                                       2ull);
+			EXPECT_FALSE(Common::StallWatchdog::OnlyPlannedIdleWaitsActive());
+		}
+		EXPECT_TRUE(Common::StallWatchdog::OnlyPlannedIdleWaitsActive());
+	}
+	EXPECT_FALSE(Common::StallWatchdog::OnlyPlannedIdleWaitsActive());
+}
+
 TEST(Thread, MmcssGuardAndEfficiencyCoreHintSmoke) {
 	Common::InitializeThreads();
 	std::thread([] {
@@ -441,6 +458,46 @@ TEST(Log, AsyncLoggerDrainsInOrderAndSupportsDirectMode) {
 				    if (content.find(needle) == std::string::npos) {
 					    all_ok = false;
 				    }
+			    }
+		    }
+		    std::error_code ec;
+		    std::filesystem::remove_all(dir, ec);
+		    std::_Exit(all_ok ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
+TEST(Log, EmergencyFlushDrainsPreQueuedAsyncEntries) {
+	EXPECT_EXIT(
+	    {
+		    const auto dir =
+		        std::filesystem::temp_directory_path() /
+		        ("kyty_emergency_log_test_" +
+		         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+		    std::filesystem::create_directories(dir);
+		    const auto log_file = dir / "emergency.txt";
+
+		    Config::Initialize();
+		    Config::ConfigOptions options;
+		    options.printf_direction   = Config::LogDirection::File;
+		    options.printf_output_file = log_file;
+		    Config::Load(options);
+		    Log::Initialize();
+
+		    for (int i = 0; i < 64; ++i) {
+			    Log::Printf({}, "PRE_CRASH_%02d\n", i);
+		    }
+		    Log::EmergencyFlush();
+		    Log::Write({}, "POST_EMERGENCY\n");
+		    Log::Flush();
+
+		    const std::string content = ReadAll(log_file);
+		    bool              all_ok  = content.find("POST_EMERGENCY\n") != std::string::npos;
+		    for (int i = 0; i < 64 && all_ok; ++i) {
+			    char needle[32];
+			    std::snprintf(needle, sizeof(needle), "PRE_CRASH_%02d\n", i);
+			    if (content.find(needle) == std::string::npos) {
+				    all_ok = false;
 			    }
 		    }
 		    std::error_code ec;

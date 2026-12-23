@@ -257,7 +257,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
 	    workers > 0 ? workers : base_workers, base_workers));
 	if (count > 0) {
-		std::atomic_size_t    next           = 0;
+		DriverCacheTrimmer::ScopedProbeGuard probe_guard;
+		std::atomic_size_t                   next = 0;
 		std::atomic<bool>     warmup_trimmed = false;
 		std::atomic<uint32_t> slow_compiles  = 0;
 		std::atomic<bool>     shed_extra     = false;

@@ -29,6 +29,20 @@ constexpr uint32_t AUDIO_OUT_PARAM_FORMAT_MASK     = 0x000000ffu;
 constexpr uint32_t AUDIO_OUT_PARAM_ATTR_MIX_TO_MAIN = 0x00020000u;
 constexpr uint64_t AUDIO_OUT_TARGET_LATENCY_US      = 40000;
 
+uint64_t EffectiveAudioTargetLatencyUs() noexcept {
+	static const uint64_t latency_us = []() -> uint64_t {
+		if (const char* env = std::getenv("KYTY_AUDIO_LATENCY_MS"); env != nullptr && env[0] != '\0') {
+			char*                    end    = nullptr;
+			const unsigned long long parsed = std::strtoull(env, &end, 10);
+			if (end != env && *end == '\0' && parsed > 0) {
+				return std::clamp<uint64_t>(parsed, 20ull, 120ull) * 1000ull;
+			}
+		}
+		return AUDIO_OUT_TARGET_LATENCY_US;
+	}();
+	return latency_us;
+}
+
 constexpr int      AUDIO_IN_SILENT_STATE_DEVICE_NONE = 0x1;
 constexpr uint32_t AUDIO_IN_GRAIN_MAX_ASYNC          = 384;
 
@@ -283,8 +297,24 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		return false;
 	}
 
-	LOGF("AudioOut: opened SDL stream (%d Hz, %d ch, format 0x%04x)\n", desired.freq,
-	     desired.channels, static_cast<unsigned>(desired.format));
+	const SDL_AudioDeviceID dev_id   = SDL_GetAudioStreamDevice(port->stream);
+	const char*             dev_name = dev_id != 0 ? SDL_GetAudioDeviceName(dev_id) : nullptr;
+	SDL_AudioSpec           obtained {};
+	int                     sample_frames = 0;
+	if (dev_id != 0 && SDL_GetAudioDeviceFormat(dev_id, &obtained, &sample_frames)) {
+		LOGF("AudioOut: opened SDL stream (%d Hz, %d ch, format 0x%04x) on device '%s' "
+		     "(mix %d Hz, %d ch, format 0x%04x, %d frames, target_latency=%llu ms)\n",
+		     desired.freq, desired.channels, static_cast<unsigned>(desired.format),
+		     dev_name != nullptr ? dev_name : "default", obtained.freq, obtained.channels,
+		     static_cast<unsigned>(obtained.format), sample_frames,
+		     static_cast<unsigned long long>(EffectiveAudioTargetLatencyUs() / 1000ull));
+	} else {
+		LOGF("AudioOut: opened SDL stream (%d Hz, %d ch, format 0x%04x) on device '%s' "
+		     "(target_latency=%llu ms)\n",
+		     desired.freq, desired.channels, static_cast<unsigned>(desired.format),
+		     dev_name != nullptr ? dev_name : "default",
+		     static_cast<unsigned long long>(EffectiveAudioTargetLatencyUs() / 1000ull));
+	}
 	return true;
 }
 
@@ -383,9 +413,10 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	uint32_t min_queued_size = 0;
 	if (blocking) {
 		const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
+		const auto target_us = EffectiveAudioTargetLatencyUs();
 		const auto buffers =
 		    buffer_us != 0
-		        ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
+		        ? static_cast<uint32_t>((target_us + buffer_us - 1) / buffer_us)
 		        : 2u;
 		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
 		const auto wait_start      = LibKernel::KernelGetProcessTime();

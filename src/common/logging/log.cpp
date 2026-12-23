@@ -200,16 +200,22 @@ void Flush() {
 		return;
 	}
 	auto& state = *g_async;
-	if (!g_direct_mode.load(std::memory_order_acquire)) {
-		uint64_t target = 0;
+	// Always drain already-queued async entries even after entering direct mode
+	// (e.g. EmergencyFlush -> EnterDirectMode -> Flush) so pre-crash logs are preserved.
+	{
+		uint64_t target      = 0;
+		bool     should_wait = false;
 		{
 			std::unique_lock lock(state.queue_mutex);
-			target = state.submitted_seq;
-			if (state.worker_started && state.drained_seq < target) {
-				state.drained_cv.wait_for(lock, kFlushTimeout, [&state, target] {
-					return state.drained_seq >= target;
-				});
-			}
+			target      = state.submitted_seq;
+			should_wait = state.worker_started && state.drained_seq < target;
+		}
+		if (should_wait) {
+			state.queue_cv.notify_one();
+			std::unique_lock lock(state.queue_mutex);
+			state.drained_cv.wait_for(lock, kFlushTimeout, [&state, target] {
+				return state.drained_seq >= target;
+			});
 		}
 	}
 	std::lock_guard logger_lock(state.logger_mutex);
