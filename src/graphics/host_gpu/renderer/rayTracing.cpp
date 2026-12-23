@@ -30,6 +30,29 @@
 #endif
 
 namespace Libs::Graphics {
+bool RayTracing::ResolveBlasCompactionPolicy(const char* env_value, bool is_wine,
+                                             bool is_blackwell) noexcept {
+	if (env_value != nullptr && env_value[0] != '\0') {
+		std::string val(env_value);
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+			val.erase(val.begin());
+		}
+		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+			val.pop_back();
+		}
+		for (char& ch: val) {
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		if (val == "0" || val == "off" || val == "false" || val == "no") {
+			return false;
+		}
+		if (val == "1" || val == "on" || val == "true" || val == "yes") {
+			return true;
+		}
+	}
+	return !is_wine && !is_blackwell;
+}
+
 namespace {
 
 enum Mode : uint32_t { Walk = 0, Triangles = 1, Boxes = 2, Instances = 3, WalkTlas = 4, TrinityTriangles = 5 };
@@ -69,26 +92,9 @@ bool DetectWineHost() {
 #endif
 }
 
-bool ShouldEnableBlasCompaction() {
-	if (const char* env = std::getenv("KYTY_RT_COMPACT"); env != nullptr && env[0] != '\0') {
-		std::string val(env);
-		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
-			val.erase(val.begin());
-		}
-		while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
-			val.pop_back();
-		}
-		for (char& ch: val) {
-			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-		}
-		if (val == "0" || val == "off" || val == "false" || val == "no") {
-			return false;
-		}
-		if (val == "1" || val == "on" || val == "true" || val == "yes") {
-			return true;
-		}
-	}
-	return !DetectWineHost();
+bool ShouldEnableBlasCompaction(const GraphicContext& graphics) {
+	return RayTracing::ResolveBlasCompactionPolicy(std::getenv("KYTY_RT_COMPACT"), DetectWineHost(),
+	                                               graphics.IsNvidiaBlackwell());
 }
 
 uint32_t ReshapedCapacity(uint32_t count, uint32_t existing) {
@@ -297,7 +303,12 @@ RayTracing::RayTracing(RenderContext& context)
 	                                        "create BVH walk pipeline");
 	m_pipeline      = CreateComputePipeline(m_graphics.device, GPU_BVH_MIRROR_SPV, m_layout,
 	                                        "create BVH mirror pipeline");
-	m_compaction_enabled = ShouldEnableBlasCompaction();
+	m_compaction_enabled = ShouldEnableBlasCompaction(m_graphics);
+	if (!m_compaction_enabled && m_graphics.IsNvidiaBlackwell() &&
+	    std::getenv("KYTY_RT_COMPACT") == nullptr) {
+		LOGF("RayTracing: auto-disabling static BLAS compaction on NVIDIA Blackwell "
+		     "(set KYTY_RT_COMPACT=1 to override)\n");
+	}
 	if (const char* diag = std::getenv("KYTY_RT_DIAG");
 	    diag != nullptr && diag[0] != '\0' && std::strcmp(diag, "0") != 0) {
 		m_diag_enabled = true;
@@ -1211,6 +1222,11 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			if (!IsPairCompactionEligible(pair, rc.update_serial, rc.src_handle)) {
 				continue;
 			}
+			// Reader-pinned guard: never compact a BLAS while its last build/reader tick is in flight.
+			if (pair.last_built_tick != 0 && !m_scheduler.IsFree(pair.last_built_tick)) {
+				remaining.push_back(rc);
+				continue;
+			}
 			if (pending_copies.size() >= MaxCompactionsPerPrepare) {
 				remaining.push_back(rc);
 				continue;
@@ -1248,6 +1264,15 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			pair.structure.capacity2      = old_structure.capacity2;
 			pair.structure.geometry_count = old_structure.geometry_count;
 			pair.structure.compacted      = true;
+			pair.last_built_tick          = m_scheduler.CurrentTick();
+
+			// Multi-TLAS reader safety: any sibling TLAS could still reference the replaced BLAS
+			// device address; mark sibling TLASes dirty so they rebuild before next trace.
+			for (auto& [other_addr, other_top]: m_tlases) {
+				if (other_addr != tlas) {
+					other_top.dirty = true;
+				}
+			}
 
 			pending_copies.push_back({old_structure.handle, dst_handle});
 			retired_compacted_sources.push_back(std::move(old_structure));
@@ -1528,9 +1553,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			}
 			vk::DeviceAddress tri_write_addr = 0;
 			if (rebuild || update) {
-				pair.built          = true;
-				pair.update_serial  = serial;
-				pair.geometry_known = false;
+				pair.built           = true;
+				pair.update_serial   = serial;
+				pair.last_built_tick = m_scheduler.CurrentTick();
+				pair.geometry_known  = false;
 				if (rebuild) {
 					pair.compaction_queried = false;
 				}
@@ -1657,7 +1683,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		if (rebuild || update) {
 			pair.built          = true;
 			pair.update_serial  = serial;
-			pair.geometry_known = false;
+			pair.geometry_known  = false;
+			pair.last_built_tick = m_scheduler.CurrentTick();
 			if (rebuild) {
 				pair.compaction_queried = false;
 			}

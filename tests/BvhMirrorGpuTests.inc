@@ -107,6 +107,43 @@
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
     constexpr u32 Miss = ~0u;
     EnsureRuntimeContext();
+
+    // Unit-test NVIDIA Blackwell / Ada detection and VODKA v0.9.0 compaction policy.
+    Require(name, "blackwell detect",
+            GraphicContext::IsNvidiaBlackwellDevice(0x10DEu, 0x2C02u, "NVIDIA GeForce RTX 5080") &&
+                GraphicContext::IsNvidiaBlackwellDevice(0x10DEu, 0x2B85u, "NVIDIA GeForce RTX 5090") &&
+                !GraphicContext::IsNvidiaBlackwellDevice(0x10DEu, 0x2684u, "NVIDIA GeForce RTX 4090") &&
+                !GraphicContext::IsNvidiaBlackwellDevice(0x10DEu, 0x2206u, "NVIDIA GeForce RTX 3080") &&
+                !GraphicContext::IsNvidiaBlackwellDevice(0x1002u, 0x2C02u, "AMD Radeon RX 9070 XT"),
+            "IsNvidiaBlackwellDevice misclassified device IDs or vendors");
+    Require(name, "ada/blackwell detect",
+            GraphicContext::IsNvidiaAdaOrBlackwellDevice(0x10DEu, 0x2C02u, "NVIDIA GeForce RTX 5080") &&
+                GraphicContext::IsNvidiaAdaOrBlackwellDevice(0x10DEu, 0x2684u, "NVIDIA GeForce RTX 4090") &&
+                !GraphicContext::IsNvidiaAdaOrBlackwellDevice(0x10DEu, 0x2206u, "NVIDIA GeForce RTX 3080") &&
+                !GraphicContext::IsNvidiaAdaOrBlackwellDevice(0x1002u, 0x2684u, "AMD Radeon"),
+            "IsNvidiaAdaOrBlackwellDevice misclassified device IDs");
+    Require(name, "compaction policy",
+            !RayTracing::ResolveBlasCompactionPolicy(nullptr, false, true) &&
+                RayTracing::ResolveBlasCompactionPolicy(nullptr, false, false) &&
+                !RayTracing::ResolveBlasCompactionPolicy(nullptr, true, false) &&
+                RayTracing::ResolveBlasCompactionPolicy("1", false, true) &&
+                RayTracing::ResolveBlasCompactionPolicy("on", true, true) &&
+                !RayTracing::ResolveBlasCompactionPolicy("0", false, false),
+            "ResolveBlasCompactionPolicy violated Blackwell/Wine/override rules");
+
+    // Cached VMA budget queries should remain coherent across repeated reads and invalidations.
+    if (m_runtime_context.CanReportMemoryUsage()) {
+      const uint64_t b0 = m_runtime_context.GetTotalMemoryBudget();
+      const uint64_t u0 = m_runtime_context.GetDeviceMemoryUsage();
+      const uint64_t b1 = m_runtime_context.GetTotalMemoryBudget();
+      const uint64_t u1 = m_runtime_context.GetDeviceMemoryUsage();
+      m_runtime_context.InvalidateMemoryBudgetCache();
+      const uint64_t b2 = m_runtime_context.GetTotalMemoryBudget();
+      Require(name, "vma budget cache",
+              b0 > 0 && b0 == b1 && u0 == u1 && b2 > 0,
+              "cached VMA budget snapshot returned zero or inconsistent values");
+    }
+
     int64_t direct = -1;
     void *mapped = nullptr;
     bool allocated =
@@ -178,7 +215,44 @@
     scheduler.Begin(registers, user_config, shaders);
     context.MapMemory(blas, 4 * page);
     {
+      // Verify default Blackwell containment when KYTY_RT_COMPACT is unset, then explicitly
+      // enable KYTY_RT_COMPACT=1 for the live GPU compaction shrink + dynamic fallback test.
+      struct ScopedCompactEnv {
+        std::optional<std::string> prev;
+        void Set(const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+          _putenv_s("KYTY_RT_COMPACT", value != nullptr ? value : "");
+#else
+          if (value != nullptr && value[0] != '\0') {
+            setenv("KYTY_RT_COMPACT", value, 1);
+          } else {
+            unsetenv("KYTY_RT_COMPACT");
+          }
+#endif
+        }
+        ScopedCompactEnv() {
+          if (const char *cur = std::getenv("KYTY_RT_COMPACT"); cur != nullptr) {
+            prev = cur;
+          }
+          Set("");
+        }
+        ~ScopedCompactEnv() {
+          Set(prev ? prev->c_str() : "");
+        }
+      } compact_env;
+
+      if (m_runtime_context.IsNvidiaBlackwell()) {
+        RayTracing default_mirror(context);
+        Require(name, "blackwell default off",
+                !RayTracingTestAccess::CompactionEnabled(default_mirror),
+                "expected static BLAS compaction to default off on NVIDIA Blackwell");
+      }
+      compact_env.Set("1");
+
       RayTracing mirror(context);
+      Require(name, "explicit compact override",
+              RayTracingTestAccess::CompactionEnabled(mirror),
+              "KYTY_RT_COMPACT=1 failed to enable static BLAS compaction");
       constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
       Libs::Graphics::Buffer origins(m_runtime_context, scheduler, MemoryUsage::Upload, 0, usage,
                                      16 * 8);

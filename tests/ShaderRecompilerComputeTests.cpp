@@ -331,6 +331,9 @@ struct RayTracingTestAccess {
       mirror.RunGarbageCollector();
     }
   }
+  static bool CompactionEnabled(const RayTracing &mirror) {
+    return mirror.m_compaction_enabled;
+  }
   static size_t CompactedPairs(const RayTracing &mirror) {
     return static_cast<size_t>(std::ranges::count_if(
         mirror.m_pairs, [](const auto &p) { return p.structure.compacted; }));

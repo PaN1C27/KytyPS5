@@ -56,6 +56,11 @@ public:
 	// Notifies that a shader performed an untracked BDA address write (thread-safe).
 	void OnUntrackedWrite();
 
+	// Resolves whether static BLAS compaction should be enabled (VODKA v0.9.0 policy:
+	// explicit KYTY_RT_COMPACT=0|1 always wins; otherwise disabled on Wine and NVIDIA Blackwell).
+	[[nodiscard]] static bool ResolveBlasCompactionPolicy(const char* env_value, bool is_wine,
+	                                                      bool is_blackwell) noexcept;
+
 private:
 	friend struct RayTracingTestAccess;
 
@@ -116,6 +121,7 @@ private:
 		uint32_t topology       = 0;
 		uint32_t geometry       = 0; // Geometry hash at the last build or update.
 		uint64_t update_serial  = 0;
+		uint64_t last_built_tick = 0; // Scheduler tick of most recent build/update/compaction.
 		uint64_t blas_range_begin = 0; // Trinity: byte start of visited nodes.
 		uint64_t blas_range_size  = 0; // Trinity: byte span of visited nodes.
 		uint8_t  rebuild_count  = 0; // Trinity: topology/link rebuilds observed.

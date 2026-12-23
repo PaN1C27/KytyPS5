@@ -301,7 +301,8 @@ void RenderExecutor::DispatchPssrSharpen(CommandBuffer& buffer, vk::ImageView so
 
 void RenderExecutor::TrimUpscalerResources() {
 	++m_upscaler_gc_tick;
-	auto&      graphics = m_context.GetGraphics();
+	auto& graphics = m_context.GetGraphics();
+	graphics.TrimImagePoolForSystemMemoryPressure();
 	const auto pressure = graphics.CanReportMemoryUsage()
 	                          ? Upscaler::BudgetPolicy::ClassifyPressure(
 	                                graphics.GetTotalMemoryBudget(),
