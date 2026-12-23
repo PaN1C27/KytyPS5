@@ -50149,6 +50149,203 @@ void CheckVodkaShaderOptPasses(VulkanHarness &vulkan) {
     run_select_gate_case("VodkaGuardExpensiveSelectsInv", 32u, true, false, {0u, 32u, 13u});
     run_select_gate_case("VodkaGuardExpensiveSelectsFence", 32u, false, true, {13u});
   }
+
+  // 11. ShareBranchCommonAlu: synthetic IR hoisting + safety invariants + live GPU dispatch.
+  {
+    struct ScopedShareEnv {
+      std::string old_value;
+      bool had_old = false;
+      explicit ScopedShareEnv(const char *val) {
+        if (const char *prev = std::getenv("KYTY_SHADER_SHARE_BRANCH_ALU"); prev != nullptr) {
+          had_old = true;
+          old_value = prev;
+        }
+        Set(val);
+      }
+      ~ScopedShareEnv() { Set(had_old ? old_value.c_str() : nullptr); }
+      static void Set(const char *val) {
+#if defined(_WIN32)
+        _putenv_s("KYTY_SHADER_SHARE_BRANCH_ALU", val != nullptr ? val : "");
+#else
+        if (val != nullptr) {
+          setenv("KYTY_SHADER_SHARE_BRANCH_ALU", val, 1);
+        } else {
+          unsetenv("KYTY_SHADER_SHARE_BRANCH_ALU");
+        }
+#endif
+      }
+    };
+
+    const auto build_synthetic_diamond = [] {
+      IR::Program prog;
+      prog.stage = ShaderType::Compute;
+      prog.wave_size = 32;
+      auto make_block = [&](u32 id) -> IR::Block * {
+        auto owner = std::make_unique<IR::Block>();
+        owner->id = id;
+        IR::Block *ptr = owner.get();
+        prog.block_storage.push_back(std::move(owner));
+        prog.blocks.push_back(ptr);
+        return ptr;
+      };
+      IR::Block *entry = make_block(0);
+      IR::Block *t_blk = make_block(1);
+      IR::Block *f_blk = make_block(2);
+      IR::Block *merge = make_block(3);
+
+      auto &a = entry->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(0u)});
+      auto &b = entry->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(1u)});
+      auto &cond = entry->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&a), IR::Value(0u)});
+      entry->SetCondition(IR::Value(&cond));
+      entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                           .true_block = t_blk,
+                           .false_block = f_blk,
+                           .merge_block = merge};
+      entry->AddBranch(t_blk);
+      entry->AddBranch(f_blk);
+
+      // True arm: shared 2-op chain + branch-local op + UDiv32 + post-barrier op.
+      auto &t1 = t_blk->AppendNewInst(IR::ValueOpcode::BitwiseXor32, {IR::Value(&a), IR::Value(&b)});
+      auto &t2 = t_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&t1), IR::Value(7u)});
+      auto &t_loc = t_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&a), IR::Value(1u)});
+      auto &t_dep = t_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&t_loc), IR::Value(5u)});
+      auto &t_div = t_blk->AppendNewInst(IR::ValueOpcode::UDiv32, {IR::Value(&a), IR::Value(&b)});
+      t_blk->AppendNewInst(IR::ValueOpcode::Barrier, {});
+      auto &t_post = t_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&a), IR::Value(99u)});
+      t_blk->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+      t_blk->AddBranch(merge);
+
+      // False arm: same 2-op chain with commutative operands reversed + negative cases.
+      auto &f1 = f_blk->AppendNewInst(IR::ValueOpcode::BitwiseXor32, {IR::Value(&b), IR::Value(&a)});
+      auto &f2 = f_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(7u), IR::Value(&f1)});
+      auto &f_loc = f_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&a), IR::Value(2u)});
+      auto &f_dep = f_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&f_loc), IR::Value(5u)});
+      auto &f_div = f_blk->AppendNewInst(IR::ValueOpcode::UDiv32, {IR::Value(&a), IR::Value(&b)});
+      f_blk->AppendNewInst(IR::ValueOpcode::Barrier, {});
+      auto &f_post = f_blk->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&a), IR::Value(99u)});
+      f_blk->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+      f_blk->AddBranch(merge);
+
+      auto &phi_chain = merge->AppendNewInst(IR::ValueOpcode::Phi, {},
+                                             static_cast<uint64_t>(IR::Type::U32));
+      phi_chain.AddPhiOperand(t_blk, IR::Value(&t2));
+      phi_chain.AddPhiOperand(f_blk, IR::Value(&f2));
+      auto &phi_dep = merge->AppendNewInst(IR::ValueOpcode::Phi, {},
+                                           static_cast<uint64_t>(IR::Type::U32));
+      phi_dep.AddPhiOperand(t_blk, IR::Value(&t_dep));
+      phi_dep.AddPhiOperand(f_blk, IR::Value(&f_dep));
+      auto &phi_div = merge->AppendNewInst(IR::ValueOpcode::Phi, {},
+                                           static_cast<uint64_t>(IR::Type::U32));
+      phi_div.AddPhiOperand(t_blk, IR::Value(&t_div));
+      phi_div.AddPhiOperand(f_blk, IR::Value(&f_div));
+      auto &phi_post = merge->AppendNewInst(IR::ValueOpcode::Phi, {},
+                                            static_cast<uint64_t>(IR::Type::U32));
+      phi_post.AddPhiOperand(t_blk, IR::Value(&t_post));
+      phi_post.AddPhiOperand(f_blk, IR::Value(&f_post));
+      merge->terminator = {.kind = CFG::TerminatorKind::Return};
+      return prog;
+    };
+
+    // Kill-switch KYTY_SHADER_SHARE_BRANCH_ALU=0 must disable hoisting.
+    {
+      ScopedShareEnv off("0");
+      auto prog = build_synthetic_diamond();
+      Require("VodkaShareBranchCommonAlu", "kill-switch disables pass",
+              !IR::ShareBranchCommonAlu(prog) && prog.blocks[0]->Instructions().size() == 4u &&
+                  prog.blocks[1]->Instructions().size() == 7u &&
+                  prog.blocks[2]->Instructions().size() == 7u,
+              "KYTY_SHADER_SHARE_BRANCH_ALU=0 did not disable ShareBranchCommonAlu");
+    }
+
+    // Default enabled: hoists 2-op commutative chain strictly before Reference, leaves negatives.
+    {
+      ScopedShareEnv on(nullptr);
+      auto prog = build_synthetic_diamond();
+      Require("VodkaShareBranchCommonAlu", "hoists 2-op chain",
+              IR::ShareBranchCommonAlu(prog),
+              "ShareBranchCommonAlu did not hoist shared branch ALU chain");
+      const auto &entry_insts = prog.blocks[0]->Instructions();
+      Require("VodkaShareBranchCommonAlu", "entry size and Reference last",
+              entry_insts.size() == 6u &&
+                  entry_insts.back().GetOpcode() == IR::ValueOpcode::Reference,
+              "hoisted instructions were not spliced strictly before parent's Reference");
+      Require("VodkaShareBranchCommonAlu", "negatives remain unhoisted",
+              prog.blocks[1]->Instructions().size() == 5u &&
+                  prog.blocks[2]->Instructions().size() == 5u,
+              "branch-local, UDiv32, or post-barrier instructions were unexpectedly hoisted");
+      // Verify phi_chain now points both incoming edges to the hoisted IAdd32 instruction.
+      const auto &phi_chain = prog.blocks[3]->Instructions().front();
+      Require("VodkaShareBranchCommonAlu", "phi operands unified to hoisted def",
+              phi_chain.Arg(0).Resolve() == phi_chain.Arg(1).Resolve() &&
+                  phi_chain.Arg(0).Resolve().TryInstruction() != nullptr &&
+                  phi_chain.Arg(0).Resolve().TryInstruction()->Parent() == prog.blocks[0],
+              "merge Phi did not point both incoming arms to hoisted parent instruction");
+    }
+
+    // Live GPU compute shader diamond: both arms compute shared (lane ^ 0x55) + 7 before diverging.
+    {
+      std::vector<u32> code;
+      code.push_back(EncodeSopc(0x06, 4, InlineU32(5))); // scc = (user_data[4] == 5)
+      const auto to_else = code.size();
+      code.push_back(0); // s_cbranch_scc0 else_blk
+      // True arm: v5 = (lane ^ 0x55) + 7 + 100
+      AppendVMovU32(&code, 6, 0x55u);
+      code.push_back(EncodeVop2(0x1d, 5, Vgpr(0), 6));       // v5 = lane ^ 0x55
+      code.push_back(EncodeVop2(0x25, 5, InlineU32(7), 5));  // v5 += 7
+      AppendVMovLiteral(&code, 7, 100u);
+      code.push_back(EncodeVop2(0x25, 5, Vgpr(7), 5));       // v5 += 100
+      const auto to_merge = code.size();
+      code.push_back(0); // s_branch merge
+      // False arm: v5 = (0x55 ^ lane) + 7 + 200
+      code[to_else] = EncodeSopp(0x04, static_cast<u32>(code.size() - to_else - 1));
+      AppendVMovU32(&code, 8, 0x55u);
+      code.push_back(EncodeVop2(0x1d, 5, Vgpr(8), 0));       // v5 = 0x55 ^ lane (reversed order!)
+      code.push_back(EncodeVop2(0x25, 5, InlineU32(7), 5));  // v5 += 7
+      AppendVMovLiteral(&code, 9, 200u);
+      code.push_back(EncodeVop2(0x25, 5, Vgpr(9), 5));       // v5 += 200
+      code[to_merge] = EncodeSopp(0x02, static_cast<u32>(code.size() - to_merge - 1));
+      AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, 0);
+      AppendEnd(&code);
+
+      TestCase test;
+      test.name = "VodkaShareBranchCommonAluGpu";
+      test.code = std::move(code);
+      test.initial.resize(32, 0);
+      test.has_user_data = true;
+      test.user_data = MakeNativeUserData(nullptr);
+      test.compute_info.threads_num[0] = 32;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+      test.compute_info.wave_size = 32;
+      test.compute_info.thread_ids_num = 1;
+      test.has_compute_info = true;
+
+      std::string spv_off, ir_off, spv_on, ir_on;
+      {
+        ScopedShareEnv off("0");
+        compile_and_disasm(test, vulkan.SubgroupSize(), spv_off, ir_off);
+      }
+      {
+        ScopedShareEnv on(nullptr);
+        compile_and_disasm(test, vulkan.SubgroupSize(), spv_on, ir_on);
+      }
+      const auto xors_off = CountText(spv_off, "OpBitwiseXor");
+      const auto xors_on = CountText(spv_on, "OpBitwiseXor");
+      Require(test.name, "SPIR-V OpBitwiseXor deduplicated across branch arms",
+              xors_off == 2u && xors_on == 1u,
+              "expected OpBitwiseXor count to drop from 2 to 1, got off=" +
+                  std::to_string(xors_off) + " on=" + std::to_string(xors_on));
+
+      for (const u32 branch_sel : {5u, 0u}) {
+        test.user_data[4] = branch_sel;
+        test.expected.clear();
+        for (u32 lane = 0; lane < 32u; ++lane) {
+          test.expected.push_back(((lane ^ 0x55u) + 7u) + (branch_sel == 5u ? 100u : 200u));
+        }
+        RunCase(&vulkan, test);
+      }
+      std::printf("[compute] %-32s ok\n", test.name);
+    }
+  }
 }
 
 void CheckNonCoherentBufferStoreOmitsVolatile(VulkanHarness &vulkan) {

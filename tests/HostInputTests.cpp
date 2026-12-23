@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <string>
 #include <vector>
 
 namespace {
@@ -19,6 +21,49 @@ uint32_t              guest_buttons = 0;
 bool                  guest_touch   = false;
 Uint64                now           = 1000;
 Sint32                wait_timeout  = 0;
+
+SDL_Window*           fake_focused_window      = nullptr;
+SDL_WindowID          fake_window_id           = 7;
+bool                  fake_relative_mode       = false;
+int                   fake_relative_mode_calls = 0;
+int                   fake_relative_state_calls = 0;
+float                 fake_rel_x               = 0.0f;
+float                 fake_rel_y               = 0.0f;
+std::deque<SDL_Event> fake_event_queue;
+
+struct ScopedEnv {
+	std::string name;
+	std::string old_value;
+	bool        had_old = false;
+
+	ScopedEnv(const char* key, const char* value): name(key) {
+		if (const char* prev = std::getenv(key); prev != nullptr) {
+			had_old   = true;
+			old_value = prev;
+		}
+		Set(value);
+	}
+	~ScopedEnv() {
+		if (had_old) {
+			Set(old_value.c_str());
+		} else {
+			Set(nullptr);
+		}
+	}
+
+private:
+	void Set(const char* value) const {
+#if defined(_WIN32)
+		_putenv_s(name.c_str(), value != nullptr ? value : "");
+#else
+		if (value != nullptr) {
+			setenv(name.c_str(), value, 1);
+		} else {
+			unsetenv(name.c_str());
+		}
+#endif
+	}
+};
 
 struct Touch {
 	bool  down;
@@ -41,8 +86,15 @@ Sint16 GetGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
 Uint64 GetTicks() {
 	return now;
 }
-bool WaitEventTimeout(SDL_Event*, Sint32 timeout) {
+bool WaitEventTimeout(SDL_Event* out, Sint32 timeout) {
 	wait_timeout = timeout;
+	if (!fake_event_queue.empty()) {
+		if (out != nullptr) {
+			*out = fake_event_queue.front();
+		}
+		fake_event_queue.pop_front();
+		return true;
+	}
 	return false;
 }
 bool HideCursor() {
@@ -55,15 +107,66 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 	*x = *y = 0.0f;
 	return 0;
 }
+SDL_Window* GetKeyboardFocus() {
+	return fake_focused_window;
+}
+SDL_WindowID GetWindowID(SDL_Window* window) {
+	return window != nullptr ? fake_window_id : 0;
+}
+bool SetWindowRelativeMouseMode(SDL_Window*, bool enabled) {
+	fake_relative_mode = enabled;
+	++fake_relative_mode_calls;
+	return true;
+}
+SDL_MouseButtonFlags GetRelativeMouseState(float* x, float* y) {
+	++fake_relative_state_calls;
+	if (x != nullptr) {
+		*x = fake_rel_x;
+	}
+	if (y != nullptr) {
+		*y = fake_rel_y;
+	}
+	fake_rel_x = 0.0f;
+	fake_rel_y = 0.0f;
+	return 0;
+}
+int PeepEvents(SDL_Event* events, int numevents, SDL_EventAction action, Uint32 minType,
+               Uint32 maxType) {
+	if (action != SDL_GETEVENT || events == nullptr || numevents <= 0) {
+		return 0;
+	}
+	int copied = 0;
+	for (auto it = fake_event_queue.begin(); it != fake_event_queue.end() && copied < numevents;) {
+		if (it->type >= minType && it->type <= maxType) {
+			events[copied++] = *it;
+			it               = fake_event_queue.erase(it);
+		} else {
+			++it;
+		}
+	}
+	return copied;
+}
+bool PushEvent(SDL_Event* event) {
+	if (event != nullptr) {
+		fake_event_queue.push_back(*event);
+	}
+	return true;
+}
 } // namespace Fake
 
-#define SDL_GetGamepadFromID Fake::GetGamepadFromID
-#define SDL_GetGamepadAxis   Fake::GetGamepadAxis
-#define SDL_GetTicks         Fake::GetTicks
-#define SDL_WaitEventTimeout Fake::WaitEventTimeout
-#define SDL_HideCursor       Fake::HideCursor
-#define SDL_ShowCursor       Fake::ShowCursor
-#define SDL_GetMouseState    Fake::GetMouseState
+#define SDL_GetGamepadFromID           Fake::GetGamepadFromID
+#define SDL_GetGamepadAxis             Fake::GetGamepadAxis
+#define SDL_GetTicks                   Fake::GetTicks
+#define SDL_WaitEventTimeout           Fake::WaitEventTimeout
+#define SDL_HideCursor                 Fake::HideCursor
+#define SDL_ShowCursor                 Fake::ShowCursor
+#define SDL_GetMouseState              Fake::GetMouseState
+#define SDL_GetKeyboardFocus           Fake::GetKeyboardFocus
+#define SDL_GetWindowID                Fake::GetWindowID
+#define SDL_SetWindowRelativeMouseMode Fake::SetWindowRelativeMouseMode
+#define SDL_GetRelativeMouseState      Fake::GetRelativeMouseState
+#define SDL_PeepEvents                 Fake::PeepEvents
+#define SDL_PushEvent                  Fake::PushEvent
 #include "graphics/presentation/window/hostInput.cpp"
 #undef SDL_GetGamepadFromID
 #undef SDL_GetGamepadAxis
@@ -72,6 +175,12 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #undef SDL_HideCursor
 #undef SDL_ShowCursor
 #undef SDL_GetMouseState
+#undef SDL_GetKeyboardFocus
+#undef SDL_GetWindowID
+#undef SDL_SetWindowRelativeMouseMode
+#undef SDL_GetRelativeMouseState
+#undef SDL_PeepEvents
+#undef SDL_PushEvent
 
 namespace Libs::Controller {
 void SetButton(int id, uint32_t button, bool down) {
@@ -333,6 +442,110 @@ void TestDisabledMappingTabs() {
 	          mapped.PadControl(south) == ControlFromName("Circle"),
 	      "explicit mappings no longer override defaults");
 }
+
+void TestFocusRecoveryAndRawMouseBatching() {
+	auto* fake_window          = reinterpret_cast<SDL_Window*>(static_cast<uintptr_t>(0x1000));
+	fake_focused_window        = fake_window;
+	fake_window_id             = 42;
+	fake_relative_mode         = false;
+	fake_relative_mode_calls   = 0;
+	fake_relative_state_calls  = 0;
+	fake_rel_x                 = 0.0f;
+	fake_rel_y                 = 0.0f;
+	fake_event_queue.clear();
+	now = 2000;
+
+	HostInputInit(fake_window);
+	HostInputToggleMouseToJoystick();
+	Check(g_mouse.enabled && fake_relative_mode && fake_relative_mode_calls == 1,
+	      "mouse-to-joystick did not enable relative mouse mode");
+
+	// Simulate Alt-Tab focus loss followed by focus regain.
+	SDL_Event lost {};
+	lost.type            = SDL_EVENT_WINDOW_FOCUS_LOST;
+	lost.window.windowID = fake_window_id;
+	fake_event_queue.push_back(lost);
+	SDL_Event out {};
+	Check(HostInputWaitEvent(&out, 1000) && out.type == SDL_EVENT_WINDOW_FOCUS_LOST,
+	      "did not dequeue focus lost event");
+	Check(g_mouse.next_poll == 0, "focus lost did not clear mouse next_poll");
+
+	fake_relative_mode = false;
+	fake_rel_x         = 99.0f;
+	fake_rel_y         = -55.0f;
+	const int prev_rel_calls   = fake_relative_mode_calls;
+	const int prev_state_calls = fake_relative_state_calls;
+	now                        = 2500;
+	SDL_Event gained {};
+	gained.type            = SDL_EVENT_WINDOW_FOCUS_GAINED;
+	gained.window.windowID = fake_window_id;
+	fake_event_queue.push_back(gained);
+	Check(HostInputWaitEvent(&out, 1000) && out.type == SDL_EVENT_WINDOW_FOCUS_GAINED,
+	      "did not dequeue focus gained event");
+	Check(fake_relative_mode && fake_relative_mode_calls == prev_rel_calls + 1,
+	      "focus regain did not re-assert relative mouse mode");
+	Check(fake_relative_state_calls > prev_state_calls && fake_rel_x == 0.0f && fake_rel_y == 0.0f,
+	      "focus regain did not flush stale relative mouse delta");
+	Check(g_mouse.next_poll == now + MOUSE_POLL_INTERVAL_MS,
+	      "focus regain did not re-arm mouse poll timer");
+
+	// Raw mouse batching is OFF by default.
+	{
+		ScopedEnv off_env("KYTY_MOUSE_RAW_BATCH", nullptr);
+		fake_event_queue.clear();
+		SDL_Event m1 {};
+		m1.type            = SDL_EVENT_MOUSE_MOTION;
+		m1.motion.windowID = fake_window_id;
+		m1.motion.which    = 1;
+		m1.motion.xrel     = 3.0f;
+		m1.motion.yrel     = -2.0f;
+		SDL_Event m2       = m1;
+		m2.motion.xrel     = 4.0f;
+		m2.motion.yrel     = 5.0f;
+		fake_event_queue.push_back(m1);
+		fake_event_queue.push_back(m2);
+		Check(HostInputWaitEvent(&out, 1000) && Near(out.motion.xrel, 3.0f) &&
+		          Near(out.motion.yrel, -2.0f) && fake_event_queue.size() == 1u,
+		      "raw mouse batching ran even when KYTY_MOUSE_RAW_BATCH was unset");
+	}
+
+	// With KYTY_MOUSE_RAW_BATCH=1, queued motion events for the same window/device coalesce,
+	// while events from another device are preserved in the queue.
+	{
+		ScopedEnv on_env("KYTY_MOUSE_RAW_BATCH", "1");
+		fake_event_queue.clear();
+		SDL_Event m1 {};
+		m1.type             = SDL_EVENT_MOUSE_MOTION;
+		m1.motion.windowID  = fake_window_id;
+		m1.motion.which     = 1;
+		m1.motion.x         = 10.0f;
+		m1.motion.y         = 20.0f;
+		m1.motion.xrel      = 3.0f;
+		m1.motion.yrel      = -2.0f;
+		m1.motion.timestamp = 100;
+		SDL_Event m2        = m1;
+		m2.motion.x         = 14.0f;
+		m2.motion.y         = 25.0f;
+		m2.motion.xrel      = 4.0f;
+		m2.motion.yrel      = 5.0f;
+		m2.motion.timestamp = 105;
+		SDL_Event other_dev = m1;
+		other_dev.motion.which = 2;
+		other_dev.motion.xrel  = 11.0f;
+		fake_event_queue.push_back(m1);
+		fake_event_queue.push_back(m2);
+		fake_event_queue.push_back(other_dev);
+		Check(HostInputWaitEvent(&out, 1000) && Near(out.motion.xrel, 7.0f) &&
+		          Near(out.motion.yrel, 3.0f) && Near(out.motion.x, 14.0f) &&
+		          Near(out.motion.y, 25.0f) && out.motion.timestamp == 105 &&
+		          fake_event_queue.size() == 1u && fake_event_queue.front().motion.which == 2,
+		      "KYTY_MOUSE_RAW_BATCH=1 did not coalesce matching motion deltas cleanly");
+	}
+
+	HostInputShutdown();
+	fake_focused_window = nullptr;
+	fake_event_queue.clear();
+}
 } // namespace
 
 int main() {
@@ -355,6 +568,7 @@ int main() {
 	TestTouchPadSwipes();
 	TestMouseTouchPadDrawingDoesNotClick();
 	TestKeyboardTouchPadDrawingCurve();
+	TestFocusRecoveryAndRawMouseBatching();
 	TestDisabledMappingTabs();
 	Config::Shutdown();
 	return 0;
