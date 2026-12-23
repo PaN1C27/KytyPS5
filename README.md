@@ -1,30 +1,62 @@
 # KytyPS5
 
-[![Build KytyPS5 (Windows)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Windows%29&label=Build%20KytyPS5%20%28Windows%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
-[![Build KytyPS5 (Linux)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Linux%29&label=Build%20KytyPS5%20%28Linux%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
-[![Build KytyPS5 (macOS)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28macOS%29&label=Build%20KytyPS5%20%28macOS%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20x86__64-0078D4.svg)](#system-requirements)
 [![Status](https://img.shields.io/badge/status-active%20development-orange.svg)](#current-status)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
-**[Weekly updates](https://github.com/KytyPS5/KytyPS5/discussions/862)** — game progress, recent fixes, and ongoing development.
+This repository is a performance- and feature-focused fork of
+**[KytyPS5](https://github.com/KytyPS5/KytyPS5)**, a free and open-source PlayStation 5
+translation layer written in C++ for Windows and Linux, with experimental macOS support,
+originally based on a heavily modified version of [Kyty](https://github.com/InoriRus/Kyty).
+The project is in active development, and behavior can change significantly between builds.
 
-**[Development on Discord](https://discord.gg/UNrkMqGaBg)** — KytyPS5 development.
-
-KytyPS5 is a free and open-source PlayStation 5 translation layer written in C++ for Windows
-and Linux, with experimental macOS support. It is based on a heavily modified version of
-[Kyty](https://github.com/InoriRus/Kyty). The project is in active development, and behavior
-can change significantly between builds.
+**Upstream resources:** [KytyPS5/KytyPS5](https://github.com/KytyPS5/KytyPS5) ·
+[Weekly updates](https://github.com/KytyPS5/KytyPS5/discussions/862) ·
+[Development on Discord](https://discord.gg/UNrkMqGaBg) ·
+[Compatibility List](https://kytyps5.github.io/compatibility)
 
 > [!IMPORTANT]
 > KytyPS5 is not affiliated with Sony Interactive Entertainment or PlayStation. The project does
 > not distribute games or copyrighted system software. Use only game files that you have obtained
 > legally.
 
+## Fork Highlights
+
+Building on upstream KytyPS5, this fork focuses on GPU/CPU performance, ray tracing, shader
+recompilation, and frame-pacing improvements:
+
+- **Native hardware ray tracing by default:** lowers Format 10 Trinity BVH8 traversal to
+  `VK_KHR_ray_query`, with `SkipAABBs` primitive culling, inline BVH reshape lifetime handling,
+  and async static BLAS compaction with reader-pinned safety and Blackwell-safe defaults
+  (disable with `--no-native-rt`).
+- **Shader recompiler & tessellation:** supports native merged `kHs` tessellation with live
+  LS-to-HS register handoff and GPU indirect tessellation draws; adds dominator-tree FACTS,
+  pure-ALU GVN/CSE, known-bits/range folding, branch-common ALU sharing, expensive-select gating,
+  subgroup scan/reduction wave-op lowering, contiguous buffer load widening, non-denorm
+  propagation, dispatch-uniform `NonUniform` elimination, multi-wave `wave64_workgroup` lowering
+  with double-buffered LDS, and source-hashed shader cache stamps.
+- **Renderer, synchronization & memory tracking:** coalesces Vulkan Synchronization2 barriers,
+  replaces per-dispatch global barriers with PM4 compute sync, batches indirect compute
+  dispatches, eliminates steady-state `VkImage` allocations, offloads Vulkan/VMA handle
+  destruction to a background release queue, caches VMA heap budgets, and accelerates guest
+  memory tracking with `RegionEpochs`, `CleanSpanCache`, AVX2 diff writeback, proactive async
+  readbacks, hot-page unguarding, clean sub-page x64 instruction emulation, sharded image-layout
+  caching, and CPU mip-0 detiling.
+- **Low latency, frame pacing & image quality:** integrates NVIDIA Reflex (`VK_NV_low_latency2`
+  and `VK_KHR_present_id`) with adaptive CPU-bound sleep pacing, automatic NVIDIA DRS
+  shader-heap profile configuration on Windows, an absolute-deadline frame pacer with optional
+  adaptive inter-flip smoothing, PSSR linear-HDR RCAS/CAS sharpening, automatic DLSS preset
+  selection with bounded upscaler backoff, and selective 16x anisotropic filtering.
+- **Runtime, I/O, input & build optimizations:** enables ThinLTO by default in Release builds and
+  adds LLVM PGO support (`scripts/build_pgo.ps1`), lock-free parallel `pread`/`ReadAt`, Windows
+  scheduling/MMCSS and hybrid-core tuning, SEH-guarded pipeline compilation with RAM-throttled
+  warmup, async logging and stall watchdogs, Qt6-safe launcher DLL hardening, and virtual
+  keyboard/diagonal touchpad controls with raw mouse batching and focus recovery.
+
 ## Current Status
 
-Development is currently focused on expanding game compatibility and improving boot reliability.
-External low-level emulation modules are neither required nor planned.
+Development is focused on expanding game compatibility, boot reliability, and steady-state
+performance. External low-level emulation modules are neither required nor planned.
 
 Windows and Linux are the primary target platforms and receive the most testing.
 
@@ -32,18 +64,19 @@ macOS support is experimental. The emulator is built for x86-64 and runs on Appl
 Rosetta 2, with Vulkan provided by MoltenVK. A small number of titles have been verified in-game
 on Apple Silicon hardware; see [Building on macOS](#building-on-macos).
 
-Community game test results are available in the
-[KytyPS5 Compatibility List](https://kytyps5.github.io/compatibility).
-
-## Bugs and Issues
-
-Compatibility, stability, and performance can vary between versions. You may encounter crashes
-or graphical glitches, so please include the version you tested when reporting an issue.
+Compatibility, stability, and performance can vary between builds. General upstream game test
+results are tracked in the upstream
+[KytyPS5 Compatibility List](https://kytyps5.github.io/compatibility) (results in this fork may
+differ from upstream builds).
 
 ## Screenshots
 
 <table align="center">
   <tr>
+    <td align="center">
+      <strong>Ghost of Yōtei</strong><br>
+      <img src="docs/screenshots/ps5-09.png" width="300" alt="Ghost of Yōtei running in KytyPS5">
+    </td>
     <td align="center">
       <strong>Cyberpunk 2077</strong><br>
       <img src="docs/screenshots/ps5-07.png" width="300" alt="Cyberpunk 2077 running in KytyPS5">
@@ -62,18 +95,16 @@ or graphical glitches, so please include the version you tested when reporting a
       <strong>Saros</strong><br>
       <img src="docs/screenshots/ps5-03.png" width="300" alt="Saros running in KytyPS5">
     </td>
-  </tr>
-  <tr>
     <td align="center">
       <strong>Neptunia ReVerse</strong><br>
       <img src="docs/screenshots/ps5-04.png" width="300" alt="Neptunia ReVerse running in KytyPS5">
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <strong>SILENT HILL: The Short Message</strong><br>
       <img src="docs/screenshots/ps5-05.png" width="300" alt="SILENT HILL: The Short Message running in KytyPS5">
     </td>
-  </tr>
-  <tr>
     <td align="center">
       <strong>Demon's Souls</strong><br>
       <img src="docs/screenshots/ps5-02.png" width="300" alt="Demon's Souls running in KytyPS5">
@@ -86,46 +117,6 @@ or graphical glitches, so please include the version you tested when reporting a
 </table>
 
 <p align="center"><em>And many more...</em></p>
-
-## Notable Forks
-
-These community forks bring KytyPS5 to other platforms.
-
-- [Cosmo/KytyPS5](https://github.com/Cosmo/KytyPS5) — Xbox Series X: Direct3D 12 renderer, sleek
-  controller-first interface, and local multiplayer for up to four players.
-
-## Contributing
-
-Testing games and submitting detailed bug reports are useful ways to contribute. Search existing
-issues first, then use the **Game Emulation Status Report** template and attach the complete log file.
-
-**Pull requests for general fixes, architectural changes, or refactoring that do not address a concrete bug or launch problem in a specific game will be automatically closed.**
-
-**Large, unfocused commits or pull requests that bundle unrelated changes without a clear purpose or game-related benefit will also be automatically closed.**
-
-Keep each PR focused. Name the affected game, describe the exact problem, and provide evidence showing what the change fixes.
-
-Windows and Linux are the primary target platforms, so changes to shared code should not
-introduce regressions on either platform. Changes confined to a platform's own code paths
-only need to build on that platform. Because KytyPS5 is still evolving quickly, consider
-opening an issue before starting a large change.
-
-### Formatting
-
-Set up the clang-format hook after cloning.
-
-Install `pre-commit` using the method appropriate for your platform:
-
-- **Arch Linux / CachyOS:** `sudo pacman -S pre-commit`
-- **Other Linux / macOS / Windows:** `python -m pip install pre-commit`
-
-Then install the Git hook:
-
-```bash
-python -m pre_commit install --install-hooks
-```
-
-It formats staged `.cpp`, `.h`, and `.inc` files in `src`.
 
 ## Developer Information
 
@@ -143,6 +134,23 @@ Important areas of the codebase:
 
 The renderer targets Vulkan 1.3. Keep shader changes aligned with both the RDNA 2 ISA semantics and
 the Vulkan/SPIR-V validation rules.
+
+### Formatting
+
+Set up the clang-format hook after cloning.
+
+Install `pre-commit` using the method appropriate for your platform:
+
+- **Arch Linux / CachyOS:** `sudo pacman -S pre-commit`
+- **Other Linux / macOS / Windows:** `python -m pip install pre-commit`
+
+Then install the Git hook:
+
+```bash
+python -m pre_commit install --install-hooks
+```
+
+It formats staged `.cpp`, `.h`, and `.inc` files in `src`.
 
 ## Building
 
@@ -303,7 +311,7 @@ if its other system libraries are compatible with the container build.
 
 macOS builds target x86-64 and run under Rosetta 2 on Apple Silicon, so the PS5's x86-64 game
 code executes through the same translation layer as the emulator itself. Prebuilt archives are
-attached to releases; the steps below are for building from source.
+attached to upstream releases; the steps below are for building from source.
 
 Requirements:
 
@@ -342,7 +350,23 @@ codesign --force --sign - _Build/macos/install/KytyPS5.app/Contents/Frameworks/l
 codesign --force --sign - _Build/macos/install/KytyPS5.app
 ```
 
-Release archives already include a signed `libMoltenVK.dylib` (both flat and inside the bundle).
+### Link-Time Optimization (ThinLTO) and PGO
+
+`Release` and `RelWithDebInfo` builds enable ThinLTO with LLD caching by default
+(`-DKYTY_ENABLE_LTO=ON`). Pass `-DKYTY_ENABLE_LTO=OFF` to disable it.
+
+LLVM Profile-Guided Optimization is supported via `-DKYTY_PGO_MODE=OFF|GENERATE|USE` and
+`-DKYTY_PGO_PROFILE_PATH=<path>`. On Windows with `clang-cl` and `llvm-profdata`,
+[`scripts/build_pgo.ps1`](scripts/build_pgo.ps1) automates the workflow:
+
+```powershell
+.\scripts\build_pgo.ps1 -Mode Generate
+# Run the instrumented build with LLVM_PROFILE_FILE pointing to the raw profile directory, then:
+.\scripts\build_pgo.ps1 -Mode Merge
+.\scripts\build_pgo.ps1 -Mode Use
+```
+
+Use `-Mode Verify` to run an end-to-end PGO smoke test against a unit-test target.
 
 ### Regression tests
 
@@ -395,13 +419,7 @@ folders recursively for game directories containing `eboot.bin` and ZArchive (`.
 whose archive root contains `eboot.bin`. Select a detected game and run it from the game list.
 ZArchive dumps are mounted read-only and streamed directly; they do not need to be extracted first.
 
-Official release builds include a built-in updater. Leave **Check for updates on startup** enabled,
-or click **Check for updates**, then choose **Install Update**. The launcher downloads the package
-for your platform from GitHub, checks its SHA-256 checksum, and restarts after installation. Close
-any running games first. Settings, saves, patches, and other files outside the release package are
-preserved; replacement failures restore the previous files. The installation folder must be writable.
-If a package cannot be installed automatically, the updater offers the GitHub release page.
-Source builds and builds from forks do not replace themselves with official releases.
+Source builds and builds from forks do not self-update from upstream official releases.
 
 The emulator can also be started directly with a legally obtained game directory, ELF file, or
 ZArchive dump:
@@ -429,19 +447,21 @@ To override the Vulkan loader, set `SDL_VULKAN_LIBRARY`:
 SDL_VULKAN_LIBRARY=/path/to/libMoltenVK.dylib ./kyty_emulator --game "/games/ExampleGame"
 ```
 
-Run `kyty_emulator --help` to see the available graphics, logging, validation, profiling, and
+### Fork CLI Options
+
+In addition to upstream options, this fork adds or changes:
+
+- `--low-latency <Off|On|Boost>` — NVIDIA Reflex (`VK_NV_low_latency2`) mode. Default: `On`.
+- `--no-nv-profile` — Skip configuring the NVIDIA shader-heap DRS profile on Windows.
+- `--no-native-rt` — Disable native GPU ray tracing (enabled by default in this fork).
+- `--fps-cap <0|15-360>` — Optional presentation frame-rate cap (`0` = off). Default: `0`.
+- `--smooth-frame-pacing` — Enable adaptive inter-flip smoothing for uneven CPU-bound frame pacing. Default: off.
+- `--pssr-sharpness <0.0-1.0>` — Optional linear-HDR PSSR sharpening strength (`0` = off). Default: `0`.
+- `--pssr-sharpen-mode <Rcas|Cas>` — PSSR sharpening filter. Default: `Rcas`.
+- `--aniso-16` — Force 16x anisotropic filtering on non-compare anisotropic samplers. Default: off.
+
+Run `kyty_emulator --help` to see all available graphics, logging, validation, profiling, and
 debugging options.
-
-### AI Use
-
-AI tools may be used for research, reverse engineering, and development assistance. Contributors
-must fully understand, review, and test all code they submit and remain responsible for its
-correctness. Repository communication, including pull-request descriptions, code comments, and
-issue comments, must come from the human contributor rather than an autonomous AI agent.
-
-Pull requests that include AI-assisted or AI-generated work should disclose the scope of the AI
-involvement and describe the human review and testing performed before submission. Unverified or
-untested generated changes may be closed without review.
 
 ## License
 
@@ -455,8 +475,11 @@ licenses included with those components.
 
 ## Special Thanks
 
-- [InoriRus/Kyty](https://github.com/InoriRus/Kyty) — KytyPS5 is based on a heavily modified version
-  of the original Kyty project.
+- [KytyPS5/KytyPS5](https://github.com/KytyPS5/KytyPS5) — upstream PlayStation 5 translation layer
+  that this fork is built on.
+- [InoriRus/Kyty](https://github.com/InoriRus/Kyty) — original Kyty project that KytyPS5 is based
+  on.
 - [shadps4-emu/shadPS4](https://github.com/shadps4-emu/shadPS4) — reference for understanding PS4
-  memory behavior, GPU resource aliasing, cache coherency,
-  and the AVPlayer implementation.
+  memory behavior, GPU resource aliasing, cache coherency, and the AVPlayer implementation.
+- **VODKA** — inspiration for clean-room shader recompiler, ray tracing, barrier coalescing,
+  latency, and runtime performance optimizations adopted in this fork.
