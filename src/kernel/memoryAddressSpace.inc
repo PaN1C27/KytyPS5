@@ -46,8 +46,24 @@ public:
 			     "this up front, so the paging file is usually what needs to be larger.\n",
 			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
 		}
+		// Keep the host-only writable direct-memory alias in [3 TiB, kExtendedMemoryBase) so
+		// both the remaining 40-bit VA headroom (< 1 TiB, above HOST_USER_MAX) for Vulkan/CUDA
+		// interop drivers (e.g. VK_NVX_binary_import / NVIDIA NGX DLSS) and libDbgAsan's shadow
+		// range [1 TiB, 2.0625 TiB) stay untouched.
+		constexpr uint64_t       kBackingAliasLowestAddress = 0x030000000000ull;
+		MEM_ADDRESS_REQUIREMENTS addr_req {};
+		addr_req.LowestStartingAddress = reinterpret_cast<PVOID>(kBackingAliasLowestAddress);
+		addr_req.HighestEndingAddress  = reinterpret_cast<PVOID>(kExtendedMemoryBase - 1u);
+		MEM_EXTENDED_PARAMETER ext_param {};
+		ext_param.Type    = MemExtendedParameterAddressRequirements;
+		ext_param.Pointer = &addr_req;
 		m_backing_base = static_cast<uint8_t*>(
-		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
+		    MapViewOfFile3(m_handle, GetCurrentProcess(), nullptr, 0, m_size, 0, PAGE_READWRITE,
+		                   &ext_param, 1));
+		if (m_backing_base == nullptr) {
+			m_backing_base = static_cast<uint8_t*>(
+			    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
+		}
 		if (m_backing_base == nullptr) {
 			EXIT("direct-memory backing: writable alias failed: 0x%08" PRIx32 "\n",
 			     static_cast<uint32_t>(GetLastError()));

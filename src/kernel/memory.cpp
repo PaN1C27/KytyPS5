@@ -2813,6 +2813,10 @@ uint64_t TestGuestBackingSize() {
 bool TestWindowsBackingViewModes() {
 	constexpr uint64_t size = 0x10000;
 	GuestBackingStore backing(size);
+	if (backing.GetBackingBase() < 0x030000000000ull ||
+	    backing.GetBackingBase() + size > kExtendedMemoryBase) {
+		return false;
+	}
 	void* placeholder = VirtualAlloc2(GetCurrentProcess(), nullptr, size,
 	                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
 	                                  nullptr, 0);
