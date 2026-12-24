@@ -674,6 +674,7 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		if (budget_reached) {
 			break;
 		}
+		m_scheduler.Context().DrainInflightSubpageWritesForRange(run_begin, run_end - run_begin);
 		{
 			std::shared_lock lock(m_gpu_modified_mutex);
 			if (!m_gpu_modified_ranges.Intersects(run_begin, run_end - run_begin)) {
@@ -784,6 +785,13 @@ bool BufferCache::WriteBackRunsAsync(std::span<const std::pair<uint64_t, uint64_
 		std::scoped_lock lock(m_write_back_mutex);
 		m_write_backs.push_back({wb_id, tick, min_address, max_end, watched_ranges});
 		m_pending_write_backs.fetch_add(1, std::memory_order_release);
+	}
+	if (m_scheduler.Context().HasInflightSubpageWritesForRanges(watched_ranges)) {
+		std::scoped_lock lock(m_write_back_mutex);
+		EXIT_IF(m_write_backs.empty() || m_write_backs.back().id != wb_id);
+		m_write_backs.pop_back();
+		m_pending_write_backs.fetch_sub(1, std::memory_order_release);
+		return false;
 	}
 	{
 		std::unique_lock lock(m_gpu_modified_mutex);
@@ -940,6 +948,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			}
 			if (IsRegionGpuModified(start, end - start) &&
 			    DownloadBufferMemory<false>(buffer, start, end - start)) {
+				m_scheduler.Context().DrainInflightSubpageWritesForRange(start, end - start);
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
 		}
@@ -971,6 +980,7 @@ void BufferCache::ReadMemoryExactPages(uint64_t vaddr, uint64_t size) {
 		if (IsRegionGpuModified(start, end - start)) {
 			RecordHotReadbackRange(start, end - start);
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
+				m_scheduler.Context().DrainInflightSubpageWritesForRange(start, end - start);
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
 		}

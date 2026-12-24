@@ -560,6 +560,117 @@ KYTY_CP_OP_PARSER(CpOpSetPredication) {
 	return payload_dw;
 }
 
+template <typename T>
+static T CondExecWaitRegMemReadValue(const uint32_t* buffer) {
+	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
+	if constexpr (sizeof(T) == sizeof(uint32_t)) {
+		return buffer[0];
+	} else {
+		return buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u);
+	}
+}
+
+template <typename T>
+static uint32_t CondExecWaitRegMemWaitOp(uint32_t control) {
+	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
+	if constexpr (sizeof(T) == sizeof(uint32_t)) {
+		return ((control >> 8u) & 0x3u) | ((control >> 4u) & 0xcu);
+	} else {
+		return ((control >> 8u) & 0x1u) | ((control >> 5u) & 0x6u);
+	}
+}
+
+static bool IsTaggedDriverUserdata(uint32_t word) {
+	switch (word & 0xff000000u) {
+		case Pm4::USERDATA_TAG_FLIP:
+		case Pm4::USERDATA_TAG_WAIT_FLIP_DONE:
+		case Pm4::USERDATA_TAG_WORKLOAD_ACTIVE:
+		case Pm4::USERDATA_TAG_WORKLOAD_COMPLETE:
+		case Pm4::USERDATA_TAG_RESET_QUEUE: return true;
+		default: return false;
+	}
+}
+
+static bool IsProvablyNoOpCondExecBody(const CommandProcessor& cp, const uint32_t* body,
+                                       uint32_t exec_count) {
+	uint32_t pos = 0;
+	while (pos < exec_count) {
+		const uint32_t hdr  = body[pos];
+		const uint32_t type = hdr >> 30u;
+		if (type == 2u) {
+			++pos;
+			continue;
+		}
+		if (type != 3u) {
+			return false;
+		}
+		const uint32_t op   = (hdr >> 8u) & 0xffu;
+		const uint32_t step = Pm4::PacketSizeDw(hdr);
+		if (step == 0u || pos + step > exec_count) {
+			return false;
+		}
+		const uint32_t* payload = body + pos + 1u;
+		switch (op) {
+			case Pm4::IT_NOP: break;
+			case Pm4::IT_SET_UCONFIG_REG: {
+				if (step < 2u) {
+					return false;
+				}
+				if (payload[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+					if (step < 3u) {
+						return false;
+					}
+					if ((KYTY_PM4_R(hdr) == 1u || cp.IsAsyncComputeQueue()) &&
+					    IsTaggedDriverUserdata(payload[1])) {
+						return false;
+					}
+					if (!Agc::AgcIsInternalDataPacket(hdr, payload)) {
+						return false;
+					}
+				} else if (NormalizeRegisterOffset(payload[0]) != Pm4::UC_NOP) {
+					return false;
+				}
+				break;
+			}
+			case Pm4::IT_WAIT_REG_MEM: {
+				if (KYTY_PM4_R(hdr) != 0u || step != 7u || (payload[0] & 0x10u) == 0u) {
+					return false;
+				}
+				const uint32_t ctrl = payload[0];
+				const uint64_t wait_addr =
+				    (payload[1] & ~3u) | (static_cast<uint64_t>(payload[2] & 0x3ffffu) << 32u);
+				const uint32_t ref     = CondExecWaitRegMemReadValue<uint32_t>(payload + 3u);
+				const uint32_t mask    = CondExecWaitRegMemReadValue<uint32_t>(payload + 4u);
+				const uint32_t wait_op = CondExecWaitRegMemWaitOp<uint32_t>(ctrl);
+				if (!cp.IsWaitRegMemAlreadySatisfied<uint32_t>(ctrl & 0x7u, wait_addr, ref, mask,
+				                                               wait_op)) {
+					return false;
+				}
+				break;
+			}
+			case Pm4::IT_WAIT_REG_MEM_64: {
+				if (KYTY_PM4_R(hdr) != 0u || step != 9u || (payload[0] & 0x10u) == 0u) {
+					return false;
+				}
+				const uint32_t ctrl = payload[0];
+				const uint64_t wait_addr =
+				    (payload[1] & ~7u) | (static_cast<uint64_t>(payload[2] & 0x3ffffu) << 32u);
+				const uint64_t ref     = CondExecWaitRegMemReadValue<uint64_t>(payload + 3u);
+				const uint64_t mask    = CondExecWaitRegMemReadValue<uint64_t>(payload + 5u);
+				const uint32_t wait_op = CondExecWaitRegMemWaitOp<uint64_t>(ctrl);
+				if (!cp.IsWaitRegMemAlreadySatisfied<uint64_t>(ctrl & 0x7u, wait_addr, ref, mask,
+				                                               wait_op)) {
+					return false;
+				}
+				break;
+			}
+			default: return false;
+		}
+		pos += step;
+	}
+	return pos == exec_count;
+}
+
 KYTY_CP_OP_PARSER(CpOpCondExec) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -575,6 +686,11 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(buffer[2] != 0);
 	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
+
+	if (cp.WouldReadSyncMemoryStall(addr, sizeof(uint32_t)) &&
+	    IsProvablyNoOpCondExecBody(cp, buffer + payload_dw, exec_count)) {
+		return payload_dw + exec_count;
+	}
 
 	uint32_t condition = 0;
 	cp.ReadSyncMemory(addr, &condition, sizeof(condition));

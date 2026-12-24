@@ -307,9 +307,10 @@ void CommandScheduler::EnqueueCompletedRelease(Common::UniqueFunction<void>&& op
 
 void CommandScheduler::DispatchCompletedReleases(std::vector<Common::UniqueFunction<void>>& batch) {
 	std::vector<Common::UniqueFunction<void>> inline_overflow;
-	bool                                      should_notify = false;
+	bool                                      wake = false;
 	{
 		std::lock_guard lock(m_release_mutex);
+		bool            should_notify = false;
 		for (auto& op: batch) {
 			if (m_release_stopping || m_ready_releases.size() >= kMaxQueuedReleases) {
 				inline_overflow.push_back(std::move(op));
@@ -318,8 +319,9 @@ void CommandScheduler::DispatchCompletedReleases(std::vector<Common::UniqueFunct
 				should_notify = true;
 			}
 		}
+		wake = should_notify && m_release_sleeping;
 	}
-	if (should_notify) {
+	if (wake) {
 		m_release_cv.notify_one();
 	}
 	for (auto& op: inline_overflow) {
@@ -338,9 +340,11 @@ void CommandScheduler::ReleaseOperationsThread(std::stop_token stop) {
 		batch.clear();
 		{
 			std::unique_lock lock(m_release_mutex);
+			m_release_sleeping = true;
 			m_release_cv.wait(lock, [this, &stop] {
 				return stop.stop_requested() || !m_ready_releases.empty();
 			});
+			m_release_sleeping = false;
 			if (m_ready_releases.empty()) {
 				if (stop.stop_requested()) {
 					return;
@@ -356,13 +360,14 @@ void CommandScheduler::ReleaseOperationsThread(std::stop_token stop) {
 		for (auto& op: batch) {
 			op();
 		}
-		bool idle = false;
+		bool notify_waiters = false;
 		{
 			std::lock_guard lock(m_release_mutex);
 			m_release_active -= batch.size();
-			idle = m_ready_releases.empty() && m_release_active == 0;
+			notify_waiters =
+			    m_ready_releases.empty() && m_release_active == 0 && m_release_waiters != 0;
 		}
-		if (idle) {
+		if (notify_waiters) {
 			m_release_cv.notify_all();
 		}
 	}
@@ -379,13 +384,14 @@ void CommandScheduler::ReleaseOperationsThread(std::stop_token stop) {
 			++m_release_active;
 		}
 		op();
-		bool idle = false;
+		bool notify_waiters = false;
 		{
 			std::lock_guard lock(m_release_mutex);
 			--m_release_active;
-			idle = m_ready_releases.empty() && m_release_active == 0;
+			notify_waiters =
+			    m_ready_releases.empty() && m_release_active == 0 && m_release_waiters != 0;
 		}
-		if (idle) {
+		if (notify_waiters) {
 			m_release_cv.notify_all();
 		}
 	}
@@ -393,8 +399,10 @@ void CommandScheduler::ReleaseOperationsThread(std::stop_token stop) {
 
 void CommandScheduler::DrainReleases() {
 	std::unique_lock lock(m_release_mutex);
+	++m_release_waiters;
 	m_release_cv.wait(
 	    lock, [this] { return m_ready_releases.empty() && m_release_active == 0; });
+	--m_release_waiters;
 }
 
 void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
@@ -402,21 +410,24 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
-		auto& queue = priority ? m_priority_operations : m_pending_operations;
-		const uint64_t tick = CurrentTick();
+		auto&          queue = priority ? m_priority_operations : m_pending_operations;
+		const uint64_t tick  = CurrentTick();
 		queue.push({std::move(operation), tick});
 		if (!priority && queue.size() == 1) {
 			m_pending_head_tick.store(tick, std::memory_order_release);
 		}
+		const bool wake = priority && m_priority_sleeping;
 		lock.unlock();
-		if (priority) {
+		if (wake) {
 			m_operation_available.notify_one();
 		}
 		return;
 	}
 	if (g_deferred_callback_scheduler != this) {
+		++m_priority_waiters;
 		m_operation_available.wait(lock,
 		                           [this] { return m_operation_state == OperationState::Closed; });
+		--m_priority_waiters;
 	}
 	lock.unlock();
 	operation();
@@ -432,9 +443,11 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		PendingOperation operation;
 		{
 			std::unique_lock lock(m_operation_mutex);
+			m_priority_sleeping = true;
 			m_operation_available.wait(lock, [this, &stop] {
 				return stop.stop_requested() || !m_priority_operations.empty();
 			});
+			m_priority_sleeping = false;
 			if (stop.stop_requested()) {
 				return;
 			}
@@ -446,24 +459,31 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		if (!stop.stop_requested()) {
 			RunOperation(std::move(operation.callback));
 		}
+		bool notify_waiters = false;
 		{
 			std::lock_guard lock(m_operation_mutex);
 			m_priority_active_tick = 0;
+			notify_waiters = m_priority_waiters != 0 || m_operation_state != OperationState::Open;
 		}
-		m_operation_available.notify_all();
+		if (notify_waiters) {
+			m_operation_available.notify_all();
+		}
 	}
 }
 
 void CommandScheduler::DrainPriorityOperations() {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
+	++m_priority_waiters;
 	m_operation_available.wait(
 	    lock, [this] { return m_priority_operations.empty() && m_priority_active_tick == 0; });
+	--m_priority_waiters;
 }
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
+	++m_priority_waiters;
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at =
 		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
@@ -471,6 +491,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
 		return !active_before_or_at && !queued_before_or_at;
 	});
+	--m_priority_waiters;
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {

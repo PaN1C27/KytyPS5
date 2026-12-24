@@ -8,6 +8,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -111,7 +112,113 @@ bool RenderContext::TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_
 	    m_texture_cache.HasReadTrackedImage(vaddr, size)) {
 		return false;
 	}
-	return m_buffer_cache.TryReadCleanSubpage(vaddr, data, size);
+	if (!m_buffer_cache.TryReadCleanSubpage(vaddr, data, size)) {
+		return false;
+	}
+	if (m_inflight_subpage_count.load(std::memory_order_acquire) != 0u) {
+		std::scoped_lock lock(m_inflight_subpage_mutex);
+		const uint64_t   read_end = vaddr + size;
+		auto*            dst      = static_cast<uint8_t*>(data);
+		for (const auto& entry: m_inflight_subpage_writes) {
+			const uint64_t entry_end = entry.vaddr + entry.size;
+			const uint64_t lo        = std::max(vaddr, entry.vaddr);
+			const uint64_t hi        = std::min(read_end, entry_end);
+			if (lo < hi) {
+				std::memcpy(dst + (lo - vaddr), entry.data.data() + (lo - entry.vaddr), hi - lo);
+			}
+		}
+	}
+	return true;
+}
+
+void RenderContext::ApplyInflightSubpageEntry(const InflightSubpageWrite& entry) {
+	if (!IsMapped(entry.vaddr, entry.size)) {
+		return;
+	}
+	if (m_texture_cache.WriteBackTick(entry.vaddr, entry.size) != 0 ||
+	    m_texture_cache.IsRegionRegistered(entry.vaddr, entry.size)) {
+		m_texture_cache.InvalidateMemory(entry.vaddr, entry.size);
+	}
+	const bool watched = m_buffer_cache.IsRegionGpuModified(entry.vaddr, entry.size) ||
+	                     m_buffer_cache.WriteBackTick(entry.vaddr, entry.size) != 0;
+	if (watched) {
+		if (m_buffer_cache.WriteCleanSubpageOnGpuThread(entry.vaddr, entry.data.data(),
+		                                                entry.size)) {
+			m_image_heap.InvalidateMemory(entry.vaddr, entry.size);
+			NotifyRayTracingMemoryWrite(entry.vaddr, entry.size);
+		} else {
+			if (m_buffer_cache.WriteBackTick(entry.vaddr, entry.size) != 0) {
+				(void)m_buffer_cache.WaitWriteBack(entry.vaddr, entry.size);
+			}
+			m_buffer_cache.WriteData(entry.vaddr, entry.data.data(), entry.size);
+			m_image_heap.InvalidateMemory(entry.vaddr, entry.size);
+			NotifyRayTracingMemoryWrite(entry.vaddr, entry.size);
+		}
+	} else if (LibKernel::Memory::TryWriteBacked(entry.vaddr, entry.data.data(), entry.size)) {
+		m_buffer_cache.WriteRegisteredBuffers(entry.vaddr, entry.data.data(), entry.size);
+		m_image_heap.InvalidateMemory(entry.vaddr, entry.size);
+		NotifyRayTracingMemoryWrite(entry.vaddr, entry.size);
+	}
+}
+
+void RenderContext::ApplyInflightSubpageWrite(uint64_t seq) {
+	InflightSubpageWrite entry {};
+	{
+		std::scoped_lock lock(m_inflight_subpage_mutex);
+		const auto it = std::find_if(m_inflight_subpage_writes.begin(),
+		                             m_inflight_subpage_writes.end(),
+		                             [seq](const auto& e) { return e.seq == seq; });
+		if (it == m_inflight_subpage_writes.end()) {
+			return;
+		}
+		entry = *it;
+	}
+	ApplyInflightSubpageEntry(entry);
+	{
+		std::scoped_lock lock(m_inflight_subpage_mutex);
+		const auto it = std::find_if(m_inflight_subpage_writes.begin(),
+		                             m_inflight_subpage_writes.end(),
+		                             [seq](const auto& e) { return e.seq == seq; });
+		if (it != m_inflight_subpage_writes.end()) {
+			m_inflight_subpage_writes.erase(it);
+			m_inflight_subpage_count.fetch_sub(1u, std::memory_order_release);
+		}
+	}
+}
+
+void RenderContext::DrainInflightSubpageWritesForRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0u || m_inflight_subpage_count.load(std::memory_order_acquire) == 0u) {
+		return;
+	}
+	const uint64_t end = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+	Common::SmallVector<uint64_t, 8> matching_seqs;
+	{
+		std::scoped_lock lock(m_inflight_subpage_mutex);
+		for (const auto& entry: m_inflight_subpage_writes) {
+			if (entry.vaddr < end && vaddr < entry.vaddr + entry.size) {
+				matching_seqs.push_back(entry.seq);
+			}
+		}
+	}
+	for (const uint64_t seq: matching_seqs) {
+		ApplyInflightSubpageWrite(seq);
+	}
+}
+
+bool RenderContext::HasInflightSubpageWritesForRanges(std::span<const GuestRange> ranges) noexcept {
+	if (ranges.empty() || m_inflight_subpage_count.load(std::memory_order_acquire) == 0u) {
+		return false;
+	}
+	std::scoped_lock lock(m_inflight_subpage_mutex);
+	for (const auto& entry: m_inflight_subpage_writes) {
+		const uint64_t entry_end = entry.vaddr + entry.size;
+		for (const auto& range: ranges) {
+			if (entry.vaddr < range.End() && range.address < entry_end) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
@@ -125,13 +232,36 @@ bool RenderContext::TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	if (!HasGpu() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
 		return false;
 	}
-	const bool buffer_watched = m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
-	                            m_buffer_cache.WriteBackTick(vaddr, size) != 0;
+	const uint64_t wb_tick        = m_buffer_cache.WriteBackTick(vaddr, size);
+	const bool     buffer_watched = m_buffer_cache.IsRegionGpuModified(vaddr, size) || wb_tick != 0;
 	if (!IsMapped(vaddr, size) || !buffer_watched ||
 	    m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ||
 	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
 	    m_texture_cache.IsRegionRegistered(vaddr, size)) {
 		return false;
+	}
+	// Fast ordered async path when no proactive writeback is active on this page:
+	// avoids blocking the guest thread and eliminates the GpuThread wakeup syscall while
+	// keeping FIFO command-queue order and immediate CPU readback visibility.
+	if (wb_tick == 0 &&
+	    m_inflight_subpage_count.load(std::memory_order_relaxed) < kMaxInflightSubpageWrites) {
+		std::scoped_lock lock(m_inflight_subpage_mutex);
+		const uint64_t   page_base = Common::AlignDown(vaddr, BufferCache::CACHING_PAGESIZE);
+		if (m_buffer_cache.WriteBackTick(vaddr, size) == 0 &&
+		    m_buffer_cache.HasGpuDirtyBytes(page_base, BufferCache::CACHING_PAGESIZE) &&
+		    !m_buffer_cache.HasGpuDirtyBytes(vaddr, size) &&
+		    m_inflight_subpage_writes.size() < kMaxInflightSubpageWrites) {
+			InflightSubpageWrite entry {};
+			entry.seq   = ++m_next_inflight_subpage_seq;
+			entry.vaddr = vaddr;
+			entry.size  = static_cast<uint32_t>(size);
+			std::memcpy(entry.data.data(), data, size);
+			const uint64_t seq = entry.seq;
+			m_inflight_subpage_writes.push_back(entry);
+			m_inflight_subpage_count.fetch_add(1u, std::memory_order_release);
+			GetGpu().SendCommand([this, seq] { ApplyInflightSubpageWrite(seq); });
+			return true;
+		}
 	}
 	// Serialize the clean sub-page write with GuestGpu's command queue so it cannot overtake
 	// earlier submitted command buffers, without waiting on host GPU hardware or downloading
@@ -228,6 +358,16 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_mapped_ranges.Subtract(vaddr, size);
 		}
 		m_buffer_cache.DiscardPendingSubpageWrites(vaddr, size);
+		{
+			std::scoped_lock lock(m_inflight_subpage_mutex);
+			const uint64_t   end = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+			std::erase_if(m_inflight_subpage_writes, [vaddr, end](const auto& entry) {
+				return entry.vaddr < end && vaddr < entry.vaddr + entry.size;
+			});
+			m_inflight_subpage_count.store(
+			    static_cast<uint32_t>(m_inflight_subpage_writes.size()),
+			    std::memory_order_release);
+		}
 		m_buffer_cache.ForgetHotReadbackRange(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no

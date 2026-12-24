@@ -103,6 +103,10 @@ public:
 
 	template <typename T>
 	void WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op);
+	template <typename T>
+	[[nodiscard]] bool IsWaitRegMemAlreadySatisfied(uint32_t func, uint64_t addr, T ref, T mask,
+	                                                uint32_t wait_op) const;
+	[[nodiscard]] bool WouldReadSyncMemoryStall(uint64_t addr, uint64_t size) const;
 	void ReadSyncMemory(uint64_t addr, void* dst, uint64_t size);
 	void MemSemaphore(uint64_t* counter, bool signal, bool write);
 	void WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num, uint32_t write_control);

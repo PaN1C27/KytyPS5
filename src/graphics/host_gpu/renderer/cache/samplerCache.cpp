@@ -57,6 +57,17 @@ float SamplerCache::ResolveAnisoRatio(bool aniso_enabled, bool compare_enabled, 
 	return std::clamp(ratio, 1.0f, std::max(1.0f, max_device_aniso));
 }
 
+SamplerCache::SamplerCache(GraphicContext& graphics): m_graphics(graphics) {
+	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (const char* env = std::getenv("KYTY_ANISO_16"); env != nullptr) {
+		const bool if_false = ParseForceAniso16Env(env, false);
+		const bool if_true  = ParseForceAniso16Env(env, true);
+		if (if_false == if_true) {
+			m_env_force_aniso_16 = if_false;
+		}
+	}
+}
+
 SamplerCache::~SamplerCache() {
 	for (const auto& [key, sampler]: m_samplers) {
 		(void)key;
@@ -67,8 +78,7 @@ SamplerCache::~SamplerCache() {
 vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border,
                                      bool force_depth_compare) {
 	const bool     compare = force_depth_compare || r.DepthCompareFunc() != 0;
-	const bool     force_aniso_16 =
-	    ParseForceAniso16Env(std::getenv("KYTY_ANISO_16"), Config::ForceAniso16Enabled());
+	const bool     force_aniso_16 = m_env_force_aniso_16.value_or(Config::ForceAniso16Enabled());
 	const uint32_t flags = (integer_border ? 1u : 0u) | (compare ? 2u : 0u) |
 	                       (force_aniso_16 ? 4u : 0u);
 	const SamplerKey key {r.fields[0] & ~(1u << 15u), r.fields[1], r.fields[2], r.fields[3], flags};

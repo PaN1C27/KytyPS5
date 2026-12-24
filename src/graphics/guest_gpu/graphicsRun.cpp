@@ -75,13 +75,17 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
+	bool wake = false;
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		EXIT_IF(!m_accepting);
 		m_commands.push_back(std::move(command));
 		m_pending_commands.fetch_add(1, std::memory_order_release);
+		wake = m_waiting_for_work;
 	}
-	m_work_available.Signal();
+	if (wake) {
+		m_work_available.Signal();
+	}
 }
 
 void GuestGpu::ProcessCommands() {
@@ -278,6 +282,42 @@ template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, 
 template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, uint64_t, uint64_t,
                                                      uint32_t);
 
+template <typename T>
+bool CommandProcessor::IsWaitRegMemAlreadySatisfied(uint32_t func, uint64_t addr, T ref, T mask,
+                                                    uint32_t wait_op) const {
+	if (addr == 0 || (addr & (sizeof(T) - 1u)) != 0 || (wait_op & ~1u) != 0 || func > 6u) {
+		return false;
+	}
+	if (!GuestRange {addr, sizeof(T)}.Valid() || !m_renderer.IsMapped(addr, sizeof(T))) {
+		return false;
+	}
+	auto& buffers  = m_renderer.GetBufferCache();
+	auto& textures = m_renderer.GetTextureCache();
+	if (buffers.HasGpuDirtyBytes(addr, sizeof(T)) || buffers.WriteBackTick(addr, sizeof(T)) != 0 ||
+	    textures.WriteBackTick(addr, sizeof(T)) != 0 ||
+	    textures.HasReadTrackedImage(addr, sizeof(T))) {
+		return false;
+	}
+	T value {};
+	if (!LibKernel::Memory::TryReadBacking(addr, &value, sizeof(value))) {
+		return false;
+	}
+	return TestWaitRegMemValue(value, ref, mask, func);
+}
+
+template bool CommandProcessor::IsWaitRegMemAlreadySatisfied<uint32_t>(uint32_t, uint64_t, uint32_t,
+                                                                       uint32_t, uint32_t) const;
+template bool CommandProcessor::IsWaitRegMemAlreadySatisfied<uint64_t>(uint32_t, uint64_t, uint64_t,
+                                                                       uint64_t, uint32_t) const;
+
+bool CommandProcessor::WouldReadSyncMemoryStall(uint64_t addr, uint64_t size) const {
+	if (!GuestRange {addr, size}.Valid() || !m_renderer.IsMapped(addr, size)) {
+		return false;
+	}
+	auto& buffers = m_renderer.GetBufferCache();
+	return buffers.WriteBackTick(addr, size) != 0 || buffers.HasGpuDirtyBytes(addr, size);
+}
+
 void CommandProcessor::ReadSyncMemory(uint64_t addr, void* dst, uint64_t size) {
 	if (GuestRange {addr, size}.Valid() && m_renderer.IsMapped(addr, size)) {
 		auto& buffers = m_renderer.GetBufferCache();
@@ -441,13 +481,17 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 }
 
 void GuestGpu::Enqueue(Submission submission) {
+	bool wake = false;
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		EXIT_IF(!m_accepting);
 		m_queues[submission.queue_id].push_back(std::move(submission));
 		m_submission_count++;
+		wake = m_waiting_for_work;
 	}
-	m_work_available.Signal();
+	if (wake) {
+		m_work_available.Signal();
+	}
 }
 
 void GuestGpu::WaitForIdle() {
@@ -482,7 +526,9 @@ void GuestGpu::ThreadRun(void* data) {
 				if (gpu->m_idle_waiters.load(std::memory_order_acquire) != 0) {
 					gpu->m_idle.SignalAll();
 				}
+				gpu->m_waiting_for_work = true;
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				gpu->m_waiting_for_work = false;
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_processing = false;
@@ -503,8 +549,10 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 				}
 				if (selected_queue < 0) {
-					gpu->m_processing = false;
+					gpu->m_processing       = false;
+					gpu->m_waiting_for_work = true;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+					gpu->m_waiting_for_work = false;
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
 							queue.front().blocked = false;
@@ -535,7 +583,8 @@ void GuestGpu::ThreadRun(void* data) {
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
-			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+			if (gpu->m_commands.empty() && gpu->m_submission_count == 0 &&
+			    gpu->m_idle_waiters.load(std::memory_order_acquire) != 0) {
 				gpu->m_idle.SignalAll();
 			}
 			continue;
@@ -560,7 +609,8 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 		}
 		gpu->m_processing = false;
-		if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+		if (gpu->m_commands.empty() && gpu->m_submission_count == 0 &&
+		    gpu->m_idle_waiters.load(std::memory_order_acquire) != 0) {
 			gpu->m_idle.SignalAll();
 		}
 	}

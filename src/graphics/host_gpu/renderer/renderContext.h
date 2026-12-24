@@ -23,8 +23,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -113,6 +116,9 @@ public:
 	[[nodiscard]] bool TryReadCleanBufferMemory(uint64_t vaddr, void* data, uint64_t size) noexcept;
 	[[nodiscard]] bool TryWriteCleanBufferMemory(uint64_t vaddr, const void* data,
 	                                             uint64_t size) noexcept;
+	void               DrainInflightSubpageWritesForRange(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasInflightSubpageWritesForRanges(
+	    std::span<const GuestRange> ranges) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool CanBindSpeculativeSnapshot(
@@ -135,6 +141,16 @@ private:
 		LibKernel::EventQueue::KernelEqueue eq       = LibKernel::EventQueue::KERNEL_EQUEUE_INVALID;
 		int                                 event_id = 0;
 	};
+
+	struct InflightSubpageWrite {
+		uint64_t                seq   = 0;
+		uint64_t                vaddr = 0;
+		uint32_t                size  = 0;
+		std::array<uint8_t, 32> data {};
+	};
+	static constexpr uint32_t kMaxInflightSubpageWrites = 64u;
+	void ApplyInflightSubpageWrite(uint64_t seq);
+	void ApplyInflightSubpageEntry(const InflightSubpageWrite& entry);
 
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
@@ -178,6 +194,10 @@ private:
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
 	DriverCacheTrimmer                   m_driver_cache_trimmer;
+	std::mutex                           m_inflight_subpage_mutex;
+	std::deque<InflightSubpageWrite>     m_inflight_subpage_writes;
+	std::atomic<uint32_t>                m_inflight_subpage_count {0};
+	uint64_t                             m_next_inflight_subpage_seq = 0;
 };
 
 } // namespace Libs::Graphics

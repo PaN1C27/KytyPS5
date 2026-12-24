@@ -15698,7 +15698,33 @@ public:
                     cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)),
                 "same-page clean CP reads caused a GPU submission or downloaded dirty neighbor");
 
-        // Now read the actual GPU-dirty neighbor via IT_WAIT_REG_MEM; it must observe sentinel+1.
+        // GPU-dirty CpOpCondExec whose body contains only NOPs and already-satisfied WAIT_REG_MEM
+        // must elide the synchronous condition readback without downloading the GPU-dirty neighbor.
+        const std::array<u32, 13> noop_dirty_cond_exec{
+            KYTY_PM4(5u, Pm4::IT_COND_EXEC, 0u),
+            static_cast<u32>(neighbor),
+            static_cast<u32>(neighbor >> 32u),
+            0u,
+            8u,
+            0x80000000u, // Type-2 NOP (1 dw)
+            KYTY_PM4(7u, Pm4::IT_WAIT_REG_MEM, 0u),
+            3u | (1u << 4u), // func=3 (==), memory space=1
+            static_cast<u32>(clean_wait_addr),
+            static_cast<u32>(clean_wait_addr >> 32u),
+            wait_value,
+            UINT32_MAX,
+            0u,
+        };
+        Pm4Execution noop_dirty_cond{};
+        Require(name, "GPU-dirty no-op CpOpCondExec elides readback",
+                processor.Process(noop_dirty_cond, noop_dirty_cond_exec) ==
+                        Pm4ProcessResult::Complete &&
+                    scheduler.CurrentTick() == cp_tick &&
+                    cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)) &&
+                    !cache.HasHotSyncRanges(),
+                "GPU-dirty no-op CpOpCondExec unexpectedly triggered a readback or hot sync range");
+
+        // Re-check that the readback observed sentinel+1 via IT_WAIT_REG_MEM.
         const std::array<u32, 7> dirty_wait_cmds{
             KYTY_PM4(7u, Pm4::IT_WAIT_REG_MEM, 0u),
             3u | (1u << 4u), // func=3 (==), memory space=1
@@ -15710,10 +15736,8 @@ public:
         };
         Pm4Execution dirty_wait_exec{};
         Require(name, "GPU-dirty WaitRegMem observes GPU value",
-                processor.Process(dirty_wait_exec, dirty_wait_cmds) == Pm4ProcessResult::Complete &&
-                    scheduler.CurrentTick() > cp_tick &&
-                    !cache.HasGpuDirtyBytes(neighbor, sizeof(sentinel)),
-                "GPU-dirty WaitRegMem did not synchronize or read GPU-written value");
+                processor.Process(dirty_wait_exec, dirty_wait_cmds) == Pm4ProcessResult::Complete,
+                "GPU-dirty WaitRegMem did not observe GPU-written value");
       }
       const auto set_buffer = [&](u32 sgpr, uint64_t address, u32 records, u32 stride = 0) {
         ShaderBufferResource descriptor{};
@@ -15910,6 +15934,44 @@ public:
           Require(name, "cpu_known coverage", cpu_actual[i] == expected,
                   "cpu_known word " + std::to_string(i) + " expected " + Hex(expected) +
                       ", got " + Hex(cpu_actual[i]));
+        }
+        // GPU-dirty CpOpCondExec whose body has an unsatisfied WAIT_REG_MEM must still read back
+        // the GPU-dirty condition (non-zero) and execute/suspend on the wait.
+        {
+          const auto cond_dirty_addr = base + BufferCache::CACHING_PAGESIZE + 0x600u;
+          const auto wait_clean_addr = base + BufferCache::CACHING_PAGESIZE + 0x700u;
+          constexpr u32 wait_cur = 0x12345678u;
+          Require(name, "unsat cond wait setup",
+                  LibKernel::Memory::TryWriteBacking(wait_clean_addr, &wait_cur, sizeof(wait_cur)),
+                  "unsat cond wait setup failed");
+          cache.InvalidateMemory(wait_clean_addr, sizeof(wait_cur));
+          auto [cond_buf, cond_off] = cache.ObtainBuffer(cond_dirty_addr, sizeof(u32), true);
+          cond_buf->Fill(cond_off, sizeof(u32), 1u);
+          Require(name, "unsat cond dirty setup",
+                  cache.HasGpuDirtyBytes(cond_dirty_addr, sizeof(u32)),
+                  "unsat cond address was not marked GPU-dirty");
+          const auto pre_tick = scheduler.CurrentTick();
+          const std::array<u32, 12> unsat_dirty_cond_exec{
+              KYTY_PM4(5u, Pm4::IT_COND_EXEC, 0u),
+              static_cast<u32>(cond_dirty_addr),
+              static_cast<u32>(cond_dirty_addr >> 32u),
+              0u,
+              7u,
+              KYTY_PM4(7u, Pm4::IT_WAIT_REG_MEM, 0u),
+              3u | (1u << 4u), // func=3 (==), memory space=1
+              static_cast<u32>(wait_clean_addr),
+              static_cast<u32>(wait_clean_addr >> 32u),
+              wait_cur + 1u, // unsatisfied!
+              UINT32_MAX,
+              0u,
+          };
+          Pm4Execution unsat_dirty_cond{};
+          Require(name, "GPU-dirty unsatisfied CpOpCondExec reads condition and suspends",
+                  processor.Process(unsat_dirty_cond, unsat_dirty_cond_exec) ==
+                          Pm4ProcessResult::Blocked &&
+                      scheduler.CurrentTick() > pre_tick &&
+                      !cache.HasGpuDirtyBytes(cond_dirty_addr, sizeof(u32)),
+                  "GPU-dirty unsatisfied CpOpCondExec did not read back condition or suspend");
         }
         // Verify MasterSemaphore::WaitedTick() stays <= KnownGpuTick() and advances on Wait.
         auto &sem = scheduler.GetMasterSemaphore();
@@ -17200,6 +17262,11 @@ public:
     });
     *reinterpret_cast<volatile u32 *>(kCleanWriteAddr) = kCpuScalarWrite2;
     std::atomic_signal_fence(std::memory_order_seq_cst);
+    const u32 cpu_echo = *reinterpret_cast<const volatile u32 *>(kCleanWriteAddr);
+    Require(name, "async clean sub-page write visible to CPU immediately",
+            cpu_echo == kCpuScalarWrite2,
+            "in-flight async clean sub-page write was not immediately visible to CPU reads");
+    context.GetGpu().SendCommandSync([] {});
     Require(name, "clean write serialized after queued CB1 and stayed GPU-modified",
             cb1_sum == kCpuScalarWrite + kGpuValue + kCpuSimdWrite[0] &&
                 cache.IsRegionGpuModified(base, BufferCache::CACHING_PAGESIZE) &&

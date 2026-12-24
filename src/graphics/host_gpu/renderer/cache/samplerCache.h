@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <unordered_map>
 
 namespace Libs::Graphics {
@@ -18,9 +19,7 @@ struct GraphicContext;
 
 class SamplerCache {
 public:
-	explicit SamplerCache(GraphicContext& graphics): m_graphics(graphics) {
-		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
-	}
+	explicit SamplerCache(GraphicContext& graphics);
 	~SamplerCache();
 	KYTY_CLASS_NO_COPY(SamplerCache);
 
@@ -49,6 +48,7 @@ private:
 	};
 
 	GraphicContext&                                             m_graphics;
+	std::optional<bool>                                         m_env_force_aniso_16;
 	std::unordered_map<SamplerKey, vk::Sampler, SamplerKeyHash> m_samplers;
 };
 
