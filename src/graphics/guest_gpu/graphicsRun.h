@@ -79,6 +79,7 @@ private:
 	std::atomic_uint32_t                           m_idle_waiters {0};
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
+	bool                                           m_waiting_for_work  = false;
 	bool                                           m_processing        = false;
 	bool                                           m_accepting         = true;
 	bool                                           m_stopping          = false;

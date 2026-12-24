@@ -111,12 +111,16 @@ private:
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
+	uint32_t                     m_priority_waiters     = 0;
+	bool                         m_priority_sleeping    = false;
 	OperationState               m_operation_state      = OperationState::Open;
 
 	std::mutex                               m_release_mutex;
 	std::condition_variable                  m_release_cv;
 	std::queue<Common::UniqueFunction<void>> m_ready_releases;
 	size_t                                   m_release_active   = 0;
+	uint32_t                                 m_release_waiters  = 0;
+	bool                                     m_release_sleeping = false;
 	bool                                     m_release_stopping = false;
 	std::jthread                             m_release_thread;
 };
