@@ -1509,8 +1509,8 @@ bool BuildSamplerPlan(const ShaderInfo& base, SamplerPlan& plan) {
 
 template <typename Predicate>
 static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, const Predicate& predicate) {
-	// Address writes can change the values control flow reads.
-	if (program.has_address_writes) {
+	// Address or indirect-buffer writes can change the values control flow reads.
+	if (program.has_address_writes || program.has_indirect_buffer_writes) {
 		return {};
 	}
 	std::unordered_map<const Block*, uint32_t> indices;
@@ -1960,6 +1960,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.resource_tracking_complete       = program.resource_tracking_complete;
 	plan.has_payload_scalar_reads         = program.has_payload_scalar_reads;
 	plan.keep_payload_scalar_reads_on_gpu = program.keep_payload_scalar_reads_on_gpu;
+	plan.has_promotable_raw_buffer_srt    = program.has_promotable_raw_buffer_srt;
+	plan.keep_raw_buffers_on_gpu          = program.keep_raw_buffers_on_gpu;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
 	std::unordered_map<const Inst*, Value> forwarded; // Unwrapped source for forwarded operations.
@@ -2287,7 +2289,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.capture_specialization_reads |=
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
 	if (capture_indirect_reads || !plan.source_reads.empty())
-		plan.resource_tracking_complete &= !program.has_address_writes;
+		plan.resource_tracking_complete &=
+		    !(program.has_address_writes || program.has_indirect_buffer_writes);
 	DerivePlanState(plan);
 	return plan;
 }
@@ -2960,7 +2963,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
-	       keep_payload_scalar_reads_on_gpu, info, uniform_fill, uniform_copy,
+	       keep_payload_scalar_reads_on_gpu, has_promotable_raw_buffer_srt, keep_raw_buffers_on_gpu,
+	       info, uniform_fill, uniform_copy,
 	       // Derived on load.
 	       direct_buffer_usage, has_indirect_workgroup_source,
 	       srt_code, srt_user_data, srt_captures, srt_control_phase, srt_cond_deferred, srt_any_deferred,
@@ -2969,7 +2973,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
 	      srt_plan_complete, resource_tracking_complete, has_payload_scalar_reads,
-	      keep_payload_scalar_reads_on_gpu, info, uniform_fill, uniform_copy);
+	      keep_payload_scalar_reads_on_gpu, has_promotable_raw_buffer_srt, keep_raw_buffers_on_gpu,
+	      info, uniform_fill, uniform_copy);
 }
 
 } // namespace

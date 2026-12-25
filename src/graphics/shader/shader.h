@@ -43,9 +43,11 @@ struct ResourceSpecialization;
 struct ShaderModule;
 
 struct ShaderStageRuntime {
-	const ShaderModule*                              module         = nullptr;
-	const ShaderRecompiler::IR::ResourceSnapshot*    resources      = nullptr;
-	const ShaderRecompiler::IR::ResourceSpecialization* specialization = nullptr;
+	const ShaderModule*                                 module                = nullptr;
+	const ShaderRecompiler::IR::ResourceSnapshot*       resources             = nullptr;
+	const ShaderRecompiler::IR::ResourceSpecialization* specialization        = nullptr;
+	const std::vector<std::pair<uint64_t, uint64_t>>*   indirect_write_ranges = nullptr;
+	const std::vector<std::pair<uint64_t, uint64_t>>*   indirect_read_ranges  = nullptr;
 
 	[[nodiscard]] explicit operator bool() const {
 		return module != nullptr && resources != nullptr;

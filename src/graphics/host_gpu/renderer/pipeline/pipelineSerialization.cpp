@@ -399,6 +399,10 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				if (!ShaderRecompiler::IR::LoadResourcePlan(plan, loaded_plan)) {
 					return false;
 				}
+				if (loaded_plan.keep_raw_buffers_on_gpu !=
+				    program->second.resource_plan.keep_raw_buffers_on_gpu) {
+					break;
+				}
 				if (loaded_plan.keep_payload_scalar_reads_on_gpu &&
 				    !program->second.resource_plan.keep_payload_scalar_reads_on_gpu) {
 					for (const auto& old_module: program->second.modules) {

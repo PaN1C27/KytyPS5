@@ -1679,6 +1679,7 @@ struct TestCase {
     return info;
   }();
   bool has_compute_info = false;
+  bool keep_raw_buffers_on_gpu = false;
   u32 dispatch_x = 1;
   u32 dispatch_y = 1;
   u32 dispatch_z = 1;
@@ -2052,6 +2053,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   options.profile = test.profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
+  options.keep_raw_buffers_on_gpu = test.keep_raw_buffers_on_gpu;
   auto compute_info = test.compute_info;
   compute_info.host_subgroup_size = host_subgroup_size;
   options.input_info.compute = &compute_info;
@@ -50536,6 +50538,124 @@ void CheckBranchlessRobustBufferLoads(VulkanHarness &vulkan) {
   RunCase(&vulkan, test);
 }
 
+void CheckGpuRawBufferSrtPromotion(VulkanHarness &vulkan) {
+  constexpr uint64_t GuestBase = 0x0000000120000000ull;
+  constexpr u32 kBufferWords = 256u;
+  constexpr u32 kBufferBytes = kBufferWords * sizeof(u32);
+  constexpr u32 kSrtOffset = 0x100u;
+  constexpr u32 kRawFormatOob3 = 0x5204u | (3u << 28u);
+
+  TestCase test;
+  test.name = "GpuRawBufferSrtPromotion";
+  test.compute_info.threads_num[0] = 1u;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.wave_size = 32u;
+  test.has_compute_info = true;
+  test.keep_raw_buffers_on_gpu = true;
+  test.bda_mappings = {{GuestBase, 0u}};
+  test.initial.assign(kBufferWords, 0u);
+  test.initial[0] = 0x12345678u;
+  test.initial[1] = 0x11223344u;
+  test.initial[3] = 0x00000011u;
+  test.initial[4] = 0x00002222u;
+  test.initial[12] = 100u;
+  test.initial[13] = 0x22222222u;
+  test.initial[14] = 0x3fc00000u; // 1.5f
+  // SRT V# at GuestBase + kSrtOffset describing [GuestBase, kBufferBytes).
+  test.initial[kSrtOffset / 4u + 0u] = static_cast<u32>(GuestBase);
+  test.initial[kSrtOffset / 4u + 1u] = static_cast<u32>(GuestBase >> 32u);
+  test.initial[kSrtOffset / 4u + 2u] = kBufferBytes;
+  test.initial[kSrtOffset / 4u + 3u] = kRawFormatOob3;
+
+  test.expected = test.initial;
+  test.expected[2] = 0x11223344u;  // StoreBufferU32
+  test.expected[3] = 0x0000ab11u;  // StoreBufferU8 at offset 13 (byte 1 of word 3)
+  test.expected[4] = 0xcdef2222u;  // StoreBufferU16 at offset 18 (hi half of word 4)
+  test.expected[8] = 0xa1a1a1a1u;  // StoreBufferU32x4 at offset 32
+  test.expected[9] = 0xb2b2b2b2u;
+  test.expected[10] = 0xc3c3c3c3u;
+  test.expected[11] = 0xd4d4d4d4u;
+  test.expected[12] = 107u;        // BufferAtomicIAdd32 (+7)
+  test.expected[13] = 0x33333333u; // BufferAtomicCmpSwap32 (0x22222222 -> 0x33333333)
+  test.expected[14] = 0x40500000u; // BufferAtomicFMax32 (max(1.5f, 3.25f) = 3.25f)
+  test.expected[16] = 0x12345678u; // ReadConstBuffer result
+  test.expected[17] = 100u;        // BufferAtomicIAdd32 old value
+  test.expected[18] = 0x22222222u; // BufferAtomicCmpSwap32 old value
+  test.expected[19] = 0x3fc00000u; // BufferAtomicFMax32 old value
+
+  auto &code = test.code;
+  // s22 = 0 (SMEM soffset), v0 = 0 (MUBUF vaddr)
+  AppendSMovLiteral(&code, 22u, 0u);
+  AppendVMovU32(&code, 0u, 0u);
+  // Load SRT V# into s[8:11] via s_buffer_load_dwordx4 from native UserData s[0:3].
+  code.push_back(EncodeSmem0(0x0au, 8u, 0u));
+  code.push_back(EncodeSmem1(kSrtOffset, 22u));
+  // s_buffer_load_dword s12, s[8:11], 0x0 (ReadConstBuffer on IndirectBuffer, sbase=8>>1=4)
+  code.push_back(EncodeSmem0(0x08u, 12u, 4u));
+  code.push_back(EncodeSmem1(0u, 22u));
+  // buffer_load_dword v1, v0, s[8:11], 0 offen offset:4 (srsrc=8>>2=2)
+  code.push_back(EncodeMubuf0(0x0cu, 4u, false, true));
+  code.push_back(EncodeMubuf1(1u, 2u, 0u));
+  // buffer_store_dword v1, v0, s[8:11], 0 offen offset:8
+  code.push_back(EncodeMubuf0(0x1cu, 8u, false, true));
+  code.push_back(EncodeMubuf1(1u, 2u, 0u));
+  // buffer_store_byte v2=0xab, v0, s[8:11], 0 offen offset:13
+  AppendVMovLiteral(&code, 2u, 0xabu);
+  code.push_back(EncodeMubuf0(0x18u, 13u, false, true));
+  code.push_back(EncodeMubuf1(2u, 2u, 0u));
+  // buffer_store_short v3=0xcdef, v0, s[8:11], 0 offen offset:18
+  AppendVMovLiteral(&code, 3u, 0xcdefu);
+  code.push_back(EncodeMubuf0(0x1au, 18u, false, true));
+  code.push_back(EncodeMubuf1(3u, 2u, 0u));
+  // buffer_store_dwordx4 v[4:7], v0, s[8:11], 0 offen offset:32
+  AppendVMovLiteral(&code, 4u, 0xa1a1a1a1u);
+  AppendVMovLiteral(&code, 5u, 0xb2b2b2b2u);
+  AppendVMovLiteral(&code, 6u, 0xc3c3c3c3u);
+  AppendVMovLiteral(&code, 7u, 0xd4d4d4d4u);
+  code.push_back(EncodeMubuf0(0x1eu, 32u, false, true));
+  code.push_back(EncodeMubuf1(4u, 2u, 0u));
+  // buffer_atomic_add v8=7, v0, s[8:11], 0 offen offset:48 glc
+  AppendVMovU32(&code, 8u, 7u);
+  code.push_back(EncodeMubuf0(0x32u, 48u, false, true, true));
+  code.push_back(EncodeMubuf1(8u, 2u, 0u));
+  // buffer_atomic_cmpswap v[9:10]={0x33333333, 0x22222222}, v0, s[8:11], 0 offen offset:52 glc
+  AppendVMovLiteral(&code, 9u, 0x33333333u);
+  AppendVMovLiteral(&code, 10u, 0x22222222u);
+  code.push_back(EncodeMubuf0(0x31u, 52u, false, true, true));
+  code.push_back(EncodeMubuf1(9u, 2u, 0u));
+  // buffer_atomic_fmax v11=3.25f (0x40500000), v0, s[8:11], 0 offen offset:56 glc
+  AppendVMovLiteral(&code, 11u, 0x40500000u);
+  code.push_back(EncodeMubuf0(0x40u, 56u, false, true, true));
+  code.push_back(EncodeMubuf1(11u, 2u, 0u));
+  // Store returned values (s12, v8, v9, v11) to words 16..19 via s[8:11].
+  code.push_back(EncodeVop1(0x01, 12u, 12u)); // v12 = s12
+  code.push_back(EncodeMubuf0(0x1cu, 64u, false, true));
+  code.push_back(EncodeMubuf1(12u, 2u, 0u));
+  code.push_back(EncodeMubuf0(0x1cu, 68u, false, true));
+  code.push_back(EncodeMubuf1(8u, 2u, 0u));
+  code.push_back(EncodeMubuf0(0x1cu, 72u, false, true));
+  code.push_back(EncodeMubuf1(9u, 2u, 0u));
+  code.push_back(EncodeMubuf0(0x1cu, 76u, false, true));
+  code.push_back(EncodeMubuf1(11u, 2u, 0u));
+  AppendEnd(&code);
+
+  const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+  Require(test.name, "raw SRT promotion",
+          compiled.program.has_promotable_raw_buffer_srt &&
+              compiled.program.keep_raw_buffers_on_gpu &&
+              compiled.program.has_indirect_buffer_writes &&
+              compiled.program.srt_reads.empty() &&
+              compiled.program.info.buffers.size() == 1u &&
+              compiled.program.info.uses_dma,
+          "GPU raw-buffer SRT promotion did not eliminate SRT reads or lower accesses to BDA");
+  auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+  vulkan.Dispatch(test, compiled, buffer);
+  CompareWords(test, "GPU-promoted raw SRT loads, stores, and atomics", test.expected,
+               vulkan.ReadBuffer(test.name, buffer, test.expected.size()));
+  vulkan.DestroyBuffer(&buffer);
+  std::printf("[compute] %-32s ok\n", "GpuRawBufferSrtPromotion");
+}
+
 void CheckAlignedLoadBdaFastPath(VulkanHarness &vulkan) {
   using O = ShaderOpcode;
   constexpr uint64_t GuestBase = 0x0000000110000000ull;
@@ -69067,6 +69187,7 @@ int main(int argc, char **argv) {
     CheckRuntimeBufferRecords(vulkan);
     CheckSharedIndirectBufferLoads(vulkan);
   CheckCoalescedIndirectBufferMultiPageAndCompileTime(vulkan);
+    CheckGpuRawBufferSrtPromotion(vulkan);
     RunCase(&vulkan, BufferLoadFormatXGpuSelectedDescriptors());
     RunCase(&vulkan, BufferLoadFormatXGpuSelectedDescriptors64());
     RunCase(&vulkan, BufferLoadGpuSelectedDescriptors(32u, ShaderOpcode::BUFFER_LOAD_FORMAT_D16_X));
@@ -69814,6 +69935,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     CheckSharedIndirectBufferLoads(vulkan);
     CheckCoalescedIndirectBufferMultiPageAndCompileTime(vulkan);
+    CheckGpuRawBufferSrtPromotion(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--unified-texture-cache-only") == 0) {
@@ -70064,6 +70186,7 @@ int main(int argc, char **argv) {
   CheckBranchlessRobustBufferLoads(vulkan);
   CheckNonCoherentBufferStoreOmitsVolatile(vulkan);
   CheckAlignedLoadBdaFastPath(vulkan);
+  CheckGpuRawBufferSrtPromotion(vulkan);
   CheckWaveLdsWithoutBarrierBarrierCount();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();

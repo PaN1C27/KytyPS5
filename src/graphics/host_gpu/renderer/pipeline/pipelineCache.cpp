@@ -8,12 +8,14 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -26,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -35,6 +38,7 @@
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -813,14 +817,19 @@ void PrepareModuleCompatCache(const ShaderRecompiler::IR::ResourcePlan& resource
 
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-                                                 ShaderRecompiler::IR::PushData::Window push_data) {
-	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                                    specialization));
+                                                 ShaderRecompiler::IR::PushData::Window  push_data,
+                                                 bool use_promoted) {
+	auto& plan    = use_promoted ? promoted.resource_plan : resource_plan;
+	auto& res     = use_promoted ? promoted.resources : resources;
+	auto& spec    = use_promoted ? promoted.specialization : specialization;
+	auto& mods    = use_promoted ? promoted.modules : modules;
+	auto& last_ix = use_promoted ? promoted.last_module_index : last_module_index;
+	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(plan, runtime, res, spec));
 	const auto matches = [&](ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
 		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
-		    !IsCompatibleModuleSpecialization(resource_plan, candidate, specialization)) {
+		    !IsCompatibleModuleSpecialization(plan, candidate, spec)) {
 			return false;
 		}
 		if constexpr (HasCalls) {
@@ -828,14 +837,14 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 		return true;
 	};
-	if (last_module_index < modules.size() && matches(modules[last_module_index])) {
-		return &modules[last_module_index];
+	if (last_ix < mods.size() && matches(mods[last_ix])) {
+		return &mods[last_ix];
 	}
-	for (size_t idx = modules.size(); idx-- > 0;) {
-		if (idx == last_module_index) continue;
-		if (matches(modules[idx])) {
-			last_module_index = idx;
-			return &modules[idx];
+	for (size_t idx = mods.size(); idx-- > 0;) {
+		if (idx == last_ix) continue;
+		if (matches(mods[idx])) {
+			last_ix = idx;
+			return &mods[idx];
 		}
 	}
 	return nullptr;
@@ -844,15 +853,19 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
-                                           ShaderRecompiler::IR::PushData::Window push_data) {
+                                           ShaderRecompiler::IR::PushData::Window push_data,
+                                           bool                                   use_promoted) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
+	auto&      plan    = use_promoted ? program.promoted.resource_plan : program.resource_plan;
+	auto&      spec    = use_promoted ? program.promoted.specialization : program.specialization;
+	auto&      mods    = use_promoted ? program.promoted.modules : program.modules;
+	auto&      last_ix = use_promoted ? program.promoted.last_module_index : program.last_module_index;
 	const auto profile = SpirvProfile(m_graphics);
 	options.profile    = &profile;
-	const auto compile_spec = CanonicalizeModuleSpecialization(
-	    program.resource_plan, program.modules, program.specialization,
-	    profile.dynamic_indirect_buffers);
+	const auto compile_spec =
+	    CanonicalizeModuleSpecialization(plan, mods, spec, profile.dynamic_indirect_buffers);
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 	                                               compile_spec, push_data);
 	auto info = std::move(result.program).TakeCompiledInfo();
@@ -862,22 +875,23 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	ShaderRecompiler::IR::Writer inputs;
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
 	                            info.bindings.push_data_start_dword, compile_spec,
-	                            program.resource_plan.keep_payload_scalar_reads_on_gpu);
+	                            plan.keep_payload_scalar_reads_on_gpu,
+	                            plan.keep_raw_buffers_on_gpu);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
-	auto& module = program.modules.emplace_back(ShaderModule {
+	auto& module = mods.emplace_back(ShaderModule {
 	    .id             = id,
 	    .module         = CompileSPV(result.spirv, m_graphics.device),
 	    .info           = std::move(info),
 	    .specialization = compile_spec,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
-	PrepareModuleCompatCache(program.resource_plan, module);
-	program.last_module_index = program.modules.size() - 1u;
+	PrepareModuleCompatCache(plan, module);
+	last_ix = mods.size() - 1u;
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
 	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
@@ -895,11 +909,294 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	} else if (key.stage == ShaderType::Mesh) {
 		module.mesh_task = options.input_info.vertex->indirect_draw;
 	}
-	// Programs with GPU-selected calls depend on their callees' current code.
-	if (program.call_source == nullptr) {
+	// Programs with GPU-selected calls depend on their callees' current code, and
+	// raw-buffer BDA promotions bind run-specific observed guest write ranges.
+	if (program.call_source == nullptr && !use_promoted && !plan.keep_raw_buffers_on_gpu) {
 		StoreModule(key, program, module, result.spirv);
 	}
 	return module;
+}
+
+namespace {
+
+bool SourceHasMemoryRead(const ShaderRecompiler::IR::ResourcePlan& plan, uint32_t source_index) {
+	if (source_index >= plan.descriptor_sources.size()) {
+		return false;
+	}
+	const auto&                                            source = plan.descriptor_sources[source_index];
+	std::vector<ShaderRecompiler::IR::Value>               work;
+	std::unordered_set<const ShaderRecompiler::IR::Inst*>  visited;
+	work.reserve(source.dword_count);
+	for (uint32_t w = 0; w < source.dword_count; ++w) {
+		work.push_back(source.dwords[w]);
+	}
+	while (!work.empty()) {
+		const auto v = work.back().Resolve();
+		work.pop_back();
+		if (v.IsImmediate()) continue;
+		const auto* inst = v.TryInstruction();
+		if (inst == nullptr || !visited.insert(inst).second) continue;
+		const auto op = inst->GetOpcode();
+		if (op == ShaderRecompiler::IR::ValueOpcode::LoadAddressU32 ||
+		    op == ShaderRecompiler::IR::ValueOpcode::ReadConstBuffer ||
+		    op == ShaderRecompiler::IR::ValueOpcode::ReadConst) {
+			return true;
+		}
+		for (size_t i = 0; i < inst->NumArgs(); ++i) {
+			work.push_back(inst->Arg(i));
+		}
+	}
+	return false;
+}
+
+void CoalesceGuestRanges(std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	if (ranges.size() <= 1u) return;
+	std::ranges::sort(ranges, [](const auto& a, const auto& b) {
+		return a.first != b.first ? a.first < b.first : a.second < b.second;
+	});
+	size_t out = 0;
+	for (size_t i = 1; i < ranges.size(); ++i) {
+		const uint64_t prev_end = ranges[out].first + ranges[out].second;
+		const uint64_t cur_end  = ranges[i].first + ranges[i].second;
+		if (ranges[i].first <= prev_end) {
+			if (cur_end > prev_end) {
+				ranges[out].second = cur_end - ranges[out].first;
+			}
+		} else {
+			ranges[++out] = ranges[i];
+		}
+	}
+	ranges.resize(out + 1u);
+}
+
+uint32_t ComputeSrtUserDataMask(const ShaderRecompiler::IR::ResourcePlan& plan) {
+	std::vector<ShaderRecompiler::IR::Value>              work;
+	std::unordered_set<const ShaderRecompiler::IR::Inst*> visited;
+	for (const auto& read: plan.srt_reads) {
+		if (!read.value.IsEmpty()) {
+			work.push_back(read.value);
+		}
+	}
+	for (const auto& buf: plan.info.buffers) {
+		if (!SourceHasMemoryRead(plan, buf.source)) continue;
+		const auto& source = plan.descriptor_sources[buf.source];
+		for (uint32_t w = 0; w < source.dword_count; ++w) {
+			if (!source.dwords[w].IsEmpty()) {
+				work.push_back(source.dwords[w]);
+			}
+		}
+	}
+	for (const auto& block: plan.control_flow) {
+		if (!block.condition.IsEmpty()) {
+			work.push_back(block.condition);
+		}
+	}
+	uint32_t mask = 0u;
+	while (!work.empty()) {
+		const auto v = work.back().Resolve();
+		work.pop_back();
+		if (v.IsEmpty() || v.IsImmediate()) continue;
+		const auto* inst = v.TryInstruction();
+		if (inst == nullptr || !visited.insert(inst).second) continue;
+		if (inst->GetOpcode() == ShaderRecompiler::IR::ValueOpcode::GetUserData) {
+			const uint32_t reg = ShaderRecompiler::IR::RegIndex(inst->Arg(0).ScalarRegister());
+			if (reg >= plan.user_data_base && reg - plan.user_data_base < 32u) {
+				mask |= 1u << (reg - plan.user_data_base);
+			}
+			continue;
+		}
+		for (size_t i = 0; i < inst->NumArgs(); ++i) {
+			if (!inst->Arg(i).IsEmpty()) {
+				work.push_back(inst->Arg(i));
+			}
+		}
+	}
+	return mask;
+}
+
+uint64_t HashMaskedUserData(std::span<const uint32_t> user_data, uint32_t mask) {
+	uint64_t h    = 0xcbf29ce484222325ull ^ mask;
+	uint32_t bits = mask;
+	while (bits != 0u) {
+		const uint32_t slot = static_cast<uint32_t>(std::countr_zero(bits));
+		bits &= bits - 1u;
+		const uint32_t val = slot < user_data.size() ? user_data[slot] : 0u;
+		h ^= val;
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+bool AreObservedWriteRangesMapped(const RenderContext&                              context,
+                                  const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	for (const auto& [begin, size]: ranges) {
+		if (size == 0u || !context.IsMapped(begin, size)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+bool PipelineCache::RecordObservedRawSrtBuffers(
+    const ShaderRecompiler::IR::ResourcePlan&     plan,
+    const ShaderRecompiler::IR::ResourceSnapshot& resources,
+    Program::RawSrtObservation&                   obs_state) {
+	const auto&  buffers = plan.info.buffers;
+	const size_t count   = std::min(buffers.size(), resources.buffers.size());
+	if (obs_state.buffers.size() < buffers.size()) {
+		obs_state.buffers.resize(buffers.size());
+	}
+	bool changed = false;
+	for (size_t i = 0; i < count; ++i) {
+		const auto& meta = buffers[i];
+		auto&       obs  = obs_state.buffers[i];
+		obs.written |= meta.written;
+		const auto desc = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		if (desc.Type() != 0u) continue;
+		const uint64_t addr = desc.Base48();
+		const uint64_t size = ShaderRecompiler::IR::BufferBindingSize(meta, desc);
+		if (addr == 0 || size == 0 || UINT64_MAX - addr < size) continue;
+		if (desc.NumRecords() == UINT32_MAX || size >= (uint64_t {1} << 30u)) {
+			if (!obs.sentinel) {
+				obs.sentinel = true;
+				changed      = true;
+			}
+			continue;
+		}
+		const uint64_t end = addr + size;
+		if (obs.samples > 0 && (addr != obs.last_addr || size != obs.last_size)) {
+			obs.moved = true;
+		}
+		obs.min_addr  = std::min(obs.min_addr, addr);
+		obs.max_end   = std::max(obs.max_end, end);
+		obs.last_addr = addr;
+		obs.last_size = size;
+		if (obs.samples == 0) {
+			changed = true;
+		}
+		++obs.samples;
+		if (!obs.overflowed) {
+			bool covered = false;
+			for (const auto& [r_begin, r_size]: obs.discrete_ranges) {
+				if (addr >= r_begin && end <= r_begin + r_size) {
+					covered = true;
+					break;
+				}
+			}
+			if (!covered) {
+				obs.discrete_ranges.emplace_back(addr, size);
+				CoalesceGuestRanges(obs.discrete_ranges);
+				changed = true;
+				if (obs.discrete_ranges.size() > Program::ObservedBufferRange::kMaxDiscreteRanges) {
+					obs.overflowed = true;
+					obs.discrete_ranges.clear();
+				}
+			}
+		}
+	}
+	if (changed) {
+		obs_state.ranges_dirty = true;
+	}
+	return changed;
+}
+
+bool PipelineCache::TryBuildObservedIndirectRanges(RenderContext&                            context,
+                                                   const ShaderRecompiler::IR::ResourcePlan& plan,
+                                                   Program::RawSrtObservation& obs_state,
+                                                   std::string*                reject_reason) {
+	constexpr uint64_t kMaxObservedStaticBytes = 16ull * 1024 * 1024;
+	constexpr uint64_t kMaxObservedPoolBytes   = 32ull * 1024 * 1024;
+	const auto&        buffers                 = plan.info.buffers;
+	auto&              cache                   = context.GetBufferCache();
+	obs_state.ranges_dirty                     = false;
+	std::vector<std::pair<uint64_t, uint64_t>> write_ranges;
+	std::vector<std::pair<uint64_t, uint64_t>> read_ranges;
+
+	for (size_t i = 0; i < buffers.size() && i < obs_state.buffers.size(); ++i) {
+		if (!SourceHasMemoryRead(plan, buffers[i].source)) {
+			continue;
+		}
+		const auto& obs = obs_state.buffers[i];
+		if (obs.written) {
+			if (obs.samples == 0) {
+				if (reject_reason != nullptr) {
+					*reject_reason = fmt::format("buf[{}]_samples=0", i);
+				}
+				return false;
+			}
+			if (obs.sentinel || obs.min_addr >= obs.max_end) {
+				obs_state.rejected = true;
+				if (reject_reason != nullptr) {
+					*reject_reason = fmt::format("buf[{}]_sentinel", i);
+				}
+				return false;
+			}
+			if (!obs.overflowed && !obs.discrete_ranges.empty()) {
+				uint64_t total_bytes = 0;
+				for (const auto& [b, s]: obs.discrete_ranges) {
+					if (s == 0 || !context.IsMapped(b, s)) {
+						obs_state.rejected = true;
+						if (reject_reason != nullptr) {
+							*reject_reason = fmt::format("buf[{}]_discrete_unmapped", i);
+						}
+						return false;
+					}
+					total_bytes += s;
+				}
+				if (total_bytes > kMaxObservedStaticBytes) {
+					obs_state.rejected = true;
+					if (reject_reason != nullptr) {
+						*reject_reason = fmt::format("buf[{}]_discrete_too_large_{}MB", i,
+						                             total_bytes / (1024 * 1024));
+					}
+					return false;
+				}
+				for (const auto& range: obs.discrete_ranges) {
+					write_ranges.push_back(range);
+				}
+			} else {
+				const uint64_t begin = Common::AlignDown(obs.min_addr, BufferCache::CACHING_PAGESIZE);
+				const uint64_t end   = Common::AlignUp(obs.max_end, BufferCache::CACHING_PAGESIZE);
+				if (end > begin && end - begin <= kMaxObservedStaticBytes &&
+				    !cache.IsRegionCpuModified(begin, end - begin) &&
+				    context.IsMapped(begin, end - begin)) {
+					write_ranges.emplace_back(begin, end - begin);
+				} else {
+					obs_state.rejected = true;
+					if (reject_reason != nullptr) {
+						const uint64_t span    = end > begin ? (end - begin) : 0u;
+						const bool     mapped  = span > 0 && context.IsMapped(begin, span);
+						const bool     cpu_mod = span > 0 && cache.IsRegionCpuModified(begin, span);
+						*reject_reason = fmt::format("buf[{}]_overflow_span={}MB_cpuMod={}_mapped={}",
+						                             i, span / (1024 * 1024), cpu_mod ? 1 : 0,
+						                             mapped ? 1 : 0);
+					}
+					return false;
+				}
+			}
+		} else if (obs.samples > 0 && !obs.sentinel && obs.min_addr < obs.max_end) {
+			if (!obs.overflowed && !obs.discrete_ranges.empty()) {
+				for (const auto& [b, s]: obs.discrete_ranges) {
+					if (s <= kMaxObservedPoolBytes && context.IsMapped(b, s)) {
+						read_ranges.emplace_back(b, s);
+					}
+				}
+			} else {
+				const uint64_t size = obs.max_end - obs.min_addr;
+				if (size <= kMaxObservedPoolBytes && context.IsMapped(obs.min_addr, size)) {
+					read_ranges.emplace_back(obs.min_addr, size);
+				}
+			}
+		}
+	}
+
+	CoalesceGuestRanges(write_ranges);
+	CoalesceGuestRanges(read_ranges);
+	obs_state.write_ranges = std::move(write_ranges);
+	obs_state.read_ranges  = std::move(read_ranges);
+	return true;
 }
 
 template <typename InputInfo>
@@ -950,50 +1247,207 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
-	const auto bind = [&](const ShaderModule& module) {
-		input_info.stage = {.module         = &module,
-		                    .resources      = &entry->second.resources,
-		                    .specialization = &entry->second.specialization};
+	const auto bind = [&](const ShaderModule&                               module,
+	                      const ShaderRecompiler::IR::ResourceSnapshot&     res,
+	                      const ShaderRecompiler::IR::ResourceSpecialization& spec,
+	                      const std::vector<std::pair<uint64_t, uint64_t>>* write_ranges = nullptr,
+	                      const std::vector<std::pair<uint64_t, uint64_t>>* read_ranges = nullptr) {
+		input_info.stage = {.module                = &module,
+		                    .resources             = &res,
+		                    .specialization        = &spec,
+		                    .indirect_write_ranges = write_ranges,
+		                    .indirect_read_ranges  = read_ranges};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
-	bool source_changed           = false;
-	bool promote_gpu_scalar_reads = false;
+	bool                        source_changed           = false;
+	bool                        promote_gpu_scalar_reads = false;
+	bool                        promote_raw_buffers      = false;
+	bool                        compile_promoted_variant = false;
+	Program::RawSrtObservation* obs_state                = nullptr;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
-		ShaderModule* module = nullptr;
-		const uint64_t srt_gpu_dirty_before = ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount();
-		if (cached.call_source) {
-			source_changed = cached.RefreshCallSource(runtime);
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
-		} else {
-			module = cached.FindModule<false>(runtime, push_data);
-		}
-		const bool hit_gpu_dirty =
-		    read_context.hit_gpu_dirty ||
-		    ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount() != srt_gpu_dirty_before;
-		if (hit_gpu_dirty &&
-		    cached.resource_plan.has_payload_scalar_reads &&
-		    !cached.resource_plan.keep_payload_scalar_reads_on_gpu &&
-		    (module == nullptr ||
-		     (!module->info.info.ray_query && !module->info.info.bvh && !module->info.info.bvh8))) {
-			if (++cached.gpu_dirty_srt_hits >= 2u) {
-				promote_gpu_scalar_reads = true;
+		uint64_t cur_map_epoch = 0;
+		if (options.stage == ShaderType::Compute && m_context != nullptr && !cached.call_source &&
+		    cached.resource_plan.has_promotable_raw_buffer_srt) {
+			if (!cached.srt_mask_computed) {
+				cached.srt_user_data_mask = ComputeSrtUserDataMask(cached.resource_plan);
+				cached.srt_mask_computed  = true;
+			}
+			cur_map_epoch = m_context->MappingEpoch();
+			if (cached.sig_map_epoch != cur_map_epoch) {
+				cached.sig_map_epoch              = cur_map_epoch;
+				cached.sig_observations.clear();
+				cached.global_observation         = {};
+				cached.use_global_srt_observation = false;
+			}
+			const uint64_t srt_sig = HashMaskedUserData(user_data, cached.srt_user_data_mask);
+			if (!cached.use_global_srt_observation) {
+				auto it = cached.sig_observations.find(srt_sig);
+				if (it == cached.sig_observations.end()) {
+					const size_t sz           = cached.sig_observations.size();
+					bool         any_repeated = false;
+					bool         any_hot_or_ready = false;
+					for (const auto& [k, v]: cached.sig_observations) {
+						if (v.seen_hits >= 2u || v.gpu_dirty_hits >= 2u || v.ranges_ready) {
+							any_repeated = true;
+						}
+						if (v.ranges_ready || v.seen_hits >= 4u || v.gpu_dirty_hits >= 4u) {
+							any_hot_or_ready = true;
+						}
+					}
+					if (sz >= Program::kFastRingSrtThreshold && !any_repeated) {
+						cached.use_global_srt_observation = true;
+						cached.sig_observations.clear();
+						cached.global_observation = {};
+						obs_state                 = &cached.global_observation;
+					} else if (sz >= Program::kMaxTrackedSrtSignatures) {
+						auto cold_it = cached.sig_observations.end();
+						if (any_hot_or_ready) {
+							for (auto cand = cached.sig_observations.begin();
+							     cand != cached.sig_observations.end(); ++cand) {
+								if (!cand->second.ranges_ready && cand->second.seen_hits <= 1u &&
+								    cand->second.gpu_dirty_hits <= 1u) {
+									cold_it = cand;
+									break;
+								}
+							}
+						}
+						if (cold_it != cached.sig_observations.end()) {
+							cached.sig_observations.erase(cold_it);
+							obs_state = &cached.sig_observations[srt_sig];
+						} else {
+							cached.use_global_srt_observation = true;
+							cached.sig_observations.clear();
+							cached.global_observation = {};
+							obs_state                 = &cached.global_observation;
+						}
+					} else {
+						obs_state = &cached.sig_observations[srt_sig];
+					}
+				} else {
+					obs_state = &it->second;
+				}
+			} else {
+				obs_state = &cached.global_observation;
+			}
+			if (obs_state->ranges_ready &&
+			    !AreObservedWriteRangesMapped(*m_context, obs_state->write_ranges)) {
+				*obs_state = {};
+			}
+			if (cached.promoted.compiled && obs_state->ranges_ready) {
+				if (ShaderModule* pmod = cached.FindModule<false>(runtime, push_data, true)) {
+					return bind(*pmod, cached.promoted.resources, cached.promoted.specialization,
+					            &obs_state->write_ranges, &obs_state->read_ranges);
+				}
+				compile_promoted_variant = true;
 			}
 		}
-		if (module != nullptr && !promote_gpu_scalar_reads) return bind(*module);
+
+		if (!compile_promoted_variant) {
+			ShaderModule*  module = nullptr;
+			const uint64_t srt_gpu_dirty_before = ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount();
+			if (cached.call_source) {
+				source_changed = cached.RefreshCallSource(runtime);
+				if (!source_changed) module = cached.FindModule<true>(runtime, push_data, false);
+			} else {
+				module = cached.FindModule<false>(runtime, push_data, false);
+			}
+			if (module != nullptr && obs_state != nullptr) {
+				++obs_state->seen_hits;
+				if (!obs_state->rejected) {
+					(void)RecordObservedRawSrtBuffers(cached.resource_plan, cached.resources,
+					                                  *obs_state);
+				}
+			}
+			const bool hit_gpu_dirty =
+			    read_context.hit_gpu_dirty ||
+			    ShaderRecompiler::IR::SrtWalkerGpuDirtyReadCount() != srt_gpu_dirty_before;
+			if (obs_state != nullptr && !obs_state->rejected &&
+			    (hit_gpu_dirty || cached.promoted.compiled) &&
+			    (module == nullptr ||
+			     (!module->info.info.ray_query && !module->info.info.bvh &&
+			      !module->info.info.bvh8))) {
+				if (obs_state->gpu_dirty_hits == 0) {
+					obs_state->mapping_epoch = cur_map_epoch;
+				}
+				++obs_state->gpu_dirty_hits;
+				const uint64_t cur_frame =
+				    m_context->HasGpu() ? m_context->GetGpu().GetFrameNum()
+				                        : obs_state->gpu_dirty_hits;
+				if (cur_frame != obs_state->last_frame) {
+					obs_state->last_frame = cur_frame;
+					++obs_state->gpu_dirty_frames;
+				}
+				const uint32_t min_req = cached.promoted.compiled ? 2u : 4u;
+				if (obs_state->gpu_dirty_hits >= min_req &&
+				    obs_state->gpu_dirty_frames >= min_req && obs_state->ranges_dirty) {
+					std::string reason;
+					if (TryBuildObservedIndirectRanges(*m_context, cached.resource_plan, *obs_state,
+					                                   &reason)) {
+						obs_state->mapping_epoch = cur_map_epoch;
+						obs_state->ranges_ready  = true;
+						if (!cached.promoted.compiled) {
+							promote_raw_buffers = true;
+						}
+					} else {
+						if (!cached.promo_skip_logged) {
+							cached.promo_skip_logged = true;
+							PipelineCacheLog(
+							    "PipelineCache: raw/scalar SRT promotion skipped shader=0x{:016x} "
+							    "reason={} mode={} sigs={}",
+							    params.hash, reason,
+							    cached.use_global_srt_observation ? "global" : "per_sig",
+							    cached.sig_observations.size());
+						}
+					}
+				}
+			}
+			if (hit_gpu_dirty && options.stage == ShaderType::Compute && m_context != nullptr &&
+			    !cached.resource_plan.has_promotable_raw_buffer_srt && !cached.promo_skip_logged) {
+				if (!cached.resource_plan.has_payload_scalar_reads) {
+					++cached.gpu_dirty_srt_hits;
+				}
+				if (cached.gpu_dirty_srt_hits >= 3u) {
+					cached.promo_skip_logged = true;
+					PipelineCacheLog(
+					    "PipelineCache: raw/scalar SRT not promotable in IR shader=0x{:016x} "
+					    "imgs={} samps={} rt={}/{}/{}",
+					    params.hash, cached.resource_plan.info.images.size(),
+					    cached.resource_plan.info.samplers.size(),
+					    module != nullptr && module->info.info.ray_query ? 1 : 0,
+					    module != nullptr && module->info.info.bvh ? 1 : 0,
+					    module != nullptr && module->info.info.bvh8 ? 1 : 0);
+				}
+			}
+			if (!promote_raw_buffers && hit_gpu_dirty &&
+			    cached.resource_plan.has_payload_scalar_reads &&
+			    !cached.resource_plan.keep_payload_scalar_reads_on_gpu &&
+			    (module == nullptr ||
+			     (!module->info.info.bvh &&
+			      (!module->info.info.ray_query || module->info.info.bvh8)))) {
+				if (++cached.gpu_dirty_srt_hits >= 2u) {
+					promote_gpu_scalar_reads = true;
+				}
+			}
+			if (module != nullptr && !promote_gpu_scalar_reads && !promote_raw_buffers) {
+				return bind(*module, cached.resources, cached.specialization);
+			}
+		}
 	}
 
+	const bool compiling_promoted = promote_raw_buffers || compile_promoted_variant;
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	options.keep_payload_scalar_reads_on_gpu =
-	    promote_gpu_scalar_reads ||
+	    promote_gpu_scalar_reads || compiling_promoted ||
 	    (entry != m_program_cache.end() &&
 	     entry->second.resource_plan.keep_payload_scalar_reads_on_gpu);
+	options.keep_raw_buffers_on_gpu = compiling_promoted;
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
@@ -1031,6 +1485,30 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto& program = entry->second;
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
+	} else if (promote_raw_buffers) {
+		auto& program = entry->second;
+		program.promoted.resource_plan =
+		    ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
+		    program.promoted.resource_plan, runtime, program.promoted.resources,
+		    program.promoted.specialization));
+		program.promoted.compiled = true;
+		PipelineCacheLog(
+		    "PipelineCache: promoted raw/scalar SRT buffers to GPU BDA "
+		    "shader=0x{:016x} mode={} write_ranges={} read_ranges={} srt_reads_after={}",
+		    params.hash, program.use_global_srt_observation ? "global" : "per_sig",
+		    obs_state->write_ranges.size(), obs_state->read_ranges.size(),
+		    program.promoted.resource_plan.srt_reads.size());
+		return bind(CompileModule(program, entry->first, options, std::move(translated), push_data,
+		                          true),
+		            program.promoted.resources, program.promoted.specialization,
+		            &obs_state->write_ranges, &obs_state->read_ranges);
+	} else if (compile_promoted_variant) {
+		auto& program = entry->second;
+		return bind(CompileModule(program, entry->first, options, std::move(translated), push_data,
+		                          true),
+		            program.promoted.resources, program.promoted.specialization,
+		            &obs_state->write_ranges, &obs_state->read_ranges);
 	} else if (promote_gpu_scalar_reads) {
 		auto& program = entry->second;
 		for (const auto& old_module: program.modules) {
@@ -1039,6 +1517,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		program.modules.clear();
 		program.last_module_index = 0;
 		program.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		program.srt_mask_computed          = false;
+		program.use_global_srt_observation = false;
+		program.sig_observations.clear();
+		program.global_observation = {};
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
@@ -1046,12 +1528,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		for (auto& mod : entry->second.modules) {
 			PrepareModuleCompatCache(entry->second.resource_plan, mod);
 		}
-		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
-			return bind(*module);
+		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, false)) {
+			return bind(*module, entry->second.resources, entry->second.specialization);
 		}
 	}
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	                          push_data, false),
+	            entry->second.resources, entry->second.specialization);
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -1078,6 +1561,9 @@ PipelineCache::~PipelineCache() {
 	destroy(m_compute_pipelines);
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+		}
+		for (const auto& module: program.promoted.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
 		}
 	}

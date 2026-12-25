@@ -107,13 +107,14 @@ Program& Program::operator=(Program&& other) noexcept {
 
 CompiledShaderInfo Program::TakeCompiledInfo() && {
 	CompiledShaderInfo result {
-	    .stage              = stage,
-	    .shader_hash        = shader_hash,
-	    .wave_size          = wave_size,
-	    .user_data_base     = user_data_base,
-	    .has_address_writes = has_address_writes,
-	    .info               = std::move(info),
-	    .bindings           = std::move(bindings),
+	    .stage                      = stage,
+	    .shader_hash                = shader_hash,
+	    .wave_size                  = wave_size,
+	    .user_data_base             = user_data_base,
+	    .has_address_writes         = has_address_writes,
+	    .has_indirect_buffer_writes = has_indirect_buffer_writes,
+	    .info                       = std::move(info),
+	    .bindings                   = std::move(bindings),
 	};
 	for (const auto& output: result.info.outputs) {
 		if (output.kind == StageOutputKind::Parameter && output.index < 32) {
@@ -503,9 +504,9 @@ void ValidateProgram(const Program& program) {
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
-				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
-					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or formatted DWORD load");
+				    !memory.SupportsIndirectBufferAccess(inst.GetOpcode())) {
+					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4 "
+					            "load/store, raw 32-bit atomic, or formatted DWORD load");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =
