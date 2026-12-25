@@ -76,6 +76,7 @@ template <typename T>
 void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
                             const ShaderTextureResource& descriptor, uint64_t size);
 void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage);
+void PreOwnIndirectBufferRanges(RenderContext& context, const ShaderStageRuntime& stage);
 
 } // namespace Libs::Graphics
 

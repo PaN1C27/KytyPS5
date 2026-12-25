@@ -127,8 +127,8 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 		EXIT_IF(resources.buffers.size() != spec.buffers.size() ||
 		        resources.buffers.size() < program.bindings.base_buffer_count);
 	}
-	// Address writes reach memory outside the bound buffer descriptors.
-	bool has_writes = program.has_address_writes;
+	// Address and indirect-buffer writes reach memory outside the bound buffer descriptors.
+	bool has_writes = program.has_address_writes || program.has_indirect_buffer_writes;
 	for (uint32_t i = 0; i < resources.buffers.size(); i++) {
 		const uint32_t meta_index =
 		    (!program.bindings.dynamic_indirect_buffers || i < program.bindings.base_buffer_count)

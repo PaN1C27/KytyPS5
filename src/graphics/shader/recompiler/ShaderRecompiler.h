@@ -24,6 +24,7 @@ struct CompileOptions {
 	bool                        dump_ir                           = true;
 	bool                        emit_debug_info                   = false;
 	bool                        keep_payload_scalar_reads_on_gpu  = false;
+	bool                        keep_raw_buffers_on_gpu           = false;
 	const Spirv::Profile*       profile                           = &Spirv::DefaultProfile;
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;

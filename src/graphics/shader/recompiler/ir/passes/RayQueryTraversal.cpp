@@ -1203,18 +1203,59 @@ bool MatchAdd64Slots(const Program& program, Value node_base_64, std::array<uint
 		       it_hi->second.base_slots == std::array {base_lo, base_hi} &&
 		       it_hi->second.offset == 0x24u;
 	};
-	const auto check_quad = [&](std::optional<uint32_t> alo, std::optional<uint32_t> blo,
-	                            std::optional<uint32_t> ahi, std::optional<uint32_t> bhi) {
-		if (!alo || !blo || !ahi || !bhi) return false;
-		const std::array<std::array<uint32_t, 4>, 4> candidates {{
-		    {*alo, *ahi, *blo, *bhi},
-		    {*alo, *bhi, *blo, *ahi},
-		    {*blo, *bhi, *alo, *ahi},
-		    {*blo, *ahi, *alo, *bhi},
+	const auto match_direct_ptr_load = [&](Value v, std::array<uint32_t, 2>& base_slots,
+	                                       uint32_t& out_offset) -> bool {
+		const auto* read = Producer(PeelZeroSelect(v), ValueOpcode::LoadAddressU32);
+		if (read == nullptr || read->NumArgs() < 2u) return false;
+		const auto mem_idx = read->Flags<MemoryFlags>().index;
+		if (mem_idx >= program.memory_info.size()) return false;
+		const auto& mem = program.memory_info[mem_idx];
+		if (mem.address_is_full ||
+		    (mem.kind != ResourceKind::ScalarAddress && mem.kind != ResourceKind::Global)) {
+			return false;
+		}
+		const auto* addr = Producer(read->Arg(0), ValueOpcode::GetAddressResource);
+		if (addr == nullptr || addr->NumArgs() < 2u) return false;
+		const auto base_lo = Slot(addr->Arg(0));
+		const auto base_hi = Slot(addr->Arg(1));
+		if (!base_lo || !base_hi) return false;
+		uint32_t   off  = mem.offset;
+		const auto arg1 = read->Arg(1).Resolve();
+		if (arg1.IsImmediate() && arg1.GetType() == Type::U32) {
+			off += arg1.U32();
+		} else if (!arg1.IsEmpty()) {
+			return false;
+		}
+		base_slots = {*base_lo, *base_hi};
+		out_offset = off;
+		return true;
+	};
+	const auto is_nbo_of_val = [&](Value nbo_lo_val, Value nbo_hi_val, uint32_t base_lo,
+	                               uint32_t base_hi) -> bool {
+		const auto s_lo = Slot(PeelZeroSelect(nbo_lo_val));
+		const auto s_hi = Slot(PeelZeroSelect(nbo_hi_val));
+		if (s_lo && s_hi) {
+			return is_nbo_of(*s_lo, *s_hi, base_lo, base_hi);
+		}
+		std::array<uint32_t, 2> lo_base {}, hi_base {};
+		uint32_t                lo_off = 0, hi_off = 0;
+		return match_direct_ptr_load(nbo_lo_val, lo_base, lo_off) &&
+		       match_direct_ptr_load(nbo_hi_val, hi_base, hi_off) &&
+		       lo_base == std::array {base_lo, base_hi} && lo_off == 0x20u &&
+		       hi_base == std::array {base_lo, base_hi} && hi_off == 0x24u;
+	};
+	const auto check_quad = [&](Value alo, Value blo, Value ahi, Value bhi) {
+		const std::array<std::array<Value, 4>, 4> candidates {{
+		    {alo, ahi, blo, bhi},
+		    {alo, bhi, blo, ahi},
+		    {blo, bhi, alo, ahi},
+		    {blo, ahi, alo, bhi},
 		}};
 		for (const auto& c: candidates) {
-			if (is_nbo_of(c[2], c[3], c[0], c[1])) {
-				tlas = {c[0], c[1]};
+			const auto base_lo = Slot(PeelZeroSelect(c[0]));
+			const auto base_hi = Slot(PeelZeroSelect(c[1]));
+			if (base_lo && base_hi && is_nbo_of_val(c[2], c[3], *base_lo, *base_hi)) {
+				tlas = {*base_lo, *base_hi};
 				return true;
 			}
 		}
@@ -1225,7 +1266,7 @@ bool MatchAdd64Slots(const Program& program, Value node_base_64, std::array<uint
 		const auto* lhs = Producer(add64->Arg(0), ValueOpcode::CompositeConstructU64);
 		const auto* rhs = Producer(add64->Arg(1), ValueOpcode::CompositeConstructU64);
 		if (lhs != nullptr && rhs != nullptr &&
-		    check_quad(Slot(lhs->Arg(0)), Slot(rhs->Arg(0)), Slot(lhs->Arg(1)), Slot(rhs->Arg(1)))) {
+		    check_quad(lhs->Arg(0), rhs->Arg(0), lhs->Arg(1), rhs->Arg(1))) {
 			return true;
 		}
 	}
@@ -1234,9 +1275,6 @@ bool MatchAdd64Slots(const Program& program, Value node_base_64, std::array<uint
 	const auto* sum_lo = Producer(pair->Arg(0), ValueOpcode::IAdd32);
 	const auto* sum_hi = Producer(pair->Arg(1), ValueOpcode::IAdd32);
 	if (sum_lo == nullptr || sum_hi == nullptr) return false;
-	const auto alo = Slot(sum_lo->Arg(0));
-	const auto blo = Slot(sum_lo->Arg(1));
-	if (!alo || !blo) return false;
 	// sum_hi is IAdd32(IAdd32(a_hi, b_hi), SelectU32(carry, 1, 0)) (operands in either order).
 	for (uint32_t side = 0; side < 2; ++side) {
 		const auto* hi_add = Producer(sum_hi->Arg(side), ValueOpcode::IAdd32);
@@ -1245,7 +1283,7 @@ bool MatchAdd64Slots(const Program& program, Value node_base_64, std::array<uint
 		if (Immediate(carry->Arg(1)) != 1u || Immediate(carry->Arg(2)) != 0u) continue;
 		const auto* cmp = Producer(carry->Arg(0), ValueOpcode::ULessThan32);
 		if (cmp == nullptr || cmp->Arg(0).Resolve().TryInstruction() != sum_lo) continue;
-		if (check_quad(alo, blo, Slot(hi_add->Arg(0)), Slot(hi_add->Arg(1)))) {
+		if (check_quad(sum_lo->Arg(0), sum_lo->Arg(1), hi_add->Arg(0), hi_add->Arg(1))) {
 			return true;
 		}
 	}

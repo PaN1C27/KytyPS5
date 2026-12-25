@@ -96,6 +96,44 @@ struct MemoryInfo {
 		        opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		if (formatted || typed) return false;
+		if (data_bits == 8u) return opcode == ValueOpcode::StoreBufferU8;
+		if (data_bits == 16u) return opcode == ValueOpcode::StoreBufferU16;
+		return data_bits == 32u &&
+		       (opcode == ValueOpcode::StoreBufferU32 || opcode == ValueOpcode::StoreBufferU32x2 ||
+		        opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4);
+	}
+
+	[[nodiscard]] bool SupportsIndirectBufferAtomic(ValueOpcode opcode) const {
+		if (formatted || typed || data_bits != 32u) return false;
+		switch (opcode) {
+			case ValueOpcode::BufferAtomicSwap32:
+			case ValueOpcode::BufferAtomicCmpSwap32:
+			case ValueOpcode::BufferAtomicIAdd32:
+			case ValueOpcode::BufferAtomicISub32:
+			case ValueOpcode::BufferAtomicSMin32:
+			case ValueOpcode::BufferAtomicUMin32:
+			case ValueOpcode::BufferAtomicSMax32:
+			case ValueOpcode::BufferAtomicUMax32:
+			case ValueOpcode::BufferAtomicAnd32:
+			case ValueOpcode::BufferAtomicOr32:
+			case ValueOpcode::BufferAtomicXor32:
+			case ValueOpcode::BufferAtomicFMin32:
+			case ValueOpcode::BufferAtomicFMax32: return true;
+			default: return false;
+		}
+	}
+
+	[[nodiscard]] bool SupportsIndirectBufferAccess(ValueOpcode opcode) const {
+		return SupportsIndirectBufferLoad(opcode) || SupportsIndirectBufferStore(opcode) ||
+		       SupportsIndirectBufferAtomic(opcode);
+	}
+
+	[[nodiscard]] bool SupportsPromotableRawIndirectBufferAccess(ValueOpcode opcode) const {
+		return !formatted && !typed && SupportsIndirectBufferAccess(opcode);
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 
@@ -788,8 +826,9 @@ struct CompiledShaderInfo {
 	uint64_t   shader_hash        = 0;
 	uint32_t   wave_size          = 64;
 	uint32_t   user_data_base     = 0;
-	uint32_t   param_export_mask  = 0;
-	bool       has_address_writes = false;
+	uint32_t   param_export_mask          = 0;
+	bool       has_address_writes         = false;
+	bool       has_indirect_buffer_writes = false;
 	ShaderInfo info;
 	Bindings   bindings;
 };
@@ -842,8 +881,10 @@ struct ResourcePlan {
 	bool                                capture_specialization_reads = false;
 	bool                                srt_plan_complete               = false;
 	bool                                resource_tracking_complete      = false;
-	bool                                has_payload_scalar_reads        = false;
+	bool                                has_payload_scalar_reads         = false;
 	bool                                keep_payload_scalar_reads_on_gpu = false;
+	bool                                has_promotable_raw_buffer_srt    = false;
+	bool                                keep_raw_buffers_on_gpu          = false;
 	ShaderInfo                          info;
 	UniformFillPlan                     uniform_fill;
 	UniformCopy                         uniform_copy;
@@ -891,8 +932,9 @@ struct Program: ResourcePlan {
 	// Typed memory and export instructions reference shader-local metadata by dense index.
 	// Decoder-only details (such as NSA register numbers) have already become IR operands.
 	std::vector<ExportInfo>       export_info;
-	bool                          has_address_writes = false;
-	bool                          shader_info_complete = false;
+	bool                          has_address_writes         = false;
+	bool                          has_indirect_buffer_writes = false;
+	bool                          shader_info_complete       = false;
 	struct SrtPointerLoad {
 		std::array<uint32_t, 2> base_slots {};
 		uint32_t                offset = 0;

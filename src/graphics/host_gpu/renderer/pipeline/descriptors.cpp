@@ -1449,6 +1449,39 @@ void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
 	}
 }
 
+void PreOwnIndirectBufferRanges(RenderContext& context, const ShaderStageRuntime& stage) {
+	auto& cache = context.GetBufferCache();
+	if (stage.indirect_read_ranges != nullptr) {
+		for (const auto& [begin, size]: *stage.indirect_read_ranges) {
+			if (size == 0 || !context.IsMapped(begin, size)) continue;
+			bool           all_cached = true;
+			const uint64_t end        = begin + size;
+			for (uint64_t p = Common::AlignDown(begin, BufferCache::CACHING_PAGESIZE); p < end;
+			     p += BufferCache::CACHING_PAGESIZE) {
+				if (!cache.IsPageCached(p)) {
+					all_cached = false;
+					break;
+				}
+			}
+			if (!all_cached) {
+				(void)cache.FindBuffer(begin, size);
+			}
+			if (cache.IsRegionCpuModified(begin, size)) {
+				cache.QueueBdaSync(begin, size);
+			}
+		}
+	}
+	if (stage.module->info.has_indirect_buffer_writes && stage.indirect_write_ranges != nullptr) {
+		auto& texture_cache = context.GetTextureCache();
+		for (const auto& [begin, size]: *stage.indirect_write_ranges) {
+			if (size == 0 || !context.IsMapped(begin, size)) continue;
+			(void)cache.ObtainBuffer(begin, size, true, false, {},
+			                         vk::PipelineStageFlagBits2::eComputeShader);
+			texture_cache.InvalidateMemoryFromGPU(begin, size);
+		}
+	}
+}
+
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
                                              DrawTargets&                       targets) {
 	bool uses_dma        = false;

@@ -625,7 +625,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		     MakeIrDump(cfg_dump, ir).c_str());
 	}
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info,
-	                   options.keep_payload_scalar_reads_on_gpu);
+	                   options.keep_payload_scalar_reads_on_gpu, options.keep_raw_buffers_on_gpu);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {

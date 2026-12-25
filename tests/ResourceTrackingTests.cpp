@@ -2,6 +2,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
@@ -138,12 +139,15 @@ struct Fixture {
                  Value(0u), Value(0u), Value(0u)});
   }
 
-  void PlanAndTrack(bool keep_payload_scalar_reads_on_gpu = false) {
-    PlanAndTrack({.compute = &compute_info}, keep_payload_scalar_reads_on_gpu);
+  void PlanAndTrack(bool keep_payload_scalar_reads_on_gpu = false,
+                    bool keep_raw_buffers_on_gpu = false) {
+    PlanAndTrack({.compute = &compute_info}, keep_payload_scalar_reads_on_gpu,
+                 keep_raw_buffers_on_gpu);
   }
 
   void PlanAndTrack(Libs::Graphics::ShaderStageInputInfo input,
-                    bool keep_payload_scalar_reads_on_gpu = false) {
+                    bool keep_payload_scalar_reads_on_gpu = false,
+                    bool keep_raw_buffers_on_gpu = false) {
     for (auto *target : program.blocks) {
       for (auto &inst : *target) {
         if (inst.HasUses() || inst.MayHaveSideEffects() ||
@@ -160,7 +164,8 @@ struct Fixture {
         Emit(ValueOpcode::ReferenceU32, {value}, 0, target);
       }
     }
-    TrackResources(program, {}, {}, input, keep_payload_scalar_reads_on_gpu);
+    TrackResources(program, {}, {}, input, keep_payload_scalar_reads_on_gpu,
+                   keep_raw_buffers_on_gpu);
   }
 };
 
@@ -6333,6 +6338,103 @@ void TestDynamicSrtReadRemainsExplicit() {
         "dynamic scalar read received the wrong resource usage");
 }
 
+void TestKeepRawBuffersOnGpuComputeStage() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  for (const bool keep_raw_on_gpu : {false, true}) {
+    Fixture fixture(ShaderType::Compute);
+    fixture.program.user_data_count = 8u;
+    auto *entry = fixture.block;
+    auto *body = fixture.AddBlock();
+    auto *exit = fixture.AddBlock();
+    entry->AddBranch(body);
+    entry->AddBranch(exit);
+    body->AddBranch(exit);
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                         .true_block = body,
+                         .false_block = exit,
+                         .merge_block = exit};
+    body->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = exit};
+    exit->terminator.kind = CFG::TerminatorKind::Return;
+
+    // UserData-only buffer (buf[0]) provides runtime branch predicate and stays native SSBO.
+    const auto user_buf = fixture.Buffer(
+        {fixture.UserData(0), fixture.UserData(1), fixture.UserData(2), fixture.UserData(3)}, 4);
+    MemoryInfo user_load;
+    user_load.kind = ResourceKind::Buffer;
+    const auto count = fixture.Emit(ValueOpcode::LoadBufferU32,
+                                    {user_buf, Value(0u), Value(0u), Value(0u), Value(true)},
+                                    fixture.AddMemory(user_load, 4), entry);
+    entry->SetCondition(fixture.Emit(ValueOpcode::INotEqual32, {count, Value(0u)}, 0, entry));
+
+    // GPU SRT pointer in UserData[4:5] supplies writable raw buffer V# inside body.
+    fixture.block = body;
+    const auto srt_base = fixture.Address(fixture.UserData(4), fixture.UserData(5), 8);
+    std::array<Value, 4> srt_words{};
+    for (uint32_t w = 0; w < 4u; ++w) {
+      MemoryInfo m;
+      m.kind = ResourceKind::ScalarAddress;
+      m.offset = 16u + w * 4u;
+      m.component_index = w;
+      m.component_count = 4u;
+      srt_words[w] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                  {srt_base, Value(0u), Value(0u), Value(true)},
+                                  fixture.AddMemory(m, 8), body);
+    }
+    const auto srt_buf = fixture.Buffer(srt_words, 12);
+    MemoryInfo raw_load;
+    raw_load.kind = ResourceKind::Buffer;
+    const auto loaded = fixture.Emit(ValueOpcode::LoadBufferU32,
+                                     {srt_buf, Value(0u), Value(0u), Value(0u), Value(true)},
+                                     fixture.AddMemory(raw_load, 16), body);
+    MemoryInfo raw_store;
+    raw_store.kind = ResourceKind::Buffer;
+    fixture.Emit(ValueOpcode::StoreBufferU32,
+                 {srt_buf, Value(0u), Value(4u), Value(0u), loaded, Value(true)},
+                 fixture.AddMemory(raw_store, 20), body);
+    MemoryInfo raw_atomic;
+    raw_atomic.kind = ResourceKind::Buffer;
+    const auto old = fixture.Emit(ValueOpcode::BufferAtomicIAdd32,
+                                  {srt_buf, Value(0u), Value(8u), Value(0u), Value(1u), Value(true)},
+                                  fixture.AddMemory(raw_atomic, 24), body);
+    fixture.Emit(ValueOpcode::ReferenceU32, {old}, 0, body);
+
+    fixture.PlanAndTrack(false, keep_raw_on_gpu);
+    auto plan = ExtractResourcePlan(fixture.program);
+    const auto saved = SaveResourcePlan(plan);
+    ResourcePlan reloaded;
+    Check(LoadResourcePlan(saved, reloaded) && reloaded.has_promotable_raw_buffer_srt &&
+              reloaded.keep_raw_buffers_on_gpu == keep_raw_on_gpu,
+          "ResourcePlan serialization lost raw buffer GPU promotion flags");
+    Check(fixture.program.has_promotable_raw_buffer_srt &&
+              fixture.program.keep_raw_buffers_on_gpu == keep_raw_on_gpu,
+          "PlanScalarReads did not record raw buffer GPU promotion flags");
+    if (!keep_raw_on_gpu) {
+      Check(fixture.program.info.buffers.size() == 2u && !fixture.program.srt_reads.empty() &&
+                !fixture.program.has_indirect_buffer_writes,
+            "default mode did not keep both buffers host-bound with SRT reads");
+    } else {
+      Check(fixture.program.info.buffers.size() == 1u && fixture.program.srt_reads.empty() &&
+                plan.control_flow.empty() && fixture.program.has_indirect_buffer_writes,
+            "GPU raw-buffer mode did not promote SRT buffer to IndirectBuffer while keeping UserData SSBO");
+      Check(fixture.program.info.user_address_bases.size() == 1u &&
+                fixture.program.info.user_address_bases[0] == std::array{4u, 5u},
+            "GPU raw-buffer mode did not record SRT user_address_bases for CacheDmaBases");
+      uint32_t indirect_ops = 0u;
+      for (const auto *block : fixture.program.blocks) {
+        for (const auto &inst : *block) {
+          if (BufferAccessOf(inst.GetOpcode()) != BufferAccess::None &&
+              fixture.program.memory_info[inst.Flags<MemoryFlags>().index].kind ==
+                  ResourceKind::IndirectBuffer) {
+            ++indirect_ops;
+          }
+        }
+      }
+      Check(indirect_ops == 3u, "GPU raw-buffer mode did not lower load, store, and atomic to IndirectBuffer");
+      ValidateProgram(fixture.program);
+    }
+  }
+}
+
 void TestKeepPayloadScalarReadsOnGpu() {
   for (const bool keep_on_gpu : {false, true}) {
     Fixture fixture;
@@ -6646,6 +6748,180 @@ void TestPruneUnusedScalarReadWithTrinityBvh8() {
             "BvhIntersect shader must skip PruneUnusedSrtReads to preserve RayQueryTraversal slots");
     }
   }
+}
+
+void TestTrinityBvh8KeepPayloadScalarReadsOnGpu() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture fixture(ShaderType::Compute);
+  auto *entry = fixture.block;
+  auto *header = fixture.AddBlock();
+  auto *body = fixture.AddBlock();
+  auto *hit_block = fixture.AddBlock();
+  auto *latch = fixture.AddBlock();
+  auto *exit = fixture.AddBlock();
+
+  entry->AddBranch(header);
+  header->AddBranch(body);
+  body->AddBranch(hit_block);
+  body->AddBranch(latch);
+  hit_block->AddBranch(latch);
+  latch->AddBranch(header);
+  latch->AddBranch(exit);
+
+  entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = header};
+  header->terminator = {.kind = CFG::TerminatorKind::Branch,
+                        .true_block = body,
+                        .merge_block = exit,
+                        .continue_block = latch,
+                        .loop_header = true};
+  body->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                      .true_block = hit_block,
+                      .false_block = latch,
+                      .merge_block = latch};
+  hit_block->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = latch};
+  latch->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                       .true_block = header,
+                       .false_block = exit};
+  exit->terminator.kind = CFG::TerminatorKind::Return;
+
+  // Entry: load TLAS pointer from CPU SRT UD[0:1] + 0x60/+0x64, then load NBO (+0x20/+0x24)
+  // and extra payload (+0xc4) from the TLAS header.
+  const auto srt_base = fixture.Address(fixture.UserData(0), fixture.UserData(1), 4);
+  MemoryInfo tlas_lo_mem;
+  tlas_lo_mem.kind = ResourceKind::ScalarAddress;
+  tlas_lo_mem.offset = 0x60u;
+  const auto tlas_lo = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                    {srt_base, Value(0u), Value(0u), Value(true)},
+                                    fixture.AddMemory(tlas_lo_mem, 4), entry);
+  MemoryInfo tlas_hi_mem;
+  tlas_hi_mem.kind = ResourceKind::ScalarAddress;
+  tlas_hi_mem.offset = 0x64u;
+  const auto tlas_hi = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                    {srt_base, Value(0u), Value(0u), Value(true)},
+                                    fixture.AddMemory(tlas_hi_mem, 8), entry);
+  const auto tlas_addr = fixture.Emit(ValueOpcode::GetAddressResource, {tlas_lo, tlas_hi},
+                                      MemoryFlags{0, 12}, entry);
+  MemoryInfo nbo_lo_mem;
+  nbo_lo_mem.kind = ResourceKind::ScalarAddress;
+  nbo_lo_mem.offset = 0x20u;
+  const auto nbo_lo = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                   {tlas_addr, Value(0u), Value(0u), Value(true)},
+                                   fixture.AddMemory(nbo_lo_mem, 16), entry);
+  MemoryInfo nbo_hi_mem;
+  nbo_hi_mem.kind = ResourceKind::ScalarAddress;
+  nbo_hi_mem.offset = 0x24u;
+  const auto nbo_hi = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                   {tlas_addr, Value(0u), Value(0u), Value(true)},
+                                   fixture.AddMemory(nbo_hi_mem, 20), entry);
+  MemoryInfo extra_mem;
+  extra_mem.kind = ResourceKind::ScalarAddress;
+  extra_mem.offset = 0xc4u;
+  const auto extra = fixture.Emit(ValueOpcode::LoadAddressU32,
+                                  {tlas_addr, Value(0u), Value(0u), Value(true)},
+                                  fixture.AddMemory(extra_mem, 24), entry);
+  fixture.Emit(ValueOpcode::ReferenceU32, {extra}, 0, entry);
+
+  const auto tlas_u64 = fixture.Emit(ValueOpcode::CompositeConstructU64, {tlas_lo, tlas_hi}, 0, entry);
+  const auto nbo_u64 = fixture.Emit(ValueOpcode::CompositeConstructU64, {nbo_lo, nbo_hi}, 0, entry);
+  const auto node_base = fixture.Emit(ValueOpcode::IAdd64, {tlas_u64, nbo_u64}, 0, entry);
+  const auto shifted = fixture.Emit(ValueOpcode::ShiftRightLogical64, {node_base, Value(3u)}, 0, entry);
+  const auto enc_lo_in = fixture.Emit(ValueOpcode::CompositeExtractU64, {shifted, Value(0u)}, 0, entry);
+  const auto enc_hi_in = fixture.Emit(ValueOpcode::CompositeExtractU64, {shifted, Value(1u)}, 0, entry);
+
+  // Header phis.
+  auto make_phi = [&](Block *b, Type type) -> Inst * {
+    auto &phi = b->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(type));
+    return &phi;
+  };
+  Inst *exec_phi = make_phi(header, Type::U1);
+  Inst *alive_phi = make_phi(header, Type::U1);
+  Inst *enc_lo_phi = make_phi(header, Type::U32);
+  Inst *enc_hi_phi = make_phi(header, Type::U32);
+  Inst *node_phi = make_phi(header, Type::U32);
+  Inst *inst_node_phi = make_phi(header, Type::U32);
+  std::array<Inst *, 6> ray_phis{};
+  for (uint32_t i = 0; i < 6u; ++i) {
+    ray_phis[i] = make_phi(header, Type::U32);
+    ray_phis[i]->AddPhiOperand(entry, Value(0x3f800000u + i));
+    ray_phis[i]->AddPhiOperand(latch, Value(ray_phis[i]));
+  }
+  exec_phi->AddPhiOperand(entry, Value(true));
+  alive_phi->AddPhiOperand(entry, Value(true));
+  enc_lo_phi->AddPhiOperand(entry, enc_lo_in);
+  enc_hi_phi->AddPhiOperand(entry, enc_hi_in);
+  node_phi->AddPhiOperand(entry, Value(0u));
+  inst_node_phi->AddPhiOperand(entry, Value(0u));
+
+  const auto desc = fixture.Emit(
+      ValueOpcode::CompositeConstructU32x4,
+      {Value(0u), Value(0u), Value(0u), Value(0x81d00000u)}, 0, body);
+  const auto img_addr = fixture.Emit(
+      ValueOpcode::MakeImageAddress,
+      {Value(enc_lo_phi), Value(enc_hi_phi), Value(0x42c80000u), Value(0xffu),
+       Value(ray_phis[0]), Value(ray_phis[1]), Value(ray_phis[2]), Value(ray_phis[3]),
+       Value(ray_phis[4]), Value(ray_phis[5]), Value(node_phi), Value(0u), Value(0u)},
+      0, body);
+  const auto bvh8 =
+      fixture.Emit(ValueOpcode::Bvh8Intersect, {desc, img_addr, Value(exec_phi)}, 0, body);
+  const auto bvh_w0 = fixture.Emit(ValueOpcode::Bvh8Extract, {bvh8, Value(0u)}, 0, body);
+  const auto bvh_w2 = fixture.Emit(ValueOpcode::Bvh8Extract, {bvh8, Value(2u)}, 0, body);
+  const auto inst_cond = fixture.Emit(ValueOpcode::INotEqual32, {bvh_w0, Value(0u)}, 0, body);
+  const auto next_enc_lo =
+      fixture.Emit(ValueOpcode::SelectU32, {inst_cond, bvh_w2, Value(enc_lo_phi)}, 0, body);
+  const auto next_inst_node =
+      fixture.Emit(ValueOpcode::SelectU32, {inst_cond, Value(node_phi), Value(inst_node_phi)}, 0, body);
+  body->SetCondition(inst_cond);
+
+  // Hit block: clear alive flag and use inst_node_phi outside body.
+  fixture.Emit(ValueOpcode::ReferenceU32, {Value(inst_node_phi)}, 0, hit_block);
+  const auto hit_alive = fixture.Emit(ValueOpcode::LogicalNot, {Value(alive_phi)}, 0, hit_block);
+
+  // Latch: merge alive_after before BvhStack, advance stack, loop back.
+  Inst *alive_after = make_phi(latch, Type::U1);
+  alive_after->AddPhiOperand(body, Value(alive_phi));
+  alive_after->AddPhiOperand(hit_block, hit_alive);
+  MemoryInfo lds_mem;
+  lds_mem.kind = ResourceKind::Lds;
+  lds_mem.offset = 8u;
+  const auto stack_in = fixture.Emit(
+      ValueOpcode::CompositeConstructU32x4,
+      {Value(0u), Value(0u), Value(0u), Value(0u)}, 0, latch);
+  const auto stack = fixture.Emit(
+      ValueOpcode::BvhStack,
+      {Value(0u), Value(0u), stack_in, stack_in, Value(exec_phi)},
+      fixture.AddMemory(lds_mem, 28), latch);
+  const auto next_node = fixture.Emit(ValueOpcode::CompositeExtractU32x2, {stack, Value(1u)}, 0, latch);
+  const auto cont_cond = fixture.Emit(ValueOpcode::INotEqual32, {next_node, Value(0xfffffffeu)}, 0, latch);
+  latch->SetCondition(cont_cond);
+
+  exec_phi->AddPhiOperand(latch, Value(alive_after));
+  alive_phi->AddPhiOperand(latch, Value(alive_after));
+  enc_lo_phi->AddPhiOperand(latch, next_enc_lo);
+  enc_hi_phi->AddPhiOperand(latch, Value(enc_hi_phi));
+  node_phi->AddPhiOperand(latch, next_node);
+  inst_node_phi->AddPhiOperand(latch, next_inst_node);
+
+  fixture.PlanAndTrack(true, false);
+  Check(fixture.program.has_payload_scalar_reads &&
+            fixture.program.keep_payload_scalar_reads_on_gpu,
+        "Trinity BVH8 shader did not record keep_payload_scalar_reads_on_gpu");
+  Check(fixture.program.srt_reads.size() == 2u,
+        "Trinity BVH8 GPU-payload mode should only hoist TLAS base pointer (2 SRT slots), not NBO or +0xc4");
+  Check(fixture.program.info.address_bases.size() == 1u,
+        "Trinity BVH8 GPU-payload mode did not record TLAS base in address_bases");
+  const auto expected_tlas = fixture.program.info.address_bases[0];
+
+  ResourceSpecialization spec;
+  spec.buffers.resize(fixture.program.info.buffers.size());
+  ApplyResourceSpecialization(fixture.program, spec);
+  RemoveIdentities(fixture.program);
+  EliminateDeadCode(fixture.program.blocks);
+  const uint32_t traced = TraceTraversalsWithRayQueries(fixture.program);
+  Check(traced == 1u,
+        "TraceTraversalsWithRayQueries failed to match Trinity BVH8 with GPU-side NBO LoadAddressU32");
+  Check(fixture.program.info.ray_query_tlas == expected_tlas,
+        "TraceTraversalsWithRayQueries recorded wrong ray_query_tlas slots");
+  ValidateProgram(fixture.program);
 }
 
 void TestWritableDescriptorPhi() {
@@ -11642,11 +11918,14 @@ int main() {
     Run("scalar data control flow", TestScalarDataReadControlFlow);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
     Run("keep payload scalar reads on GPU", TestKeepPayloadScalarReadsOnGpu);
+    Run("keep raw buffers on GPU compute stage", TestKeepRawBuffersOnGpuComputeStage);
     Run("keep payload scalar reads on GPU (vertex stage)", TestKeepPayloadScalarReadsOnGpuVertexStage);
     Run("prune unused scalar read from indirect descriptor",
         TestPruneUnusedScalarReadFromIndirectDescriptor);
     Run("prune unused scalar read with Trinity BVH8",
         TestPruneUnusedScalarReadWithTrinityBvh8);
+    Run("Trinity BVH8 keep payload scalar reads on GPU",
+        TestTrinityBvh8KeepPayloadScalarReadsOnGpu);
     Run("writable descriptor phi", TestWritableDescriptorPhi);
     Run("bounded formatted buffer store", TestBoundedFormattedBufferStore);
     Run("bounded buffer records", [] {
@@ -11737,6 +12016,10 @@ void DbgNotImplementedHandler(const char *expression, const char *file,
 }
 } // namespace Common
 
+namespace Libs::Log {
+void WriteToConsoleAndLog(std::string_view) {}
+} // namespace Libs::Log
+
 // Keep this focused standalone target self-contained by amalgamating its small
 // typed-IR implementation set.
 #include "graphics/shader/recompiler/ir/Block.cpp"
@@ -11746,3 +12029,4 @@ void DbgNotImplementedHandler(const char *expression, const char *file,
 #include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp"
+#include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.cpp"

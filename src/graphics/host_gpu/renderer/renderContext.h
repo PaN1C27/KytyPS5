@@ -128,6 +128,9 @@ public:
 	    bool                                                deferred_control = true);
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t MappingEpoch() const noexcept {
+		return m_mapping_epoch.load(std::memory_order_acquire);
+	}
 	void               PrepareBda(
 	    vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eAllCommands);
 	void               RunGarbageCollector();
@@ -179,6 +182,7 @@ private:
 	OcclusionQueries          m_occlusion_queries;
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
+	std::atomic<uint64_t>     m_mapping_epoch {1};
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;

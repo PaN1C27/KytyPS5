@@ -628,7 +628,9 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	}
 	info.coherent_buffers =
 	    inputs.has_data_cache_invalidate ||
-	    (inputs.has_coherent_load && (inputs.has_buffer_write || program.has_address_writes));
+	    (inputs.has_coherent_load &&
+	     (inputs.has_buffer_write || program.has_address_writes ||
+	      program.has_indirect_buffer_writes));
 	for (uint32_t index = 0; index < inputs.user_data.size(); index++) {
 		if (inputs.user_data[index]) info.user_data_registers.push_back(index);
 	}

@@ -813,9 +813,12 @@ static ShaderWrites ClassifyWrites(const Program& program) {
 class Tracker {
 public:
 	Tracker(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
-	        ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu)
+	        ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu,
+	        bool keep_raw_buffers_on_gpu)
 	    : m_program(program), m_decoded(decoded), m_native_cfg(native_cfg), m_input(input),
-	      m_keep_payload_scalar_reads_on_gpu(keep_payload_scalar_reads_on_gpu),
+	      m_keep_payload_scalar_reads_on_gpu(keep_payload_scalar_reads_on_gpu ||
+	                                         keep_raw_buffers_on_gpu),
+	      m_keep_raw_buffers_on_gpu(keep_raw_buffers_on_gpu),
 	      m_scalar_writes(std::move(program.scalar_writes)), m_info(program.info) {
 		std::ranges::sort(m_scalar_writes, {}, &Program::ScalarWrite::pc);
 		m_block_index.reserve(m_program.blocks.size());
@@ -1465,9 +1468,75 @@ private:
 		}
 	}
 
+	bool HasNonRawStageFeatures() const {
+		if (m_program.stage != ShaderType::Compute) return true;
+		for (const auto* block: m_program.blocks) {
+			for (const auto& inst: *block) {
+				const auto op = inst.GetOpcode();
+				if (ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+				    op == ValueOpcode::BvhIntersect || op == ValueOpcode::Bvh8Intersect ||
+				    op == ValueOpcode::BvhStack) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	bool IsPromotableRawBufferHandle(const Inst& handle) const {
+		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u ||
+		    handle.Uses().empty()) {
+			return false;
+		}
+		for (const auto& use: handle.Uses()) {
+			if (use.operand != 0u) return false;
+			const auto& user = *use.user;
+			const auto  op   = user.GetOpcode();
+			if (BufferAccessOf(op) == BufferAccess::None) return false;
+			const auto flags = user.Flags<MemoryFlags>();
+			if (flags.index >= m_program.memory_info.size()) return false;
+			const auto& mem = m_program.memory_info[flags.index];
+			if (mem.planning_only) return false;
+			const auto expected_kind =
+			    op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer : ResourceKind::Buffer;
+			if (mem.kind != expected_kind) return false;
+			if (!mem.SupportsPromotableRawIndirectBufferAccess(op)) return false;
+		}
+		return true;
+	}
+
+	bool DependsOnScalarMemoryRead(const DescriptorSource& source) const {
+		std::vector<Value>              work;
+		std::unordered_set<const Inst*> visited;
+		work.reserve(source.dword_count);
+		for (uint32_t w = 0; w < source.dword_count; ++w) {
+			work.push_back(source.dwords[w]);
+		}
+		while (!work.empty()) {
+			const auto v = work.back().Resolve();
+			work.pop_back();
+			if (v.IsImmediate()) continue;
+			const auto* inst = v.TryInstruction();
+			if (inst == nullptr || !visited.insert(inst).second) continue;
+			uint32_t mem_idx = 0;
+			if (ScalarReadMemory(*inst, mem_idx) != nullptr ||
+			    inst->GetOpcode() == ValueOpcode::ReadConst) {
+				return true;
+			}
+			for (size_t i = 0; i < inst->NumArgs(); ++i) {
+				work.push_back(inst->Arg(i));
+			}
+		}
+		return false;
+	}
+
 	void PlanScalarReads() {
-		m_program.srt_plan_complete = false;
+		m_program.srt_plan_complete           = false;
+		m_program.has_promotable_raw_buffer_srt = false;
+		m_program.keep_raw_buffers_on_gpu     = m_keep_raw_buffers_on_gpu;
+		m_gpu_raw_buffer_handles.clear();
 		m_program.srt_reads.clear();
+		const bool allow_raw_buffer_srt = !HasNonRawStageFeatures();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				const auto op = inst.GetOpcode();
@@ -1526,6 +1595,17 @@ private:
 					    : (sampler ? memory.sampler : memory.resource) * 4u;
 					DescriptorSource source;
 					MakeSource(*handle, width, base, source, flags.pc, memory.image_sample_flags);
+					if (allow_raw_buffer_srt && kind == ValueOpcode::GetBufferResource) {
+						if (m_gpu_raw_buffer_handles.contains(handle)) continue;
+						if (IsPromotableRawBufferHandle(*handle) &&
+						    DependsOnScalarMemoryRead(source)) {
+							m_program.has_promotable_raw_buffer_srt = true;
+							if (m_keep_raw_buffers_on_gpu) {
+								m_gpu_raw_buffer_handles.insert(handle);
+								continue;
+							}
+						}
+					}
 					for (uint32_t word = 0; word < width; ++word)
 						CollectScalarRead(source.dwords[word], flags.pc);
 				}
@@ -6681,7 +6761,8 @@ private:
 				const auto& memory = m_program.memory_info[flags.index];
 				const auto plan_handle = [&](Value value, uint32_t width, uint32_t base, bool sampler) {
 					auto* handle = value.Resolve().TryInstruction();
-					if (handle == nullptr || FindIndirectDescriptor(*handle) != nullptr) return;
+					if (handle == nullptr || m_gpu_raw_buffer_handles.contains(handle) ||
+					    FindIndirectDescriptor(*handle) != nullptr) return;
 					auto sample_flags = memory.image_sample_flags;
 					if (sampler && (sample_flags & Decoder::ImageSampleFlagAdjust) != 0u) {
 						// A shared indirect plan may strip adjustment bits only for adjusted uses.
@@ -6993,6 +7074,15 @@ private:
 
 		if (buffer != BufferAccess::None) {
 			handle = inst.Arg(0).Resolve().TryInstruction();
+			if (handle != nullptr && m_gpu_raw_buffer_handles.contains(handle)) {
+				auto& target_mem = m_program.memory_info[flags.index];
+				EXIT_IF(!target_mem.SupportsPromotableRawIndirectBufferAccess(op));
+				target_mem.kind = ResourceKind::IndirectBuffer;
+				if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic) {
+					m_program.has_indirect_buffer_writes = true;
+				}
+				return;
+			}
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
 			if (indirect != nullptr) {
 				source = indirect->source;
@@ -7136,6 +7226,8 @@ private:
 	const CFG::Graph&                          m_native_cfg;
 	ShaderStageInputInfo                       m_input;
 	bool                                       m_keep_payload_scalar_reads_on_gpu = false;
+	bool                                       m_keep_raw_buffers_on_gpu          = false;
+	std::unordered_set<const Inst*>            m_gpu_raw_buffer_handles;
 	std::vector<Program::ScalarWrite>          m_scalar_writes;
 	std::map<std::pair<uintptr_t, uint32_t>, ResolvedHandle> m_resolved_handles;
 	std::vector<ScalarReadStep>                m_srt_walk;
@@ -7215,8 +7307,11 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 } // namespace
 
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
-                    ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu) {
-	Tracker(program, decoded, native_cfg, input, keep_payload_scalar_reads_on_gpu).Run();
+                    ShaderStageInputInfo input, bool keep_payload_scalar_reads_on_gpu,
+                    bool keep_raw_buffers_on_gpu) {
+	Tracker(program, decoded, native_cfg, input, keep_payload_scalar_reads_on_gpu,
+	        keep_raw_buffers_on_gpu)
+	    .Run();
 	program.uniform_fill = RecognizePatternFill(program, decoded, input);
 }
 

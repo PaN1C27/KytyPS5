@@ -85,8 +85,8 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	// Image and address writes reach memory other than metadata.
-	if (program.has_address_writes ||
+	// Image, address, and indirect-buffer writes reach memory other than metadata.
+	if (program.has_address_writes || program.has_indirect_buffer_writes ||
 	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
 		return false;
 	}
@@ -595,16 +595,56 @@ void RenderExecutor::FlushPendingCompute(const CommandBuffer& buffer, bool requi
 void RenderExecutor::EmitComputePreBarrier(const CommandBuffer&          buffer,
                                            const ShaderComputeInputInfo& input_info,
                                            const PreparedBindings&       bindings) {
-	const bool uses_shared_memory = bindings.shared_memory.buffer != nullptr;
-	const bool writes_buffers     = HasBufferOrSharedWrites(input_info, bindings);
-	const bool has_address_writes = input_info.stage.module->info.has_address_writes;
+	const bool uses_shared_memory   = bindings.shared_memory.buffer != nullptr;
+	const bool writes_buffers       = HasBufferOrSharedWrites(input_info, bindings);
+	const bool has_untracked_writes = input_info.stage.module->info.has_address_writes ||
+	                                  input_info.stage.module->info.has_indirect_buffer_writes;
+	bool       indirect_read_overlap = false;
+	if (m_compute_sync.sync_pending && input_info.stage.indirect_read_ranges != nullptr) {
+		for (const auto& [begin, size]: *input_info.stage.indirect_read_ranges) {
+			if (size != 0 && m_compute_sync.OverlapsWrittenRange(begin, size)) {
+				indirect_read_overlap = true;
+				break;
+			}
+		}
+	}
+	if (!indirect_read_overlap && m_compute_sync.sync_pending &&
+	    input_info.stage.module->info.info.uses_dma && input_info.stage.resources != nullptr) {
+		const auto& info = input_info.stage.module->info.info;
+		const auto& flat = input_info.stage.resources->flattened_srt;
+		const auto& user = input_info.stage.resources->user_data;
+		for (size_t i = 0; i < info.address_bases.size() && !indirect_read_overlap; ++i) {
+			const auto [lo, hi] = info.address_bases[i];
+			if (lo < flat.size() && hi < flat.size()) {
+				const uint64_t base = flat[lo] | (uint64_t {flat[hi]} << 32u);
+				const uint32_t ext =
+				    i < info.address_base_extents.size() ? info.address_base_extents[i] : 32768u;
+				if (base != 0 && m_compute_sync.OverlapsWrittenRange(base, ext)) {
+					indirect_read_overlap = true;
+				}
+			}
+		}
+		for (size_t i = 0; i < info.user_address_bases.size() && !indirect_read_overlap; ++i) {
+			const auto [lo, hi] = info.user_address_bases[i];
+			if (lo < user.size() && hi < user.size()) {
+				const uint64_t base = user[lo] | (uint64_t {user[hi]} << 32u);
+				const uint32_t ext  = i < info.user_address_base_extents.size()
+				                          ? info.user_address_base_extents[i]
+				                          : 32768u;
+				if (base != 0 && m_compute_sync.OverlapsWrittenRange(base, ext)) {
+					indirect_read_overlap = true;
+				}
+			}
+		}
+	}
 	if (writes_buffers && m_compute_sync.non_compute_active) {
 		ShaderWriteHazardBarrier(buffer, vk::PipelineStageFlagBits2::eComputeShader);
 		++m_compute_sync.write_hazard_barriers;
 		m_compute_sync.non_compute_active = false;
 		m_compute_sync.ClearBatch();
 	} else if ((uses_shared_memory && m_compute_sync.used_shared_memory) ||
-	           m_compute_sync.untracked_write || has_address_writes) {
+	           m_compute_sync.untracked_write || has_untracked_writes ||
+	           indirect_read_overlap) {
 		ComputeSyncBarrier(buffer, m_compute_sync.read_indirect);
 		++m_compute_sync.compute_sync_barriers;
 		m_compute_sync.ClearBatch();
@@ -654,6 +694,16 @@ void RenderExecutor::RecordComputeDispatch(const CommandBuffer&          buffer,
 			}
 		}
 	}
+	if (program.has_indirect_buffer_writes && input_info.stage.indirect_write_ranges != nullptr) {
+		for (const auto& [begin, size]: *input_info.stage.indirect_write_ranges) {
+			if (begin == 0 || size == 0) continue;
+			m_compute_sync.RecordWriteRange(begin, size);
+			m_compute_sync.has_buffer_writes = true;
+			if (check_hot_sync && hot_sync_write_count < hot_sync_writes.size()) {
+				hot_sync_writes[hot_sync_write_count++] = {begin, size};
+			}
+		}
+	}
 	const bool flushed_hot_sync =
 	    hot_sync_write_count != 0 &&
 	    m_context.GetBufferCache().MaybeWriteBackHotSyncRanges(
@@ -666,6 +716,14 @@ void RenderExecutor::RecordComputeDispatch(const CommandBuffer&          buffer,
 		m_compute_sync.untracked_write   = true;
 		m_compute_sync.has_buffer_writes = true;
 		m_context.NotifyRayTracingUntrackedWrite();
+		if (!flushed_hot_sync) {
+			ComputeSyncBarrier(buffer, m_compute_sync.read_indirect);
+			++m_compute_sync.compute_sync_barriers;
+			m_compute_sync.ClearBatch();
+		}
+	} else if (program.has_indirect_buffer_writes) {
+		m_compute_sync.untracked_write   = true;
+		m_compute_sync.has_buffer_writes = true;
 		if (!flushed_hot_sync) {
 			ComputeSyncBarrier(buffer, m_compute_sync.read_indirect);
 			++m_compute_sync.compute_sync_barriers;
@@ -782,6 +840,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
+	PreOwnIndirectBufferRanges(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
 		m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
@@ -995,6 +1054,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
+		PreOwnIndirectBufferRanges(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		if (program.info.uses_dma) {
 			m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
@@ -1037,6 +1097,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
+	PreOwnIndirectBufferRanges(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
 		m_context.PrepareBda(vk::PipelineStageFlagBits2::eComputeShader);
@@ -1118,12 +1179,51 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 
 	// Batched USE_THREAD_DIMENSIONS indirect dispatch path.
 	constexpr size_t MaxPendingIndirectDispatches = 128;
-	const bool       uses_shared_memory           = bindings.shared_memory.buffer != nullptr;
-	const bool       uses_gds                     = bindings.gds.buffer != nullptr;
-	const bool       writes_buffers               = HasBufferOrSharedWrites(input_info, bindings);
-	const bool       has_address_writes           = program.has_address_writes;
-	const bool       args_overlap =
+	const bool       uses_shared_memory   = bindings.shared_memory.buffer != nullptr;
+	const bool       uses_gds             = bindings.gds.buffer != nullptr;
+	const bool       writes_buffers       = HasBufferOrSharedWrites(input_info, bindings);
+	const bool       has_untracked_writes =
+	    program.has_address_writes || program.has_indirect_buffer_writes;
+	const bool args_overlap =
 	    m_compute_sync.OverlapsWrittenRange(args_addr, sizeof(vk::DispatchIndirectCommand));
+	bool indirect_read_overlap = false;
+	if (m_compute_sync.sync_pending && input_info.stage.indirect_read_ranges != nullptr) {
+		for (const auto& [begin, size]: *input_info.stage.indirect_read_ranges) {
+			if (size != 0 && m_compute_sync.OverlapsWrittenRange(begin, size)) {
+				indirect_read_overlap = true;
+				break;
+			}
+		}
+	}
+	if (!indirect_read_overlap && m_compute_sync.sync_pending &&
+	    input_info.stage.module->info.info.uses_dma && input_info.stage.resources != nullptr) {
+		const auto& info = input_info.stage.module->info.info;
+		const auto& flat = input_info.stage.resources->flattened_srt;
+		const auto& user = input_info.stage.resources->user_data;
+		for (size_t i = 0; i < info.address_bases.size() && !indirect_read_overlap; ++i) {
+			const auto [lo, hi] = info.address_bases[i];
+			if (lo < flat.size() && hi < flat.size()) {
+				const uint64_t base = flat[lo] | (uint64_t {flat[hi]} << 32u);
+				const uint32_t ext =
+				    i < info.address_base_extents.size() ? info.address_base_extents[i] : 32768u;
+				if (base != 0 && m_compute_sync.OverlapsWrittenRange(base, ext)) {
+					indirect_read_overlap = true;
+				}
+			}
+		}
+		for (size_t i = 0; i < info.user_address_bases.size() && !indirect_read_overlap; ++i) {
+			const auto [lo, hi] = info.user_address_bases[i];
+			if (lo < user.size() && hi < user.size()) {
+				const uint64_t base = user[lo] | (uint64_t {user[hi]} << 32u);
+				const uint32_t ext  = i < info.user_address_base_extents.size()
+				                          ? info.user_address_base_extents[i]
+				                          : 32768u;
+				if (base != 0 && m_compute_sync.OverlapsWrittenRange(base, ext)) {
+					indirect_read_overlap = true;
+				}
+			}
+		}
+	}
 
 	bool image_conflict = false;
 	if (!m_pending_indirect_dispatches.empty()) {
@@ -1151,8 +1251,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const bool needs_pre_flush =
 	    !m_pending_indirect_dispatches.empty() &&
 	    (m_pending_indirect_dispatches.size() >= MaxPendingIndirectDispatches || args_overlap ||
-	     image_conflict || uses_shared_memory || uses_gds || has_address_writes ||
-	     (writes_buffers && m_compute_sync.non_compute_active) || m_compute_sync.untracked_write);
+	     indirect_read_overlap || image_conflict || uses_shared_memory || uses_gds ||
+	     has_untracked_writes || (writes_buffers && m_compute_sync.non_compute_active) ||
+	     m_compute_sync.untracked_write);
 	if (needs_pre_flush) {
 		FlushPendingIndirectDispatches(buffer);
 	}
@@ -1196,7 +1297,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_pending_indirect_dispatches.push_back(std::move(queued));
 
 	const bool must_flush_after =
-	    uses_shared_memory || uses_gds || has_address_writes ||
+	    uses_shared_memory || uses_gds || has_untracked_writes ||
 	    m_context.GetBufferCache().HasHotSyncRanges();
 	if (must_flush_after) {
 		FlushPendingIndirectDispatches(buffer);

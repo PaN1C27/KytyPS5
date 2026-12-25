@@ -580,7 +580,10 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 			return state.wave64_workgroup ? HalfUniformKind::Never : HalfUniformKind::Always;
 		case Op::ReadConstBuffer: {
 			if (!state.wave64_workgroup) return HalfUniformKind::Always;
-			if (has_dcache_inv || state.program.has_address_writes) return HalfUniformKind::Never;
+			if (has_dcache_inv || state.program.has_address_writes ||
+			    state.program.has_indirect_buffer_writes) {
+				return HalfUniformKind::Never;
+			}
 			const auto idx = inst.Flags<IR::MemoryFlags>().index;
 			if (idx >= state.program.memory_info.size()) return HalfUniformKind::Never;
 			const auto& mem = state.program.memory_info[idx];
@@ -802,7 +805,8 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 				return HalfUniformKind::Never;
 			}
 			if (state.wave64_workgroup &&
-			    (has_dcache_inv || state.program.has_address_writes || buf.written)) {
+			    (has_dcache_inv || state.program.has_address_writes ||
+			     state.program.has_indirect_buffer_writes || buf.written)) {
 				return HalfUniformKind::Never;
 			}
 			return HalfUniformKind::IfAllArgs;
@@ -815,7 +819,8 @@ HalfUniformKind ClassifyHalfUniformity(const EmitterState& state, const IR::Inst
 			const auto& mem = state.program.memory_info[idx];
 			if (state.wave64_workgroup) {
 				if (op == Op::LoadAddressU32 && mem.kind == IR::ResourceKind::ScalarAddress &&
-				    !mem.coherent && !has_dcache_inv && !state.program.has_address_writes) {
+				    !mem.coherent && !has_dcache_inv && !state.program.has_address_writes &&
+				    !state.program.has_indirect_buffer_writes) {
 					return HalfUniformKind::IfAllArgs;
 				}
 				return HalfUniformKind::Never;
@@ -2843,6 +2848,7 @@ void EmitProgram(EmitterState& state) {
 	DefineGetBdaPointer(state);
 	DefineWave64WorkgroupHelpers(state);
 	DefineIndirectBufferLoads(ctx);
+	DefineIndirectBufferStores(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
 	if (program.info.uses_swizzle) {

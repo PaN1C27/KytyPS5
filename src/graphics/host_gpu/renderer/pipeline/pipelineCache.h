@@ -22,6 +22,7 @@
 #include <mutex>
 #include <queue>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -263,20 +264,68 @@ private:
 	friend struct PipelineCacheTestAccess;
 
 	struct Program {
+		struct ObservedBufferRange {
+			static constexpr size_t kMaxDiscreteRanges = 8u;
+			std::vector<std::pair<uint64_t, uint64_t>> discrete_ranges; // exact (addr, size), coalesced
+			uint64_t                                   min_addr   = UINT64_MAX;
+			uint64_t                                   max_end    = 0;
+			uint64_t                                   last_addr  = 0;
+			uint64_t                                   last_size  = 0;
+			uint32_t                                   samples    = 0;
+			bool                                       written    = false;
+			bool                                       moved      = false;
+			bool                                       overflowed = false;
+			bool                                       sentinel   = false;
+		};
+
+		struct RawSrtObservation {
+			std::vector<ObservedBufferRange>           buffers;
+			std::vector<std::pair<uint64_t, uint64_t>> write_ranges;
+			std::vector<std::pair<uint64_t, uint64_t>> read_ranges;
+			uint32_t                                   seen_hits        = 0;
+			uint32_t                                   gpu_dirty_hits   = 0;
+			uint32_t                                   gpu_dirty_frames = 0;
+			uint64_t                                   last_frame       = UINT64_MAX;
+			uint64_t                                   mapping_epoch    = 0;
+			bool                                       ranges_ready     = false;
+			bool                                       ranges_dirty     = true;
+			bool                                       rejected         = false;
+		};
+
+		struct PromotedRawBda {
+			ShaderRecompiler::IR::ResourcePlan           resource_plan;
+			ShaderRecompiler::IR::ResourceSnapshot       resources;
+			ShaderRecompiler::IR::ResourceSpecialization specialization;
+			std::vector<ShaderModule>                    modules;
+			size_t                                       last_module_index = 0;
+			bool                                         compiled          = false;
+		};
+
+		static constexpr size_t                         kFastRingSrtThreshold    = 16u;
+		static constexpr size_t                         kMaxTrackedSrtSignatures = 64u;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
-		ShaderRecompiler::IR::ResourcePlan           resource_plan;
-		ShaderRecompiler::IR::ResourceSnapshot       resources;
-		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		std::vector<ShaderModule>                    modules;
-		size_t                                       last_module_index  = 0;
-		bool                                         skip_dispatch      = false;
-		uint32_t                                     gpu_dirty_srt_hits = 0;
+		ShaderRecompiler::IR::ResourcePlan              resource_plan;
+		ShaderRecompiler::IR::ResourceSnapshot          resources;
+		ShaderRecompiler::IR::ResourceSpecialization    specialization;
+		std::vector<ShaderModule>                       modules;
+		size_t                                          last_module_index          = 0;
+		bool                                            skip_dispatch              = false;
+		uint32_t                                        gpu_dirty_srt_hits         = 0;
+		std::unordered_map<uint64_t, RawSrtObservation> sig_observations;
+		RawSrtObservation                               global_observation;
+		PromotedRawBda                                  promoted;
+		uint64_t                                        sig_map_epoch              = 0;
+		uint32_t                                        srt_user_data_mask         = 0;
+		bool                                            srt_mask_computed          = false;
+		bool                                            use_global_srt_observation = false;
+		bool                                            promo_skip_logged          = false;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		                         ShaderRecompiler::IR::PushData::Window  push_data,
+		                         bool                                    use_promoted = false);
 	};
 
 	struct ProgramKey {
@@ -320,10 +369,19 @@ private:
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	static bool RecordObservedRawSrtBuffers(
+	    const ShaderRecompiler::IR::ResourcePlan&     plan,
+	    const ShaderRecompiler::IR::ResourceSnapshot& resources,
+	    Program::RawSrtObservation&                   obs_state);
+	static bool TryBuildObservedIndirectRanges(RenderContext&                            context,
+	                                           const ShaderRecompiler::IR::ResourcePlan& plan,
+	                                           Program::RawSrtObservation&               obs_state,
+	                                           std::string* reject_reason = nullptr);
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
-	                            ShaderRecompiler::IR::PushData::Window push_data);
+	                            ShaderRecompiler::IR::PushData::Window push_data,
+	                            bool                                   use_promoted = false);
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

@@ -560,7 +560,8 @@ UniformKind ClassifyUniformInst(const Program& program, const Inst& inst, Unifor
 			return scope == UniformScope::Wave ? UniformKind::Always : UniformKind::IfAllArgs;
 		case Op::ReadConstBuffer: {
 			if (!conservative_mem) return UniformKind::IfAllArgs;
-			if (has_dcache_inv || program.has_address_writes) return UniformKind::Never;
+			if (has_dcache_inv || program.has_address_writes || program.has_indirect_buffer_writes)
+				return UniformKind::Never;
 			const auto idx = inst.Flags<MemoryFlags>().index;
 			if (idx >= program.memory_info.size()) return UniformKind::Never;
 			const auto& mem = program.memory_info[idx];

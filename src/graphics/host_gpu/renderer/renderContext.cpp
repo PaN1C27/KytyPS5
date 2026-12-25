@@ -329,6 +329,7 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
+	m_mapping_epoch.fetch_add(1u, std::memory_order_release);
 	m_buffer_cache.QueueBdaSync(vaddr, size);
 }
 
@@ -357,6 +358,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
 		}
+		m_mapping_epoch.fetch_add(1u, std::memory_order_release);
 		m_buffer_cache.DiscardPendingSubpageWrites(vaddr, size);
 		{
 			std::scoped_lock lock(m_inflight_subpage_mutex);
